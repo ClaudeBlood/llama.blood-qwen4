@@ -16,14 +16,14 @@
 </p>
 
 <p>
-  <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/blood_cpp_launch_demo_v2_38s.mp4">
+  <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/llama_blood_launch_demo_v2_38s.mp4">
     <img src="assets/demo_v2_preview.gif" alt="llama.blood (blood.cpp) launch demo (v2, 38s)" width="760">
   </a>
 </p>
 
 <p>
-  <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/blood_cpp_launch_demo_v2_38s.mp4"><b>Watch with sound (v2, 38s · 1080p60)</b></a> ·
-  <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/blood_cpp_launch_demo_v1_31s.mp4">Alternative cut (v1, 31.5s · 1080p60)</a>
+  <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/llama_blood_launch_demo_v2_38s.mp4"><b>Watch with sound (v2, 38s · 1080p60)</b></a> ·
+  <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/llama_blood_launch_demo_v1_31s.mp4">Alternative cut (v1, 31.5s · 1080p60)</a>
 </p>
 
 <p>

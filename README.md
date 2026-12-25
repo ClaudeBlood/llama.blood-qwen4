@@ -58,9 +58,9 @@ All comparisons use the exact same unmodified HuggingFace `Llama-3.2-3B-Instruct
 
 ### 1. Full automated suite (`bench/results/m4_3b_full.json`)
 
-Raw JSON recorded by `bash tests/py.sh bench/run_bench.py --rounds 3 --rest 15 --out bench/results/m4_3b_full.json` (Round 1 kept by the 5% prefill thermal filter on this fanless MacBook Air M4; `blood.cpp` also beat both `llama.cpp` modes on every concurrent workload in Round 2 when `blood.cpp` ran *last* in reversed order on a hot chassis):
+Raw JSON recorded by `bash tests/py.sh bench/run_bench.py --rounds 3 --rest 15 --out bench/results/m4_3b_full.json` (Round 1 kept by the 5% prefill thermal filter on this fanless MacBook Air M4; `llama.blood` also beat both `llama.cpp` modes on every concurrent workload in Round 2 when `llama.blood` ran *last* in reversed order on a hot chassis):
 
-| Workload | `blood.cpp` | `llama.cpp` default | `llama.cpp` (`LLAMA_KV_ROWS_DISABLE=1`) | `blood.cpp` speedup |
+| Workload | `llama.blood` | `llama.cpp` default | `llama.cpp` (`LLAMA_KV_ROWS_DISABLE=1`) | `llama.blood` speedup |
 |---|---:|---:|---:|---|
 | **16 agents @ 3,072 shared** | **304.8 tok/s** (`52.50 ms/step`) | 112.1 tok/s (`142.8 ms`) | 175.0 tok/s (`91.44 ms`) | **2.72×** vs default · **1.74×** vs no-kv-rows |
 | **8 agents @ 4,096 shared** | **236.7 tok/s** (`33.80 ms/step`) | 91.5 tok/s (`87.45 ms`) | 150.9 tok/s (`53.01 ms`) | **2.59×** vs default · **1.57×** vs no-kv-rows |

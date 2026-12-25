@@ -2,12 +2,12 @@
 
 # llama.blood
 
-**`llama.cpp` rewritten from scratch in [Blood `0.0.22`](https://github.com/anomalyco/blood) + Apple Metal** *(repo: `blood.cpp`)*
+**`llama.cpp` rewritten from scratch in [Blood `0.0.22`](https://github.com/anomalyco/blood) + Apple Metal**
 
 `491 KB` single binary · Zero C++ · Zero network access (enforced by the Blood compiler) · Up to **16 local agents** reading the shared KV cache **once per step**
 
 <p>
-  <a href="https://github.com/Heman10x-NGU/blood.cpp/stargazers"><img src="https://img.shields.io/github/stars/Heman10x-NGU/blood.cpp?style=flat-square&color=E81728" alt="GitHub stars"></a>
+  <a href="https://github.com/Heman10x-NGU/llama.blood/stargazers"><img src="https://img.shields.io/github/stars/Heman10x-NGU/llama.blood?style=flat-square&color=E81728" alt="GitHub stars"></a>
   <img src="https://img.shields.io/badge/Blood-0.0.22-E81728?style=flat-square" alt="Blood 0.0.22">
   <img src="https://img.shields.io/badge/Apple_Silicon-Metal-111111?style=flat-square" alt="Apple Silicon Metal">
   <img src="https://img.shields.io/badge/binary-491_KB-E81728?style=flat-square" alt="491 KB binary">
@@ -16,14 +16,14 @@
 </p>
 
 <p>
-  <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/llama_blood_launch_demo_v2_38s.mp4">
-    <img src="assets/demo_v2_preview.gif" alt="llama.blood (blood.cpp) launch demo (v2, 38s)" width="760">
+  <a href="https://github.com/Heman10x-NGU/llama.blood/releases/download/v0.1.0/llama_blood_launch_demo_v2_38s.mp4">
+    <img src="assets/demo_v2_preview.gif" alt="llama.blood launch demo (v2, 38s)" width="760">
   </a>
 </p>
 
 <p>
-  <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/llama_blood_launch_demo_v2_38s.mp4"><b>Watch with sound (v2, 38s · 1080p60)</b></a> ·
-  <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/llama_blood_launch_demo_v1_31s.mp4">Alternative cut (v1, 31.5s · 1080p60)</a>
+  <a href="https://github.com/Heman10x-NGU/llama.blood/releases/download/v0.1.0/llama_blood_launch_demo_v2_38s.mp4"><b>Watch with sound (v2, 38s · 1080p60)</b></a> ·
+  <a href="https://github.com/Heman10x-NGU/llama.blood/releases/download/v0.1.0/llama_blood_launch_demo_v1_31s.mp4">Alternative cut (v1, 31.5s · 1080p60)</a>
 </p>
 
 <p>
@@ -35,7 +35,7 @@
 
 ---
 
-**`llama.blood`** (published at `Heman10x-NGU/blood.cpp`) is a ground-up native LLM inference engine in [Blood `0.0.22`](https://github.com/anomalyco/blood) and Apple Metal for Apple Silicon (tested on M4, 16 GB unified memory). It is built to run up to **16 concurrent local agents sharing one long prompt** by reading the shared KV cache **once per step** instead of once per agent.
+**`llama.blood`** is a ground-up native LLM inference engine in [Blood `0.0.22`](https://github.com/anomalyco/blood) and Apple Metal for Apple Silicon (tested on M4, 16 GB unified memory). It is built to run up to **16 concurrent local agents sharing one long prompt** by reading the shared KV cache **once per step** instead of once per agent.
 
 - **Single self-contained binary:** **491 KB** (`502,614` bytes) with all Metal shaders embedded, vs **21.3 MB** (`22,345,648` bytes) for `llama-batched-bench` + its linked `@rpath` dylibs (**44.5× smaller**; smaller feature set).
 - **Unmodified HuggingFace GGUF:** zero-copy `mmap` straight into unified GPU memory via `newBufferWithBytesNoCopy` (`Q4_0`, `Q4_1`, `Q6_K`, `F32` selected per tensor).

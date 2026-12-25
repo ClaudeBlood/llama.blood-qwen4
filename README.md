@@ -1,17 +1,41 @@
-# blood.cpp
+<div align="center">
 
-<p align="center">
+# llama.blood
+
+**`llama.cpp` rewritten from scratch in [Blood `0.0.22`](https://github.com/anomalyco/blood) + Apple Metal** *(repo: `blood.cpp`)*
+
+`491 KB` single binary · Zero C++ · Zero network access (enforced by the Blood compiler) · Up to **16 local agents** reading the shared KV cache **once per step**
+
+<p>
+  <a href="https://github.com/Heman10x-NGU/blood.cpp/stargazers"><img src="https://img.shields.io/github/stars/Heman10x-NGU/blood.cpp?style=flat-square&color=E81728" alt="GitHub stars"></a>
+  <img src="https://img.shields.io/badge/Blood-0.0.22-E81728?style=flat-square" alt="Blood 0.0.22">
+  <img src="https://img.shields.io/badge/Apple_Silicon-Metal-111111?style=flat-square" alt="Apple Silicon Metal">
+  <img src="https://img.shields.io/badge/binary-491_KB-E81728?style=flat-square" alt="491 KB binary">
+  <img src="https://img.shields.io/badge/network-zero_.Net_cap-111111?style=flat-square" alt="Zero network capability">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License"></a>
+</p>
+
+<p>
   <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/blood_cpp_launch_demo_v2_38s.mp4">
-    <img src="assets/demo_v2_preview.gif" alt="blood.cpp launch demo (v2, 38s)" width="760">
+    <img src="assets/demo_v2_preview.gif" alt="llama.blood (blood.cpp) launch demo (v2, 38s)" width="760">
   </a>
 </p>
 
-<p align="center">
+<p>
   <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/blood_cpp_launch_demo_v2_38s.mp4"><b>Watch with sound (v2, 38s · 1080p60)</b></a> ·
   <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/blood_cpp_launch_demo_v1_31s.mp4">Alternative cut (v1, 31.5s · 1080p60)</a>
 </p>
 
-A native LLM inference engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood) and Apple Metal for Apple Silicon (M4, 16 GB unified memory), built to run up to **16 concurrent local agents sharing one long prompt** by reading the shared KV cache **once per step** instead of once per agent.
+<p>
+  <b>If you like bare-metal local inference, drop a star ⭐</b><br>
+  PRs welcome for <b>Windows / Linux (CUDA, Vulkan)</b>, <b>Qwen3 / Gemma / Llama-3.1-8B</b>, <b>sampling</b>, and <b>bigger Macs (M1–M5 Pro/Max/Ultra)</b>.
+</p>
+
+</div>
+
+---
+
+**`llama.blood`** (published at `Heman10x-NGU/blood.cpp`) is a ground-up native LLM inference engine in [Blood `0.0.22`](https://github.com/anomalyco/blood) and Apple Metal for Apple Silicon (tested on M4, 16 GB unified memory). It is built to run up to **16 concurrent local agents sharing one long prompt** by reading the shared KV cache **once per step** instead of once per agent.
 
 - **Single self-contained binary:** **491 KB** (`502,614` bytes) with all Metal shaders embedded, vs **21.3 MB** (`22,345,648` bytes) for `llama-batched-bench` + its linked `@rpath` dylibs (**44.5× smaller**; smaller feature set).
 - **Unmodified HuggingFace GGUF:** zero-copy `mmap` straight into unified GPU memory via `newBufferWithBytesNoCopy` (`Q4_0`, `Q4_1`, `Q6_K`, `F32` selected per tensor).
@@ -24,7 +48,7 @@ A native LLM inference engine written in [Blood `0.0.22`](https://github.com/ano
 
 Even when an engine shares KV cache *memory cells* across concurrent slots (saving RAM and prompt prefill), a per-sequence Metal attention kernel still reads those shared prefix KV bytes from unified memory **N separate times** on every decode step.
 
-`blood.cpp` stores the shared prefix KV cache once (`[L, G, P, D]`) and runs a custom `simdgroup_matrix` Metal kernel (`src/kernels/attn_prefix.metal`) where one threadgroup processes all `8 × (H / G)` query rows for a KV head together (and dispatches two L2-shared 8-agent halves on `grid.x` for 16 agents), reading shared K and V **once per step** while keeping each agent's private reply in a separate tail KV cache (`attn_tail` + `attn_merge`). Quantized weights (`Q4_0`, `Q4_1`, `Q6_K`) are decoded once per step into `simdgroup_matrix` registers and reused across all 8 or 16 rows (`src/kernels/matmul_dec.metal`).
+`llama.blood` stores the shared prefix KV cache once (`[L, G, P, D]`) and runs a custom `simdgroup_matrix` Metal kernel (`src/kernels/attn_prefix.metal`) where one threadgroup processes all `8 × (H / G)` query rows for a KV head together (and dispatches two L2-shared 8-agent halves on `grid.x` for 16 agents), reading shared K and V **once per step** while keeping each agent's private reply in a separate tail KV cache (`attn_tail` + `attn_merge`). Quantized weights (`Q4_0`, `Q4_1`, `Q6_K`) are decoded once per step into `simdgroup_matrix` registers and reused across all 8 or 16 rows (`src/kernels/matmul_dec.metal`).
 
 ---
 

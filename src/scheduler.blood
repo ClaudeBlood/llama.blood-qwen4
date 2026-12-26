@@ -25,6 +25,10 @@ pub struct Agents {
     priv feed_pos: Vec<u32>
     priv feed_tail: Vec<u32>
     priv gr: Graph
+    /// The shared prefix, kept for the repetition penalty.
+    priv prefix: Vec<u32>
+    /// One sampler per agent, or none for greedy decoding.
+    priv samplers: Vec<Sampler>
 }
 
 /// Tail capacity T: the longest suffix plus `max_tokens`, rounded up to a multiple of 64.
@@ -79,8 +83,29 @@ pub fn Agents.open(g: Gpu, m: Model, prefix_ids: [u32], suffixes: Vec<Vec<u32>>,
         feed_pos: zeros.clone(),
         feed_tail: zeros,
         gr: gr,
+        prefix: prefix_ids.to_vec(),
+        samplers: [],
     }
 }
+
+/// Samples instead of taking the argmax. Agent `a` uses seed `p.seed + a`, and its sampler has
+/// already seen the prefix and its suffix. Plain greedy parameters keep the GPU argmax path.
+pub fn Agents.set_sampling(mut ag: Agents, p: SampleParams) {
+    ag.samplers.clear()
+    if p.is_plain_greedy() { return }
+    for a in 0u64..ag.n_agents.to_u64() {
+        let q = p
+        q.seed = p.seed.wrapping_add(a)
+        let s = Sampler.new(q)
+        for t in ag.prefix { s.accept(t) }
+        for t in ag.suffixes[a] { s.accept(t) }
+        ag.samplers.push(s)
+    }
+}
+
+/// Sets the end-of-generation ids that stop an agent, or that `ignore_eos` bans, usually
+/// `tok.eog`. Fails on an id outside the model's vocabulary.
+pub fn Agents.set_eog(mut ag: Agents, ids: Vec<u32>) fails { GpuError } { ag.gr.set_eog(ids)? }
 
 /// True once every agent has stopped.
 pub fn Agents.finished(ag: Agents) -> bool {
@@ -104,15 +129,19 @@ pub fn Agents.step(mut ag: Agents) -> Vec<bool> needs { GpuSys } fails { GpuErro
     }
     let t0 = std.perf.now_ns()
     let out = ag.gr.decode_step_ex(ag.feed_tok, ag.feed_pos, ag.feed_tail, ag.n_agents, ag.ignore_eos)?
-    let t1 = std.perf.now_ns()
-    ag.step_ns.push(t1 - t0)
     ag.step_gpu_ns.push(ag.gr.last_gpu_ns)
     for a in 0u64..n {
         if ag.done[a] { continue }
         // Outputs before the last suffix token are still reading the suffix.
         if s + 1 < ag.suffixes[a].len().to_u32() { continue }
         let t = out[a]
-        if !ag.ignore_eos && is_eog(t) {
+        if !ag.samplers.is_empty() {
+            let row = ag.gr.logits_row(a.to_u32())?
+            if ag.ignore_eos { ban(mut row, ag.gr.eog)? }
+            t = ag.samplers[a].sample(mut row)?
+            ag.samplers[a].accept(t)
+        }
+        if !ag.ignore_eos && ag.gr.eog.contains(t) {
             ag.done[a] = true
             continue
         }
@@ -120,6 +149,8 @@ pub fn Agents.step(mut ag: Agents) -> Vec<bool> needs { GpuSys } fails { GpuErro
         got[a] = true
         if ag.generated[a].len() >= ag.max_tokens.to_u64() { ag.done[a] = true }
     }
+    // Wall time of the whole step: the GPU work plus every row's readback and draw.
+    ag.step_ns.push(std.perf.now_ns() - t0)
     ag.steps += 1
     got
 }

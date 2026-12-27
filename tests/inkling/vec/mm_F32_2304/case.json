@@ -1,0 +1,31 @@
+{
+ "tensor": "blk.0.ffn_gate_inp.weight",
+ "ggml_type": 0,
+ "n_in": 2304,
+ "n_out": 128,
+ "rows": 5,
+ "row_bytes": 9216,
+ "files": {
+  "w": {
+   "file": "w.bin",
+   "shape": [
+    128,
+    9216
+   ]
+  },
+  "x": {
+   "file": "x.f32",
+   "shape": [
+    5,
+    2304
+   ]
+  },
+  "y": {
+   "file": "y.f32",
+   "shape": [
+    5,
+    128
+   ]
+  }
+ }
+}

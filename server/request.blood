@@ -18,6 +18,8 @@ pub struct Host {
     pub ctx: u32
     /// Longest token in bytes, to refuse a hopeless prompt before it is tokenized.
     pub widest: u64
+    /// Optional model-specific sampling defaults (e.g. GGUF defaults for Inkling 2).
+    pub default_sp: Option<bcpp.SampleParams> = .None
 }
 
 /// A checked generation request.
@@ -60,6 +62,12 @@ pub fn need_str(v: std.json.Value, key: str) -> str fails { Refused } {
     s
 }
 
+pub fn opt_str(v: std.json.Value, key: str) -> str fails { Refused } {
+    let .Some(x) = field(v, key) else { return "" }
+    let .Some(s) = x.as_str() else { fail bad("$key must be a string") }
+    s
+}
+
 pub fn opt_bool(v: std.json.Value, key: str) -> bool fails { Refused } {
     let .Some(x) = field(v, key) else { return false }
     let .Some(b) = x.as_bool() else { fail bad("$key must be true or false") }
@@ -84,7 +92,23 @@ priv fn opt_num(v: std.json.Value, key: str, dflt: f32, lo: f64, hi: f64) -> f32
 
 /// Sampling fields, with llama.cpp's defaults for absent ones. `clock` seeds a request without a seed.
 pub fn sampling(v: std.json.Value, clock: u64) -> bcpp.SampleParams fails { Refused } {
-    let top_k: u32 = 40
+    let dflt = bcpp.SampleParams {
+        temperature: 0.8f32, top_k: 40, top_p: 0.95f32, min_p: 0.05f32,
+        repeat_penalty: 1.0f32, repeat_last_n: 64, seed: clock,
+    }
+    sampling_with_defaults(v, clock, dflt)?
+}
+
+/// Sampling fields for `h`, using `h.default_sp` when set, else llama.cpp's defaults.
+pub fn sampling_for(h: Host, v: std.json.Value, clock: u64) -> bcpp.SampleParams fails { Refused } {
+    if h.default_sp is .Some(d) {
+        return sampling_with_defaults(v, clock, d)?
+    }
+    sampling(v, clock)?
+}
+
+priv fn sampling_with_defaults(v: std.json.Value, clock: u64, dflt: bcpp.SampleParams) -> bcpp.SampleParams fails { Refused } {
+    let top_k = dflt.top_k
     if field(v, "top_k") is .Some(x) {
         let .Some(k) = x.as_u64() else { fail bad("top_k must be a whole number of 0 or more") }
         top_k = std.num.min(k, 4_294_967_295u64).to_u32()
@@ -95,14 +119,34 @@ pub fn sampling(v: std.json.Value, clock: u64) -> bcpp.SampleParams fails { Refu
         if x.as_u64() is .Some(s) { seed = s } else if x.as_i64() is .None { fail bad("seed must be a whole number") }
     }
     bcpp.SampleParams {
-        temperature: opt_num(v, "temperature", 0.8f32, 0.0, 100.0)?,
+        temperature: opt_num(v, "temperature", dflt.temperature, 0.0, 100.0)?,
         top_k: top_k,
-        top_p: opt_num(v, "top_p", 0.95f32, 0.0, 1.0)?,
-        min_p: opt_num(v, "min_p", 0.05f32, 0.0, 1.0)?,
-        repeat_penalty: opt_num(v, "repeat_penalty", 1.0f32, 0.01, 100.0)?,
-        repeat_last_n: 64,
+        top_p: opt_num(v, "top_p", dflt.top_p, 0.0, 1.0)?,
+        min_p: opt_num(v, "min_p", dflt.min_p, 0.0, 1.0)?,
+        repeat_penalty: opt_num(v, "repeat_penalty", dflt.repeat_penalty, 0.01, 100.0)?,
+        repeat_last_n: dflt.repeat_last_n,
         seed: seed,
     }
+}
+
+/// Parses `reasoning_effort` (top-level or under `chat_template_kwargs`) for Inkling 2.
+pub fn parse_ink_effort(h: Host, v: std.json.Value) -> bcpp.InkChatOptions fails { Refused } {
+    let eff: Option<std.json.Value> = field(v, "reasoning_effort")
+    let enable_thinking: Option<bool> = .None
+    if field(v, "chat_template_kwargs") is .Some(k) {
+        if !k.is_object() { fail bad("chat_template_kwargs must be a JSON object") }
+        if eff is .None { eff = field(k, "reasoning_effort") }
+        if field(k, "enable_thinking") is .Some(_) {
+            enable_thinking = .Some(opt_bool(k, "enable_thinking")?)
+        }
+    }
+    if eff is .Some(ev) {
+        return bcpp.ink_parse_effort_json(.Some(ev)) catch { bcpp.GpuError { message } => fail bad(message) }
+    }
+    if enable_thinking is .Some(false) || (enable_thinking is .None && h.no_think) {
+        return bcpp.InkChatOptions { effort: bcpp.InkEffort.Off, effort_value: .None, add_generation_prompt: false }
+    }
+    bcpp.InkChatOptions {}
 }
 
 /// Stop strings: a string or a list of strings.
@@ -169,14 +213,25 @@ priv fn longest_run(s: str) -> u64 {
 
 /// Prompt tokens for a conversation. `tools` are OpenAI-style tool objects.
 pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_think: bool) -> Vec<u32> fails { Refused } {
+    let opts = if no_think {
+        bcpp.InkChatOptions { effort: bcpp.InkEffort.Off, effort_value: .None, add_generation_prompt: false }
+    } else {
+        bcpp.InkChatOptions {}
+    }
+    build_prompt_with_opts(h, msgs, tools, no_think, opts)?
+}
+
+/// Prompt tokens for a conversation with explicit Inkling 2 chat options.
+pub fn build_prompt_with_opts(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_think: bool, ink_opts: bcpp.InkChatOptions) -> Vec<u32> fails { Refused } {
     if msgs.len() == 0 { fail bad("messages must not be empty") }
     let indent: u64 = if h.style == bcpp.ChatStyle.Llama3 { 4 } else { 0 }
     let texts: Vec<str> = [json_text(t, indent) for t in tools]
     let bytes: u64 = 0
     let run: u64 = 0
     for m in msgs {
-        bytes += m.text.len()
+        bytes += m.text.len() + m.reasoning.len() + m.name.len()
         run = std.num.max(run, longest_run(m.text))
+        run = std.num.max(run, longest_run(m.reasoning))
         for c in m.calls {
             bytes += c.args.len()
             run = std.num.max(run, longest_run(c.args))
@@ -189,9 +244,14 @@ pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_t
     let least = bytes / h.widest
     if least > h.ctx.to_u64() { fail bad("the prompt has at least $least tokens, more than the context size of ${h.ctx}") }
     if run > MAX_RUN { fail bad("the prompt has $run bytes in a row without a space, more than the limit of $MAX_RUN") }
-    let ids = bcpp.chat_encode_tools(h.tok, h.style, msgs, texts) catch { bcpp.GpuError { message } => fail bad(message) }
-    if no_think && h.style == bcpp.ChatStyle.ChatMl {
-        bcpp.chat_no_think(h.tok, h.style, mut ids) catch { bcpp.GpuError { message } => fail bad(message) }
+    let ids: Vec<u32> = if h.style == bcpp.ChatStyle.Inkling2 {
+        bcpp.ink_encode_prompt(h.tok, msgs, tools, ink_opts) catch { bcpp.GpuError { message } => fail bad(message) }
+    } else {
+        let out = bcpp.chat_encode_tools(h.tok, h.style, msgs, texts) catch { bcpp.GpuError { message } => fail bad(message) }
+        if no_think && h.style == bcpp.ChatStyle.ChatMl {
+            bcpp.chat_no_think(h.tok, h.style, mut out) catch { bcpp.GpuError { message } => fail bad(message) }
+        }
+        out
     }
     if ids.len() > h.ctx.to_u64() { fail bad("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}") }
     ids

@@ -1,0 +1,724 @@
+/// Inkling 2 chat prompt formatting (with tools) and token-ID answer parser.
+/// Prompt rules ported from `tests/inkling/ref/chat_template.jinja`.
+namespace bcpp
+
+/// One piece of an Inkling 2 prompt: either a template control token or plain text.
+/// Only `Special` pieces are mapped to special token IDs; `Plain` pieces are always tokenized
+/// via `Tokenizer.encode_text` so user, tool, and file text can never become control tokens.
+@derive(Eq, std.Show)
+pub enum InkPiece {
+    Special(str)
+    Plain(str)
+}
+
+/// One event emitted while parsing an Inkling 2 model answer from token IDs.
+@derive(Eq, std.Show)
+pub enum InkAnswerEvent {
+    Thinking(str)
+    Text(str)
+    ToolCall { name: str, arguments: str }
+}
+
+priv fn inkc_json_push(v: std.json.Value, sort_keys: bool, mut out: str) {
+    match v {
+        .List { items } => {
+            out.push("[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push(",") }
+                inkc_json_push(items[i], sort_keys, mut out)
+            }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            let n = keys.len()
+            let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+            for i in 0u64..n { idx.push(i) }
+            if sort_keys {
+                for a in 1u64..n {
+                    let ki = idx[a]
+                    let b = a
+                    while b > 0u64 && std.text.cmp(keys[idx[b - 1u64]], keys[ki]) == Ordering.Greater {
+                        idx[b] = idx[b - 1u64]
+                        b -= 1u64
+                    }
+                    idx[b] = ki
+                }
+            }
+            out.push("{")
+            for pos in 0u64..n {
+                if pos > 0u64 { out.push(",") }
+                let k = idx[pos]
+                out.push(std.json.encode<str>(keys[k]))
+                out.push(":")
+                inkc_json_push(values[k], sort_keys, mut out)
+            }
+            out.push("}")
+        }
+        _ => out.push(v.encode()),
+    }
+}
+
+priv fn inkc_push_plain(mut out: Vec<InkPiece>, s: str) {
+    if !s.is_empty() { out.push(InkPiece.Plain(s.clone())) }
+}
+
+priv fn inkc_push_special(mut out: Vec<InkPiece>, s: str) {
+    out.push(InkPiece.Special(s.clone()))
+}
+
+priv fn inkc_resolve_effort(opts: InkChatOptions) -> str fails { GpuError } {
+    if opts.effort_value is .Some(v) {
+        if !std.f32.is_finite(v) || v < 0.0f32 || v > 0.99f32 {
+            fail GpuError { message: "reasoning_effort must be in [0.0, 0.99]" }
+        }
+        if v == 0.0f32 { return "0" }
+        let s: str = ""
+        std.text.push_f32_shortest(mut s, v)
+        return s
+    }
+    opts.effort.level_str()
+}
+
+priv fn inkc_emit_effort(mut out: Vec<InkPiece>, level: str) {
+    out.push(InkPiece.Special("<|message_system|>"))
+    out.push(InkPiece.Special("<|content_text|>"))
+    out.push(InkPiece.Plain("Thinking effort level: $level"))
+    out.push(InkPiece.Special("<|end_message|>"))
+}
+
+priv fn inkc_emit_tools_json(mut out: Vec<InkPiece>, tools: [std.json.Value]) fails { GpuError } {
+    if tools.is_empty() { return }
+    let rendered: str = "["
+    for i in 0u64..tools.len() {
+        if i > 0u64 { rendered.push(",") }
+        let v = tools[i]
+        if !v.is_object() { fail GpuError { message: "tool declaration $i must be a JSON object" } }
+        let tool_type: str = "function"
+        if v.get_view("type") is .Some(tv) {
+            if tv.as_str() is .Some(ts) {
+                if !ts.is_empty() { tool_type = ts }
+            }
+        }
+        let fn_val = try { v.get("function")? } catch { _ => v }
+        if !fn_val.is_object() { fail GpuError { message: "tool declaration $i function must be a JSON object" } }
+        let nv = fn_val.get("name") catch {
+            NotFound { .. } => fail GpuError { message: "tool declaration $i missing name" }
+        }
+        let .Some(name) = nv.as_str() else { fail GpuError { message: "tool declaration $i missing string name" } }
+        let desc: str = ""
+        if fn_val.get_view("description") is .Some(dv) {
+            if dv.as_str() is .Some(ds) { desc = ds }
+        }
+        let params_json: str = "{}"
+        if fn_val.get_view("parameters") is .Some(pv) {
+            if !pv.is_null() {
+                let is_empty_str = pv.as_str() is .Some("")
+                let is_false = pv.as_bool() is .Some(false)
+                if !is_empty_str && !is_false {
+                    let pval = try { fn_val.get("parameters")? } catch { _ => std.json.Value.Null }
+                    let tmp: str = ""
+                    inkc_json_push(pval, true, mut tmp)
+                    params_json = tmp
+                }
+            }
+        }
+        rendered.push("{\"description\":")
+        rendered.push(std.json.encode<str>(desc))
+        rendered.push(",\"name\":")
+        rendered.push(std.json.encode<str>(name))
+        rendered.push(",\"parameters\":")
+        rendered.push(params_json)
+        rendered.push(",\"type\":")
+        rendered.push(std.json.encode<str>(tool_type))
+        rendered.push("}")
+    }
+    rendered.push("]")
+    out.push(InkPiece.Special("<|message_system|>"))
+    out.push(InkPiece.Plain("tool_declare"))
+    out.push(InkPiece.Special("<|content_xml|>"))
+    out.push(InkPiece.Plain(rendered))
+    out.push(InkPiece.Special("<|end_message|>"))
+}
+
+/// Concatenates pieces into the rendered template text (markers + plain text).
+pub fn ink_pieces_to_text(pieces: [InkPiece]) -> str {
+    let out: str = ""
+    for p in pieces {
+        match p {
+            .Special(s) => out.push(s)
+            .Plain(s) => out.push(s)
+        }
+    }
+    out
+}
+
+/// Encodes prompt pieces to token IDs: only `Special` pieces become special token IDs,
+/// while adjacent `Plain` pieces are merged and tokenized strictly via `Tokenizer.encode_text`.
+pub fn ink_encode_pieces(tok: Tokenizer, pieces: [InkPiece]) -> Vec<u32> fails { GpuError } {
+    let ids: Vec<u32> = []
+    let plain: str = ""
+    for p in pieces {
+        match p {
+            .Plain(s) => plain.push(s)
+            .Special(name) => {
+                if !plain.is_empty() {
+                    for id in tok.encode_text(plain) { ids.push(id) }
+                    plain = ""
+                }
+                let .Some(sid) = tok.special_id(name) else {
+                    fail GpuError { message: "this vocabulary has no special token $name" }
+                }
+                ids.push(sid)
+            }
+        }
+    }
+    if !plain.is_empty() {
+        for id in tok.encode_text(plain) { ids.push(id) }
+    }
+    ids
+}
+
+priv fn inkc_role_tok(r: ChatRole) -> str {
+    match r {
+        .System => "<|message_system|>",
+        .User => "<|message_user|>",
+        .Assistant => "<|message_model|>",
+        .Tool => "<|message_tool|>",
+    }
+}
+
+priv fn inkc_format_args_obj(v: std.json.Value, fn_name: str) -> str fails { GpuError } {
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+            for i in 0u64..n { idx.push(i) }
+            for a in 1u64..n {
+                let ki = idx[a]
+                let k = a
+                while k > 0u64 && std.text.cmp(keys[idx[k - 1u64]], keys[ki]) == Ordering.Greater {
+                    idx[k] = idx[k - 1u64]
+                    k -= 1u64
+                }
+                idx[k] = ki
+            }
+            let s: str = "{"
+            for pos in 0u64..n {
+                if pos > 0u64 { s.push(",") }
+                let j = idx[pos]
+                s.push(std.json.encode<str>(keys[j]))
+                s.push(":")
+                inkc_json_push(values[j], false, mut s)
+            }
+            s.push("}")
+            s
+        }
+        _ => fail GpuError { message: "tool call arguments for $fn_name must be an object" }
+    }
+}
+
+priv fn inkc_emit_call(mut out: Vec<InkPiece>, msg_name: str, fn_name: str, args_obj: std.json.Value) fails { GpuError } {
+    if !msg_name.is_empty() && msg_name != fn_name {
+        fail GpuError { message: "assistant name $msg_name does not match its tool call $fn_name" }
+    }
+    let args_json = inkc_format_args_obj(args_obj, fn_name)?
+    out.push(InkPiece.Special("<|message_model|>"))
+    inkc_push_plain(mut out, fn_name)
+    out.push(InkPiece.Special("<|content_invoke_tool_json|>"))
+    let body: str = "{\"name\":"
+    body.push(std.json.encode<str>(fn_name))
+    body.push(",\"args\":")
+    body.push(args_json)
+    body.push("}")
+    out.push(InkPiece.Plain(body))
+    out.push(InkPiece.Special("<|end_message|>"))
+}
+
+priv fn inkc_header_name(msgs: [ChatMsg], m: ChatMsg) -> str {
+    if m.role == ChatRole.Tool {
+        if !m.name.is_empty() { return m.name.clone() }
+        if !m.tool_call_id.is_empty() {
+            let out: str = ""
+            for prev in msgs {
+                if prev.role == ChatRole.Assistant {
+                    for tc in prev.calls {
+                        if !tc.id.is_empty() && tc.id == m.tool_call_id { out.push(tc.name) }
+                    }
+                }
+            }
+            return out
+        }
+        return ""
+    }
+    if m.role == ChatRole.Assistant && !m.name.is_empty() { return m.name.clone() }
+    ""
+}
+
+priv fn inkc_empty_obj() -> std.json.Value {
+    (std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }).finish()
+}
+
+/// Builds Inkling 2 prompt pieces from typed `ChatMsg`s and parsed JSON tool declarations.
+pub fn ink_prompt_pieces(msgs: [ChatMsg], tools: [std.json.Value], opts: InkChatOptions) -> Vec<InkPiece> fails { GpuError } {
+    let level = inkc_resolve_effort(opts)?
+    let out: Vec<InkPiece> = []
+    inkc_emit_tools_json(mut out, tools)?
+    let effort_emitted = false
+    for i in 0u64..msgs.len() {
+        let m = msgs[i]
+        if !effort_emitted && m.role != ChatRole.System {
+            inkc_emit_effort(mut out, level)
+            effort_emitted = true
+        }
+        let rtok = inkc_role_tok(m.role)
+        let hname = inkc_header_name(msgs, m)
+
+        if m.role == ChatRole.Assistant && !m.reasoning.is_empty() {
+            inkc_push_special(mut out, rtok)
+            inkc_push_plain(mut out, hname)
+            inkc_push_special(mut out, "<|content_thinking|>")
+            inkc_push_plain(mut out, m.reasoning)
+            inkc_push_special(mut out, "<|end_message|>")
+        }
+
+        let skip_empty = m.role == ChatRole.Assistant && (!m.calls.is_empty() || !m.reasoning.is_empty())
+        if !m.text.is_empty() || !skip_empty {
+            inkc_push_special(mut out, rtok)
+            inkc_push_plain(mut out, hname)
+            inkc_push_special(mut out, "<|content_text|>")
+            inkc_push_plain(mut out, m.text)
+            inkc_push_special(mut out, "<|end_message|>")
+        }
+
+        if m.role == ChatRole.Assistant && !m.calls.is_empty() {
+            for tc in m.calls {
+                let raw = tc.args.trim()
+                let args_val = if raw.is_empty() {
+                    inkc_empty_obj()
+                } else {
+                    std.json.Value.parse(raw) catch {
+                        std.json.Bad { .. } => fail GpuError { message: "invalid JSON in tool call arguments for ${tc.name}" }
+                    }
+                }
+                inkc_emit_call(mut out, m.name, tc.name, args_val)?
+            }
+        }
+
+        if m.role == ChatRole.Assistant {
+            out.push(InkPiece.Special("<|content_model_end_sampling|>"))
+        }
+    }
+    if !effort_emitted {
+        inkc_emit_effort(mut out, level)
+    }
+    if opts.add_generation_prompt {
+        out.push(InkPiece.Special("<|message_model|>"))
+    }
+    out
+}
+
+/// Encodes `msgs` + `tools` into Inkling 2 token IDs with strict anti-injection.
+pub fn ink_encode_prompt(tok: Tokenizer, msgs: [ChatMsg], tools: [std.json.Value], opts: InkChatOptions) -> Vec<u32> fails { GpuError } {
+    let pieces = ink_prompt_pieces(msgs, tools, opts)?
+    ink_encode_pieces(tok, pieces)?
+}
+
+/// Parses an effort JSON value (string name or float in `[0.0, 0.99]`) into `InkChatOptions`.
+pub fn ink_parse_effort_json(v: Option<std.json.Value>) -> InkChatOptions fails { GpuError } {
+    let .Some(x) = v else { return InkChatOptions {} }
+    if x.is_null() { return InkChatOptions {} }
+    if x.as_str() is .Some(s) {
+        let e = InkEffort.parse(s)?
+        return InkChatOptions { effort: e, effort_value: .None, add_generation_prompt: false }
+    }
+    if x.as_f64() is .Some(num) {
+        if !std.f64.is_finite(num) || num < 0.0 || num > 0.99 {
+            fail GpuError { message: "reasoning_effort must be in [0.0, 0.99]" }
+        }
+        return InkChatOptions { effort: InkEffort.High, effort_value: .Some(num.to_f32()), add_generation_prompt: false }
+    }
+    fail GpuError { message: "Unknown reasoning_effort" }
+}
+
+priv fn inkc_json_header_name(messages: std.json.Value, m: std.json.Value, role: str) -> str {
+    if role == "tool" {
+        if m.get_view("name") is .Some(nv) {
+            if nv.as_str() is .Some(s) && !s.is_empty() { return s }
+        }
+        if m.get_view("tool_call_id") is .Some(iv) {
+            if iv.as_str() is .Some(cid) && !cid.is_empty() {
+                let out: str = ""
+                for i in 0u64..messages.len() {
+                    let .Some(prev) = messages.at_view(i) else { break }
+                    let is_asst = if prev.get_view("role") is .Some(rv) { rv.as_str() is .Some("assistant") } else { false }
+                    if !is_asst { continue }
+                    let .Some(tcs) = prev.get_view("tool_calls") else { continue }
+                    if !tcs.is_array() { continue }
+                    for j in 0u64..tcs.len() {
+                        let .Some(tc) = tcs.at_view(j) else { break }
+                        let id_match = if tc.get_view("id") is .Some(tv) { tv.as_str() is .Some(tid) && tid == cid } else { false }
+                        if !id_match { continue }
+                        if tc.get_view("function") is .Some(fv) {
+                            if fv.get_view("name") is .Some(fnv) {
+                                if fnv.as_str() is .Some(fname) { out.push(fname) }
+                            }
+                        }
+                    }
+                }
+                return out
+            }
+        }
+        return ""
+    }
+    if role == "assistant" {
+        if m.get_view("name") is .Some(nv) {
+            if nv.as_str() is .Some(s) && !s.is_empty() { return s }
+        }
+    }
+    ""
+}
+
+/// Renders JSON `messages`, optional JSON `tools` array/null, and optional `effort` directly
+/// according to `tests/inkling/ref/chat_template.jinja`. Refuses invalid inputs with `GpuError`.
+pub fn ink_prompt_pieces_from_json(messages: std.json.Value, tools: std.json.Value, effort: Option<std.json.Value>) -> Vec<InkPiece> fails { GpuError } {
+    let opts = ink_parse_effort_json(effort)?
+    let level = inkc_resolve_effort(opts)?
+    let out: Vec<InkPiece> = []
+    if !tools.is_null() {
+        if !tools.is_array() { fail GpuError { message: "tools must be an array or null" } }
+        let tlist: Vec<std.json.Value> = []
+        for i in 0u64..tools.len() {
+            let .Some(t) = tools.at_view(i) else { break }
+            tlist.push(t.to_owned())
+        }
+        inkc_emit_tools_json(mut out, tlist)?
+    }
+    if !messages.is_array() { fail GpuError { message: "messages must be an array" } }
+    let effort_emitted = false
+    for i in 0u64..messages.len() {
+        let .Some(m) = messages.at_view(i) else { break }
+        if !m.is_object() { fail GpuError { message: "message $i must be an object" } }
+        let role = if m.get_view("role") is .Some(rv) {
+            let .Some(rs) = rv.as_str() else { fail GpuError { message: "message role must be a string" } }
+            rs
+        } else {
+            fail GpuError { message: "message role is missing" }
+        }
+        let rtok = match role {
+            "user" => "<|message_user|>",
+            "assistant" => "<|message_model|>",
+            "system" => "<|message_system|>",
+            "tool" => "<|message_tool|>",
+            _ => fail GpuError { message: "Unknown message role: $role" },
+        }
+        if !effort_emitted && role != "system" {
+            inkc_emit_effort(mut out, level)
+            effort_emitted = true
+        }
+        let hname = inkc_json_header_name(messages, m, role)
+        let msg_name = if m.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+
+        let has_reasoning = false
+        if role == "assistant" {
+            if m.get_view("reasoning_content") is .Some(rcv) {
+                if rcv.as_str() is .Some(rc) && !rc.is_empty() {
+                    has_reasoning = true
+                    inkc_push_special(mut out, rtok)
+                    inkc_push_plain(mut out, hname)
+                    inkc_push_special(mut out, "<|content_thinking|>")
+                    inkc_push_plain(mut out, rc)
+                    inkc_push_special(mut out, "<|end_message|>")
+                }
+            }
+        }
+
+        let has_calls = false
+        if m.get_view("tool_calls") is .Some(tcv) {
+            if tcv.is_array() && tcv.len() > 0u64 { has_calls = true }
+        }
+
+        if m.get_view("content") is .Some(cv) && !cv.is_null() {
+            if cv.as_str() is .Some(cs) {
+                let skip = role == "assistant" && (has_calls || has_reasoning)
+                if !cs.is_empty() || !skip {
+                    inkc_push_special(mut out, rtok)
+                    inkc_push_plain(mut out, hname)
+                    inkc_push_special(mut out, "<|content_text|>")
+                    inkc_push_plain(mut out, cs)
+                    inkc_push_special(mut out, "<|end_message|>")
+                }
+            } else if cv.is_array() && cv.len() > 0u64 {
+                for pi in 0u64..cv.len() {
+                    let .Some(part) = cv.at_view(pi) else { break }
+                    if part.as_str() is .Some(ps) {
+                        inkc_push_special(mut out, rtok)
+                        inkc_push_plain(mut out, hname)
+                        inkc_push_special(mut out, "<|content_text|>")
+                        inkc_push_plain(mut out, ps)
+                        inkc_push_special(mut out, "<|end_message|>")
+                    } else if part.is_object() {
+                        let ptype = if part.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "text" }
+                        if ptype == "text" || ptype == "input_text" || ptype.is_empty() {
+                            let tp = if part.get_view("text") is .Some(tx) { tx.as_str() ?? "" } else { "" }
+                            inkc_push_special(mut out, rtok)
+                            inkc_push_plain(mut out, hname)
+                            inkc_push_special(mut out, "<|content_text|>")
+                            inkc_push_plain(mut out, tp)
+                            inkc_push_special(mut out, "<|end_message|>")
+                        } else if ptype == "image" || ptype == "input_image" || ptype == "image_url" {
+                            if role != "user" && role != "tool" {
+                                fail GpuError { message: "Image content is only supported for user and tool messages" }
+                            }
+                            inkc_push_special(mut out, rtok)
+                            inkc_push_plain(mut out, hname)
+                            inkc_push_special(mut out, "<|content_image|>")
+                            inkc_push_special(mut out, "<|unused_200054|>")
+                            inkc_push_special(mut out, "<|end_message|>")
+                        } else if ptype == "audio" || ptype == "input_audio" || ptype == "audio_url" {
+                            fail GpuError { message: "Inkling 2 does not accept audio input" }
+                        } else {
+                            fail GpuError { message: "Unsupported content part type: $ptype" }
+                        }
+                    } else {
+                        fail GpuError { message: "Unsupported content part" }
+                    }
+                }
+            }
+        }
+
+        if role == "assistant" && has_calls {
+            let .Some(tcs) = m.get_view("tool_calls") else { break }
+            for j in 0u64..tcs.len() {
+                let .Some(tc) = tcs.at_view(j) else { break }
+                let .Some(fn_v) = tc.get_view("function") else { fail GpuError { message: "tool call missing function" } }
+                let .Some(fn_nv) = fn_v.get_view("name") else { fail GpuError { message: "tool call function name must be a string" } }
+                let .Some(fn_name) = fn_nv.as_str() else { fail GpuError { message: "tool call function name must be a string" } }
+                let args_val = if fn_v.get_view("arguments") is .Some(av) && !av.is_null() {
+                    if av.as_str() is .Some(_) {
+                        fail GpuError { message: "tool call arguments must be a parsed object, not a JSON string; canonicalize upstream" }
+                    }
+                    if !av.is_object() {
+                        fail GpuError { message: "tool call arguments must be an object" }
+                    }
+                    av.to_owned()
+                } else {
+                    inkc_empty_obj()
+                }
+                inkc_emit_call(mut out, msg_name, fn_name, args_val)?
+            }
+        }
+
+        if role == "assistant" {
+            out.push(InkPiece.Special("<|content_model_end_sampling|>"))
+        }
+    }
+    if !effort_emitted {
+        inkc_emit_effort(mut out, level)
+    }
+    out
+}
+
+/// Control token IDs used by Inkling 2 model outputs.
+/// Parsing works strictly on token IDs so plain text that spells out a marker is never mistaken for one.
+@derive(Copy, Eq)
+pub struct InkAnswerIds {
+    pub msg_model: Option<u32>
+    pub content_thinking: Option<u32>
+    pub content_text: Option<u32>
+    pub content_invoke_tool_json: Option<u32>
+    pub end_message: Option<u32>
+    pub end_sampling: Option<u32>
+}
+
+pub fn InkAnswerIds.from_tokenizer(tok: Tokenizer) -> InkAnswerIds {
+    InkAnswerIds {
+        msg_model: tok.special_id("<|message_model|>"),
+        content_thinking: tok.special_id("<|content_thinking|>"),
+        content_text: tok.special_id("<|content_text|>"),
+        content_invoke_tool_json: tok.special_id("<|content_invoke_tool_json|>"),
+        end_message: tok.special_id("<|end_message|>"),
+        end_sampling: tok.special_id("<|content_model_end_sampling|>"),
+    }
+}
+
+priv fn inkc_is_id(opt: Option<u32>, id: u32) -> bool {
+    if opt is .Some(x) { x == id } else { false }
+}
+
+/// Parses the JSON payload of an Inkling 2 `<|content_invoke_tool_json|>` block.
+/// Expected form: `{"name": NAME, "args": {...}}`.
+/// Broken or truncated JSON never crashes: returns the raw payload as-is.
+pub fn ink_parse_tool_json(header_name: str, raw: str) -> InkAnswerEvent {
+    let trimmed = raw.trim()
+    if (try std.json.Value.parse(trimmed)) is .Ok(v) && v.is_object() {
+        let name: str = ""
+        if v.get_view("name") is .Some(nv) {
+            if nv.as_str() is .Some(ns) && !ns.is_empty() { name = ns }
+        }
+        if name.is_empty() { name = header_name.clone() }
+        let args: str = "{}"
+        if v.get_view("args") is .Some(av) {
+            args = if av.as_str() is .Some(s) { s } else { av.encode() }
+        } else if v.get_view("arguments") is .Some(av) {
+            args = if av.as_str() is .Some(s) { s } else { av.encode() }
+        }
+        return InkAnswerEvent.ToolCall { name: name, arguments: args }
+    }
+    InkAnswerEvent.ToolCall { name: header_name.clone(), arguments: raw.clone() }
+}
+
+@derive(Copy, Eq)
+priv enum InkSection {
+    Idle
+    Header
+    Thinking
+    Text
+    ToolJson
+    Done
+}
+
+/// Streaming token-ID state machine for Inkling 2 model outputs.
+pub struct InkAnswerParser {
+    pub ids: InkAnswerIds
+    pub done: bool
+    priv section: InkSection
+    priv header_dec: Utf8Decoder
+    priv header_buf: str
+    priv header_name: str
+    priv body_dec: Utf8Decoder
+    priv tool_buf: str
+}
+
+pub fn InkAnswerParser.new(ids: InkAnswerIds) -> InkAnswerParser {
+    InkAnswerParser {
+        ids: ids,
+        done: false,
+        section: InkSection.Idle,
+        header_dec: Utf8Decoder.new(),
+        header_buf: "",
+        header_name: "",
+        body_dec: Utf8Decoder.new(),
+        tool_buf: "",
+    }
+}
+
+priv fn InkAnswerParser.flush_section(mut p: InkAnswerParser, mut out: Vec<InkAnswerEvent>) {
+    match p.section {
+        .Thinking => {
+            let tail = p.body_dec.finish()
+            if !tail.is_empty() { out.push(InkAnswerEvent.Thinking(tail)) }
+        }
+        .Text => {
+            let tail = p.body_dec.finish()
+            if !tail.is_empty() { out.push(InkAnswerEvent.Text(tail)) }
+        }
+        .ToolJson => {
+            p.tool_buf.push(p.body_dec.finish())
+            let raw = std.mem.take(mut p.tool_buf)
+            let hname = std.mem.take(mut p.header_name)
+            out.push(ink_parse_tool_json(hname, raw))
+        }
+        .Header => {
+            let _ = p.header_dec.finish()
+            p.header_buf = ""
+        }
+        .Idle | .Done => {}
+    }
+    p.body_dec = Utf8Decoder.new()
+}
+
+/// Processes one generated token `(tok_id, tok_bytes)` and returns any ready streaming events.
+pub fn InkAnswerParser.push(mut p: InkAnswerParser, tok_id: u32, tok_bytes: [u8]) -> Vec<InkAnswerEvent> {
+    let out: Vec<InkAnswerEvent> = []
+    if p.done { return out }
+
+    if inkc_is_id(p.ids.end_sampling, tok_id) {
+        p.flush_section(mut out)
+        p.section = InkSection.Done
+        p.done = true
+        return out
+    }
+    if inkc_is_id(p.ids.end_message, tok_id) {
+        p.flush_section(mut out)
+        p.section = InkSection.Idle
+        p.header_name = ""
+        return out
+    }
+    if inkc_is_id(p.ids.msg_model, tok_id) {
+        p.flush_section(mut out)
+        p.header_dec = Utf8Decoder.new()
+        p.header_buf = ""
+        p.header_name = ""
+        p.section = InkSection.Header
+        return out
+    }
+    if inkc_is_id(p.ids.content_thinking, tok_id) {
+        if p.section != InkSection.Header { p.flush_section(mut out) } else {
+            let _ = p.header_dec.finish()
+            p.header_buf = ""
+        }
+        p.body_dec = Utf8Decoder.new()
+        p.section = InkSection.Thinking
+        return out
+    }
+    if inkc_is_id(p.ids.content_text, tok_id) {
+        if p.section != InkSection.Header { p.flush_section(mut out) } else {
+            let _ = p.header_dec.finish()
+            p.header_buf = ""
+        }
+        p.body_dec = Utf8Decoder.new()
+        p.section = InkSection.Text
+        return out
+    }
+    if inkc_is_id(p.ids.content_invoke_tool_json, tok_id) {
+        if p.section == InkSection.Header {
+            p.header_buf.push(p.header_dec.finish())
+            p.header_name = p.header_buf.trim().clone()
+            p.header_buf = ""
+        } else {
+            p.flush_section(mut out)
+            p.header_name = ""
+        }
+        p.body_dec = Utf8Decoder.new()
+        p.tool_buf = ""
+        p.section = InkSection.ToolJson
+        return out
+    }
+
+    match p.section {
+        .Header => {
+            p.header_buf.push(p.header_dec.push(tok_bytes))
+        }
+        .Thinking => {
+            let s = p.body_dec.push(tok_bytes)
+            if !s.is_empty() { out.push(InkAnswerEvent.Thinking(s)) }
+        }
+        .Text => {
+            let s = p.body_dec.push(tok_bytes)
+            if !s.is_empty() { out.push(InkAnswerEvent.Text(s)) }
+        }
+        .ToolJson => {
+            p.tool_buf.push(p.body_dec.push(tok_bytes))
+        }
+        .Idle => {
+            // Plain tokens outside an explicit `<|message_model|>` wrapper (e.g., synthetic models or prefilled text).
+            p.section = InkSection.Text
+            p.body_dec = Utf8Decoder.new()
+            let s = p.body_dec.push(tok_bytes)
+            if !s.is_empty() { out.push(InkAnswerEvent.Text(s)) }
+        }
+        .Done => {}
+    }
+    out
+}
+
+/// Flushes any buffered UTF-8 bytes or incomplete tool call when generation stops early (e.g. `max_tokens`).
+pub fn InkAnswerParser.finish(mut p: InkAnswerParser) -> Vec<InkAnswerEvent> {
+    let out: Vec<InkAnswerEvent> = []
+    if p.done { return out }
+    p.flush_section(mut out)
+    p.section = InkSection.Done
+    p.done = true
+    out
+}
+

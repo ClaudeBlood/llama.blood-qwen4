@@ -2,9 +2,9 @@
 
 **Qwen4 35B on a 16 GB Mac, in [Blood](https://github.com/anomalyco/blood) and Metal.**
 
-A fork of [llama.blood](https://github.com/Heman10x-NGU/llama.blood) by Hemant (MIT) that adds the Qwen4 architecture (`qwen4exp`): linear attention, sparse attention, hyper-connections, 256 experts, the n-gram embedding table read from the SSD, 1- and 2-bit weights, and drafting with the model's own MTP block. Everything about the original engine is in [its README](README-llama.blood.md).
+A fork of [llama.blood](https://github.com/Heman10x-NGU/llama.blood) by Hemant (MIT) that adds [Inkling 2 Mini](#inkling-2-mini) and the Qwen4 architecture (`qwen4exp`): linear attention, sparse attention, hyper-connections, 256 experts, the n-gram embedding table read from the SSD, 1- and 2-bit weights, and drafting with the model's own MTP block. Everything about the original engine is in [its README](README-llama.blood.md).
 
-The Qwen4 code was written by AI agents: Gemini wrote it, Claude planned, reviewed and measured it.
+The Qwen4 and Inkling code was written by AI agents: Gemini wrote it, Claude planned, reviewed and measured it.
 
 ## How fast
 
@@ -58,9 +58,56 @@ python3 tools/chat.py models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
 
 `--draft 0` turns drafting off, `--raw` skips the chat format, `--effort off|low|high|xhigh` sets how long it thinks, `--temp` turns on sampling (and drafting off).
 
+## Inkling 2 Mini
+
+The same engine also runs [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (`inkling2_loop`, 26B mixture of experts) on a 16 GB Mac, and serves it over an OpenAI-style API for coding tools.
+
+Tokens per second while writing. Mac mini with a plain M4 and 16 GB, `Q2_K_XL` from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF), greedy, 128 tokens, mean of two runs, same file and texts for both. llama.cpp is Actual Computer's fork (`80766f59`), measured a few hours earlier the same day.
+
+| Text | this engine | llama.cpp |
+|---|---:|---:|
+| Story | **32.7** | 19.9 |
+| TypeScript | **32.4** | 20.1 |
+| Facts | **32.1** | 20.0 |
+| French | **33.0** | 20.0 |
+| Email | **32.2** | 19.9 |
+| Python | **32.0** | 19.8 |
+| German | **33.0** | 20.0 |
+| List | **32.1** | 19.9 |
+
+- No guessing ahead on either side. Drafters exist for this model and make other engines faster; this engine does not use one yet.
+- Reading a prompt of 1,100 tokens: about 205 tok/s here, 137 for llama.cpp.
+- Four of the eight answers are the same over all 128 tokens. The other four split where two words were nearly tied; llama.cpp also changes its answer at such places when it reads the prompt in smaller pieces.
+- On texts of about 1,000 tokens the inner numbers move away from a float64 reference by 11 to 23 %. Adding tiny noise to the reference moves it just as far, so this is rounding in the model's loops, not a wrong formula. The top six next words were the same, in the same order.
+- It takes about 9.1 GB of GPU memory at 8,192 tokens of context.
+
+```sh
+curl -L -o models/inkling2-mini.gguf https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/resolve/main/Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf
+./blood_cpp ink-run --model models/inkling2-mini.gguf --prompt "Why is the sky blue?" --n 800 --effort low
+blood build llama_blood_server.main --release -o llama-blood-server
+./llama-blood-server models/inkling2-mini.gguf --ctx 16384 --agents 1     # http://127.0.0.1:8080/v1
+```
+
+The server handles tool calls, streaming, `reasoning_effort`, and remembers the conversation, so a follow-up only reads the new part. It serves one request at a time, others wait in line. It listens on this Mac only.
+
+Small coding-agent test (five jobs: write or fix code with tools, then hidden tests), on the Mac mini M4 16 GB, same model file and sampling settings:
+
+| | This server | llama.cpp (`actual-cpp` fork) |
+|---|---|---|
+| Full runs | 4/5, 5/5, 5/5 | 5/5, 4/5 |
+| Rust, C++, QML, writing tests | 12 of 12 | 8 of 8 |
+| JavaScript, with extra tries of that job alone | 2 of 6 | 2 of 5 |
+| Time for the five jobs, on 2026-12-27 | 284, 341 and 230 s | 720 s |
+
+Every JavaScript miss is the same kind of slip in the model's code: it formats very small amounts wrongly. Both programs get it, and the samples are too small to rank them on quality. The times also depend on how much the model chose to write; llama.cpp ran with a 32,768-token context, this server with 16,384.
+
+The model thinks before every answer, also at `none`: allow about 1,500 extra tokens.
+
+Inkling's tests: `blood test bcpp -k ink`. They need the first 32 MB of the model file as `tests/inkling/ref/header.bin`; the sheets for the expert layers (180 MB) are not in the repo, `tests/inkling/gen.py` makes them.
+
 ## What it does not do
 
-- The HTTP server and the shared-prompt agents of llama.blood have not been tried with Qwen4.
+- The HTTP server serves Inkling, but not Qwen4 yet. The shared-prompt agents of llama.blood work with neither.
 - Only Metal. The CUDA side is unchanged from llama.blood and does not know Qwen4.
 - Only `UD-IQ1_S` files have been run from start to end. Weight formats that it does not contain may be missing.
 - No drafting while sampling. The context is 8,192 tokens by default, and longer ones have not been measured.

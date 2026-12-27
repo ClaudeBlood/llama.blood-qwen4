@@ -1,0 +1,31 @@
+{
+ "tensor": "blk.0.ffn_down_exps.weight",
+ "ggml_type": 42,
+ "n_in": 1152,
+ "n_out": 256,
+ "rows": 5,
+ "row_bytes": 324,
+ "files": {
+  "w": {
+   "file": "w.bin",
+   "shape": [
+    256,
+    324
+   ]
+  },
+  "x": {
+   "file": "x.f32",
+   "shape": [
+    5,
+    1152
+   ]
+  },
+  "y": {
+   "file": "y.f32",
+   "shape": [
+    5,
+    256
+   ]
+  }
+ }
+}

@@ -18,6 +18,48 @@ pub enum Finish {
 /// A finished tool call, kept for a reply without streaming.
 pub struct Call { pub id: str, pub name: str, pub args: str }
 
+/// Measured prefill and decode timings, formatted like llama-server.
+@derive(Copy)
+pub struct Timings {
+    pub cache_n: u64
+    pub prompt_n: u64
+    pub prompt_ns: u64
+    pub predicted_n: u64
+    pub predicted_ns: u64
+}
+
+priv fn fmt_ms_3(ns: u64) -> str {
+    let us = ns / 1000u64
+    let frac = us % 1000u64
+    let pad = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
+    "${us / 1000u64}.$pad$frac"
+}
+
+priv fn fmt_f64_3(v: f64) -> str {
+    if !std.f64.is_finite(v) || v <= 0.0 { return "0.0" }
+    let scaled = (v * 1000.0 + 0.5).to_u64()
+    let frac = scaled % 1000u64
+    let pad = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
+    "${scaled / 1000u64}.$pad$frac"
+}
+
+/// Formats `Timings` as a llama-server JSON object.
+pub fn timings_json(t: Timings) -> str {
+    let prompt_per_tok = if t.prompt_n > 0u64 && t.prompt_ns > 0u64 {
+        (t.prompt_ns.to_f64() / 1_000_000.0) / t.prompt_n.to_f64()
+    } else { 0.0 }
+    let prompt_tps = if t.prompt_n > 0u64 && t.prompt_ns > 0u64 {
+        t.prompt_n.to_f64() * 1_000_000_000.0 / t.prompt_ns.to_f64()
+    } else { 0.0 }
+    let pred_per_tok = if t.predicted_n > 0u64 && t.predicted_ns > 0u64 {
+        (t.predicted_ns.to_f64() / 1_000_000.0) / t.predicted_n.to_f64()
+    } else { 0.0 }
+    let pred_tps = if t.predicted_n > 0u64 && t.predicted_ns > 0u64 {
+        t.predicted_n.to_f64() * 1_000_000_000.0 / t.predicted_ns.to_f64()
+    } else { 0.0 }
+    "{\"cache_n\":${t.cache_n},\"prompt_n\":${t.prompt_n},\"prompt_ms\":${fmt_ms_3(t.prompt_ns)},\"prompt_per_token_ms\":${fmt_f64_3(prompt_per_tok)},\"prompt_per_second\":${fmt_f64_3(prompt_tps)},\"predicted_n\":${t.predicted_n},\"predicted_ms\":${fmt_ms_3(t.predicted_ns)},\"predicted_per_token_ms\":${fmt_f64_3(pred_per_tok)},\"predicted_per_second\":${fmt_f64_3(pred_tps)}}"
+}
+
 pub struct Reply {
     pub api: Api
     pub stream: bool
@@ -30,20 +72,30 @@ pub struct Reply {
     pub created: i64
     pub prompt_tokens: u64
     pub made: u64
+    /// Thinking text so far, for a reply without streaming.
+    pub thinking: str = ""
     /// Reply so far, for a reply without streaming.
     pub text: str
     pub calls: Vec<Call>
     pub n_calls: u64
-    /// Anthropic: number of content blocks so far, and whether the last one is an open text block.
+    /// Cached prompt tokens reused from a previous turn.
+    pub cached_tokens: u64 = 0
+    /// Whether to include cached token details in usage even when 0.
+    pub report_cached: bool = false
+    /// Measured prefill/decode timings for the final chunk/body.
+    pub timings: Option<Timings> = .None
+    /// Anthropic: number of content blocks so far, and whether the last one is an open text/thinking block.
     pub blocks: u64
     pub open: bool
+    pub open_thinking: bool = false
     pub out: std.bytes.Bytes
 }
 
 pub fn Reply.new(api: Api, stream: bool, usage: bool, tag: str, model: str, created: i64, prompt_tokens: u64) -> Reply {
     Reply {
         api: api, stream: stream, usage: usage, tag: tag.clone(), model: model.clone(), created: created, prompt_tokens: prompt_tokens,
-        made: 0, text: "", calls: [], n_calls: 0, blocks: 0, open: false, out: std.bytes.Bytes.new(),
+        made: 0, thinking: "", text: "", calls: [], n_calls: 0, cached_tokens: 0, report_cached: false, timings: .None,
+        blocks: 0, open: false, open_thinking: false, out: std.bytes.Bytes.new(),
     }
 }
 
@@ -53,6 +105,19 @@ pub fn Reply.begin(mut r: Reply) {
     match r.api {
         .OpenAi => openai_begin(mut r)
         .Anthropic => anthropic_begin(mut r)
+    }
+}
+
+/// Adds thinking text to the reply (OpenAI `reasoning_content` or Anthropic `thinking` block).
+pub fn Reply.thinking_text(mut r: Reply, s: str) {
+    if s.is_empty() { return }
+    if !r.stream {
+        r.thinking.push(s)
+        return
+    }
+    match r.api {
+        .OpenAi => openai_thinking(mut r, s)
+        .Anthropic => anthropic_thinking(mut r, s)
     }
 }
 

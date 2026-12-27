@@ -1,0 +1,551 @@
+/// Encoders, cache, and scratch state for Inkling 2 attention (`ink_attn.metal`).
+namespace bcpp
+
+/// Max split-KV partitions for 1-row decode attention.
+pub const INK_MAX_PARTS: u32 = 64
+
+/// Max chunk size supported per forward call.
+pub const INK_MAX_CHUNK: u32 = 512
+
+/// Configuration for Inkling 2 attention layers.
+@derive(Copy)
+pub struct InkAttnConfig {
+    pub heads: u32
+    pub kv_heads: u32
+    pub head_dim: u32
+    pub rel_dim: u32
+    pub rel_extent: u32
+    pub window: u32
+    pub eps: f32
+    pub qk_clip: f32
+    pub rel_clip: f32
+    pub log_scale_floor: u32
+    pub log_scale_alpha: f32
+}
+
+/// Default Inkling 2 Mini attention hyperparameters.
+pub fn InkAttnConfig.inkling2_mini() -> InkAttnConfig {
+    InkAttnConfig {
+        heads: 24,
+        kv_heads: 8,
+        head_dim: 128,
+        rel_dim: 16,
+        rel_extent: 1024,
+        window: 1024,
+        eps: 0.000001f32,
+        qk_clip: 22.627417f32,
+        rel_clip: 8.0f32,
+        log_scale_floor: 8192,
+        log_scale_alpha: 0.1f32,
+    }
+}
+
+/// Validates every dimension and hyperparameter before allocation or dispatch.
+pub fn InkAttnConfig.validate(c: InkAttnConfig) fails { GpuError } {
+    if c.heads == 0 || c.kv_heads == 0 {
+        fail GpuError { message: "ink_attn: heads and kv_heads must be non-zero" }
+    }
+    if c.heads % c.kv_heads != 0 {
+        fail GpuError { message: "ink_attn: heads (${c.heads}) must be a multiple of kv_heads (${c.kv_heads})" }
+    }
+    if c.head_dim != 128 {
+        fail GpuError { message: "ink_attn: unsupported head_dim ${c.head_dim}, expected 128" }
+    }
+    if c.rel_dim != 16 {
+        fail GpuError { message: "ink_attn: unsupported rel_dim ${c.rel_dim}, expected 16" }
+    }
+    if c.rel_extent == 0 || c.window == 0 {
+        fail GpuError { message: "ink_attn: rel_extent and window must be non-zero" }
+    }
+    if !std.f32.is_finite(c.eps) || c.eps <= 0.0f32 {
+        fail GpuError { message: "ink_attn: eps must be finite and positive" }
+    }
+    if !std.f32.is_finite(c.qk_clip) || c.qk_clip <= 0.0f32 {
+        fail GpuError { message: "ink_attn: qk_clip must be finite and positive" }
+    }
+    if !std.f32.is_finite(c.rel_clip) || c.rel_clip <= 0.0f32 {
+        fail GpuError { message: "ink_attn: rel_clip must be finite and positive" }
+    }
+    if c.log_scale_floor == 0 {
+        fail GpuError { message: "ink_attn: log_scale_floor must be non-zero" }
+    }
+    if !std.f32.is_finite(c.log_scale_alpha) || c.log_scale_alpha < 0.0f32 {
+        fail GpuError { message: "ink_attn: log_scale_alpha must be finite and non-negative" }
+    }
+}
+
+/// Per-slot KV cache for one conversation and one sequence.
+/// Layout: `k_cache`, `v_cache` are f16 `[kv_heads][cap][head_dim]`.
+/// Windowed slots store position `pos` at `pos % cap` in a ring of `cap >= window + chunk - 1`.
+/// Full slots store position `pos` linearly at `pos` and can grow to the context length via `grow`.
+@derive(Copy)
+pub struct InkAttnCache {
+    pub full: bool
+    pub window: u32
+    pub cap: u32
+    pub len: u32
+    pub oldest_valid: u32
+    pub k_cache: Buf
+    pub v_cache: Buf
+}
+
+/// Allocates a KV cache slot. For windowed slots (`full = false`), `cap` must be at least `c.window`
+/// (use `c.window + INK_MAX_CHUNK` = 1536 for chunks up to 512 and rollback up to 512).
+pub fn InkAttnCache.alloc(g: Gpu, c: InkAttnConfig, full: bool, cap: u32) -> InkAttnCache needs { GpuSys } fails { GpuError } {
+    c.validate()?
+    if cap == 0 {
+        fail GpuError { message: "ink_attn: cache cap must be non-zero" }
+    }
+    if !full && cap < c.window {
+        fail GpuError { message: "ink_attn: windowed cache cap (${cap}) must be >= window (${c.window})" }
+    }
+    let kv_elems = c.kv_heads.to_u64() * cap.to_u64() * c.head_dim.to_u64()
+    if kv_elems > 4_294_967_295u64 {
+        fail GpuError { message: "ink_attn: KV cache exceeds u32 element limit" }
+    }
+    InkAttnCache {
+        full: full,
+        window: c.window,
+        cap: cap,
+        len: 0,
+        oldest_valid: 0,
+        k_cache: g.buffer(kv_elems * 2)?,
+        v_cache: g.buffer(kv_elems * 2)?,
+    }
+}
+
+/// Allocates a windowed ring slot with room for `c.window + max_chunk` cells (default `max_chunk = 512` -> 1536 cells).
+pub fn InkAttnCache.alloc_windowed(g: Gpu, c: InkAttnConfig, max_chunk: u32) -> InkAttnCache needs { GpuSys } fails { GpuError } {
+    c.validate()?
+    if max_chunk == 0 || max_chunk > INK_MAX_CHUNK {
+        fail GpuError { message: "ink_attn: max_chunk (${max_chunk}) must be 1..${INK_MAX_CHUNK}" }
+    }
+    let cap64 = c.window.to_u64() + max_chunk.to_u64()
+    if cap64 > 4_294_967_295u64 {
+        fail GpuError { message: "ink_attn: windowed ring capacity overflow" }
+    }
+    InkAttnCache.alloc(g, c, false, cap64.to_u32())?
+}
+
+/// Grows a full-attention slot's capacity to `new_cap`, preserving existing `[kv_heads][len][head_dim]` cells.
+pub fn InkAttnCache.grow(mut cache: InkAttnCache, g: Gpu, c: InkAttnConfig, new_cap: u32) needs { GpuSys } fails { GpuError } {
+    c.validate()?
+    if !cache.full {
+        fail GpuError { message: "ink_attn: cannot grow a windowed ring cache" }
+    }
+    if new_cap <= cache.cap {
+        return
+    }
+    let kv_elems = c.kv_heads.to_u64() * new_cap.to_u64() * c.head_dim.to_u64()
+    if kv_elems > 4_294_967_295u64 {
+        fail GpuError { message: "ink_attn: grown KV cache exceeds u32 element limit" }
+    }
+    let new_k = g.buffer(kv_elems * 2)?
+    let new_v = g.buffer(kv_elems * 2)?
+    let row_bytes = c.head_dim.to_u64() * 2
+    let copy_bytes = cache.len.to_u64() * row_bytes
+    if copy_bytes > 0 {
+        let old_head_bytes = cache.cap.to_u64() * row_bytes
+        let new_head_bytes = new_cap.to_u64() * row_bytes
+        for g_i in 0u64..c.kv_heads.to_u64() {
+            new_k.copy_from(g_i * new_head_bytes, cache.k_cache, g_i * old_head_bytes, copy_bytes)?
+            new_v.copy_from(g_i * new_head_bytes, cache.v_cache, g_i * old_head_bytes, copy_bytes)?
+        }
+    }
+    cache.k_cache.release()
+    cache.v_cache.release()
+    cache.k_cache = new_k
+    cache.v_cache = new_v
+    cache.cap = new_cap
+}
+
+/// Rolls back the last `n` tokens. Fails with a clear error if `n > len` or if any cell needed
+/// by the rolled-back window was already overwritten in the ring.
+pub fn InkAttnCache.rollback(mut cache: InkAttnCache, n: u32) fails { GpuError } {
+    if n > cache.len {
+        fail GpuError { message: "ink_attn: rollback ${n} exceeds cache len ${cache.len}" }
+    }
+    let new_len = cache.len - n
+    if new_len == 0 {
+        cache.len = 0
+        cache.oldest_valid = 0
+        return
+    }
+    if !cache.full {
+        let need_oldest = if new_len.to_u64() + 1 > cache.window.to_u64() {
+            (new_len.to_u64() + 1 - cache.window.to_u64()).to_u32()
+        } else {
+            0u32
+        }
+        if need_oldest < cache.oldest_valid {
+            fail GpuError {
+                message: "ink_attn: rollback ${n} from ${cache.len} to ${new_len} needs cell ${need_oldest}, already overwritten (oldest valid ${cache.oldest_valid})"
+            }
+        }
+    }
+    cache.len = new_len
+}
+
+/// Truncates the cache to `new_len` tokens (equivalent to `rollback(len - new_len)`).
+pub fn InkAttnCache.truncate(mut cache: InkAttnCache, new_len: u32) fails { GpuError } {
+    if new_len > cache.len {
+        fail GpuError { message: "ink_attn: truncate ${new_len} exceeds cache len ${cache.len}" }
+    }
+    cache.rollback(cache.len - new_len)?
+}
+
+pub fn InkAttnCache.clear(mut cache: InkAttnCache) {
+    cache.len = 0
+    cache.oldest_valid = 0
+}
+
+pub fn InkAttnCache.release(cache: InkAttnCache) needs { GpuSys } {
+    cache.k_cache.release()
+    cache.v_cache.release()
+}
+
+/// Reusable scratch buffers shared across Inkling 2 attention layers.
+@derive(Copy)
+pub struct InkAttnScratch {
+    pub max_rows: u32
+    pub rel_extent: u32
+    pub q_ready: Buf
+    pub r_ready: Buf
+    pub bias_tab: Buf
+    pub part_o: Buf
+    pub part_ms: Buf
+}
+
+pub fn InkAttnScratch.alloc(g: Gpu, c: InkAttnConfig, max_rows: u32) -> InkAttnScratch needs { GpuSys } fails { GpuError } {
+    c.validate()?
+    if max_rows == 0 || max_rows > INK_MAX_CHUNK {
+        fail GpuError { message: "ink_attn: max_rows (${max_rows}) must be 1..${INK_MAX_CHUNK}" }
+    }
+    let q_bytes = max_rows.to_u64() * c.heads.to_u64() * c.head_dim.to_u64() * 4
+    let r_bytes = max_rows.to_u64() * c.heads.to_u64() * c.rel_dim.to_u64() * 4
+    let tab_bytes = c.heads.to_u64() * c.rel_extent.to_u64() * 4
+    let part_o_bytes = INK_MAX_PARTS.to_u64() * c.heads.to_u64() * c.head_dim.to_u64() * 4
+    let part_ms_bytes = INK_MAX_PARTS.to_u64() * c.heads.to_u64() * 8
+    InkAttnScratch {
+        max_rows: max_rows,
+        rel_extent: c.rel_extent,
+        q_ready: g.buffer(q_bytes)?,
+        r_ready: g.buffer(r_bytes)?,
+        bias_tab: g.buffer(tab_bytes)?,
+        part_o: g.buffer(part_o_bytes)?,
+        part_ms: g.buffer(part_ms_bytes)?,
+    }
+}
+
+pub fn InkAttnScratch.release(s: InkAttnScratch) needs { GpuSys } {
+    s.q_ready.release()
+    s.r_ready.release()
+    s.bias_tab.release()
+    s.part_o.release()
+    s.part_ms.release()
+}
+
+/// Per-step raw attention inputs (all row-major f32):
+/// - `q`: `[rows, heads * head_dim]`
+/// - `k`, `v`: `[rows, kv_heads * head_dim]` (after conv, before clip/norm)
+/// - `r`: `[rows, heads * rel_dim]`
+/// - `sink`: `[rows, heads]`
+/// - `gate`: `[rows, heads * head_dim]`
+@derive(Copy)
+pub struct InkAttnInputs {
+    pub q: At
+    pub k: At
+    pub v: At
+    pub r: At
+    pub sink: At
+    pub gate: At
+}
+
+/// Per-layer attention weights (row-major f32):
+/// - `q_clip`: `[heads, head_dim]`
+/// - `rel_clip`: `[heads, rel_dim]`
+/// - `rel_bias`: `[rel_extent, rel_dim]`
+@derive(Copy)
+pub struct InkAttnWeights {
+    pub q_clip: At
+    pub rel_clip: At
+    pub rel_bias: At
+}
+
+/// Compiled pipelines for Inkling 2 attention.
+@derive(Copy)
+pub struct InkAttnPipes {
+    priv prep_kv: Pipe
+    priv prep_qr: Pipe
+    priv bias_tab: Pipe
+    priv dec_win_loop: Pipe
+    priv dec_full_loop: Pipe
+    priv dec_win_tab: Pipe
+    priv dec_full_tab: Pipe
+    priv merge: Pipe
+    priv prefill_win: Pipe
+    priv prefill_full: Pipe
+}
+
+pub fn InkAttnPipes.open(g: Gpu, c: InkAttnConfig) -> InkAttnPipes needs { GpuSys } fails { GpuError } {
+    c.validate()?
+    let consts = [1u32, c.heads, c.kv_heads, c.head_dim, 128u32]
+    InkAttnPipes {
+        prep_kv: g.pipeline("ink_prep_kv", consts)?,
+        prep_qr: g.pipeline("ink_prep_qr", consts)?,
+        bias_tab: g.pipeline("ink_rel_bias_tab", consts)?,
+        dec_win_loop: g.pipeline("ink_attn_dec_win_loop", consts)?,
+        dec_full_loop: g.pipeline("ink_attn_dec_full_loop", consts)?,
+        dec_win_tab: g.pipeline("ink_attn_dec_win_tab", consts)?,
+        dec_full_tab: g.pipeline("ink_attn_dec_full_tab", consts)?,
+        merge: g.pipeline("ink_attn_merge", consts)?,
+        prefill_win: g.pipeline("ink_attn_prefill_win", consts)?,
+        prefill_full: g.pipeline("ink_attn_prefill_full", consts)?,
+    }
+}
+
+priv fn ink_check_step_bounds(c: InkAttnConfig, cache: InkAttnCache, rows: u32) fails { GpuError } {
+    if rows == 0 || rows > INK_MAX_CHUNK {
+        fail GpuError { message: "ink_attn: rows (${rows}) out of range 1..${INK_MAX_CHUNK}" }
+    }
+    let new_len64 = cache.len.to_u64() + rows.to_u64()
+    if new_len64 > 4_294_967_295u64 {
+        fail GpuError { message: "ink_attn: sequence length overflow" }
+    }
+    if cache.full {
+        if new_len64 > cache.cap.to_u64() {
+            fail GpuError { message: "ink_attn: full cache overflow (${cache.len} + ${rows} > ${cache.cap})" }
+        }
+    } else {
+        if c.window.to_u64() + rows.to_u64() - 1 > cache.cap.to_u64() {
+            fail GpuError { message: "ink_attn: windowed ring cap (${cache.cap}) too small for window ${c.window} + ${rows} rows" }
+        }
+    }
+}
+
+priv fn ink_advance_cache(mut cache: InkAttnCache, rows: u32) {
+    let new_len = cache.len + rows
+    cache.len = new_len
+    if !cache.full && new_len > cache.cap {
+        let ov = new_len - cache.cap
+        if ov > cache.oldest_valid {
+            cache.oldest_valid = ov
+        }
+    }
+}
+
+/// Prepares and stores K (clipped) and V (RMS-normed) in f16 cache for `rows` tokens starting at `cache.len`,
+/// advancing `cache.len` (and `oldest_valid` for ringed caches). Useful for pre-filling KV cache without Q/R.
+pub fn InkAttnPipes.enc_fill_kv(p: InkAttnPipes, e: Enc, c: InkAttnConfig, mut cache: InkAttnCache, k: At, v: At, rows: u32) needs { GpuSys } fails { GpuError } {
+    ink_check_step_bounds(c, cache, rows)?
+    let full_u: u32 = if cache.full { 1u32 } else { 0u32 }
+    e.pipe(p.prep_kv)?
+    e.buf(0, k.buf, k.off)?
+    e.buf(1, v.buf, v.off)?
+    e.buf(2, cache.k_cache, 0)?
+    e.buf(3, cache.v_cache, 0)?
+    e.params(4, [rows, c.kv_heads, cache.cap, cache.len, full_u, c.qk_clip.to_bits(), c.eps.to_bits()])?
+    e.dispatch([(c.kv_heads + 3) / 4, rows, 1u32], [128u32, 1u32, 1u32])?
+    ink_advance_cache(mut cache, rows)
+}
+
+/// Encodes Q/R clip+tau into scratch and K clip / V norm + f16 store into `cache` at `cache.len`.
+/// Does NOT advance `cache.len` (callers using stage-level encoders advance it after attention).
+pub fn InkAttnPipes.enc_prepare(p: InkAttnPipes, e: Enc, c: InkAttnConfig, cache: InkAttnCache, sc: InkAttnScratch, inp: InkAttnInputs, w: InkAttnWeights, rows: u32) needs { GpuSys } fails { GpuError } {
+    if rows > sc.max_rows {
+        fail GpuError { message: "ink_attn: rows (${rows}) exceeds scratch max_rows (${sc.max_rows})" }
+    }
+    ink_check_step_bounds(c, cache, rows)?
+    let full_u: u32 = if cache.full { 1u32 } else { 0u32 }
+
+    e.pipe(p.prep_kv)?
+    e.buf(0, inp.k.buf, inp.k.off)?
+    e.buf(1, inp.v.buf, inp.v.off)?
+    e.buf(2, cache.k_cache, 0)?
+    e.buf(3, cache.v_cache, 0)?
+    e.params(4, [rows, c.kv_heads, cache.cap, cache.len, full_u, c.qk_clip.to_bits(), c.eps.to_bits()])?
+    e.dispatch([(c.kv_heads + 3) / 4, rows, 1u32], [128u32, 1u32, 1u32])?
+
+    e.pipe(p.prep_qr)?
+    e.buf(0, inp.q.buf, inp.q.off)?
+    e.buf(1, w.q_clip.buf, w.q_clip.off)?
+    e.buf(2, inp.r.buf, inp.r.off)?
+    e.buf(3, w.rel_clip.buf, w.rel_clip.off)?
+    e.buf(4, sc.q_ready, 0)?
+    e.buf(5, sc.r_ready, 0)?
+    e.params(6, [
+        rows, c.heads, cache.len, full_u, c.log_scale_floor,
+        c.qk_clip.to_bits(), c.rel_clip.to_bits(), c.log_scale_alpha.to_bits()
+    ])?
+    e.dispatch([(c.heads + 3) / 4, rows, 1u32], [128u32, 1u32, 1u32])?
+}
+
+priv fn ink_pick_parts(n_cells: u32) -> u32 {
+    if n_cells <= 256 { return 1u32 }
+    let p = (n_cells + 199) / 200
+    if p > INK_MAX_PARTS { INK_MAX_PARTS } else { p }
+}
+
+/// Encodes a 1-row decode step with an explicit `n_parts` split-KV count (1..INK_MAX_PARTS).
+fn InkAttnPipes.enc_decode_step_parts(
+    p: InkAttnPipes,
+    e: Enc,
+    c: InkAttnConfig,
+    mut cache: InkAttnCache,
+    sc: InkAttnScratch,
+    inp: InkAttnInputs,
+    w: InkAttnWeights,
+    out: At,
+    use_bias_tab: bool,
+    n_parts_in: u32,
+) needs { GpuSys } fails { GpuError } {
+    ink_check_step_bounds(c, cache, 1u32)?
+    if use_bias_tab && sc.rel_extent < c.rel_extent {
+        fail GpuError { message: "ink_attn: scratch rel_extent (${sc.rel_extent}) < config rel_extent (${c.rel_extent})" }
+    }
+    let pos = cache.len
+    let full_u: u32 = if cache.full { 1u32 } else { 0u32 }
+
+    // 1. Store K (clipped) and V (RMS-normed) into f16 cache
+    e.pipe(p.prep_kv)?
+    e.buf(0, inp.k.buf, inp.k.off)?
+    e.buf(1, inp.v.buf, inp.v.off)?
+    e.buf(2, cache.k_cache, 0)?
+    e.buf(3, cache.v_cache, 0)?
+    e.params(4, [1u32, c.kv_heads, cache.cap, pos, full_u, c.qk_clip.to_bits(), c.eps.to_bits()])?
+    e.dispatch([(c.kv_heads + 3) / 4, 1u32, 1u32], [128u32, 1u32, 1u32])?
+
+    // 1b. Optionally precompute bias table concurrently with prep_kv (no barrier between them!)
+    if use_bias_tab {
+        let n_d = if pos + 1 < c.rel_extent { pos + 1 } else { c.rel_extent }
+        e.pipe(p.bias_tab)?
+        e.buf(0, inp.r.buf, inp.r.off)?
+        e.buf(1, w.rel_clip.buf, w.rel_clip.off)?
+        e.buf(2, w.rel_bias.buf, w.rel_bias.off)?
+        e.buf(3, sc.bias_tab, 0)?
+        e.params(4, [
+            c.heads, c.rel_extent, n_d, pos, full_u, c.log_scale_floor,
+            c.rel_clip.to_bits(), c.log_scale_alpha.to_bits()
+        ])?
+        e.dispatch([(n_d + 31) / 32, (c.heads + 23) / 24, 1u32], [128u32, 1u32, 1u32])?
+    }
+    e.barrier()?
+
+    // 2. Split-KV streaming decode (fuses Q clip+tau, and R clip+tau when !use_bias_tab)
+    let total_cells = if !cache.full && pos + 1 > c.window { c.window } else { pos + 1 }
+    let n_parts = if n_parts_in > 0 && n_parts_in <= INK_MAX_PARTS { n_parts_in } else { ink_pick_parts(total_cells) }
+    let r_ratio = c.heads / c.kv_heads
+    let n_hgroups = (r_ratio + 7) / 8
+    let rh = if r_ratio < 8 { r_ratio } else { 8u32 }
+    let scale = (1.0 / std.f64.sqrt(c.head_dim.to_f64())).to_f32()
+    let dec_pipe = if cache.full {
+        if use_bias_tab { p.dec_full_tab } else { p.dec_full_loop }
+    } else {
+        if use_bias_tab { p.dec_win_tab } else { p.dec_win_loop }
+    }
+
+    e.pipe(dec_pipe)?
+    e.buf(0, inp.q.buf, inp.q.off)?
+    e.buf(1, w.q_clip.buf, w.q_clip.off)?
+    e.buf(2, inp.r.buf, inp.r.off)?
+    e.buf(3, w.rel_clip.buf, w.rel_clip.off)?
+    e.buf(4, w.rel_bias.buf, w.rel_bias.off)?
+    e.buf(5, sc.bias_tab, 0)?
+    e.buf(6, cache.k_cache, 0)?
+    e.buf(7, cache.v_cache, 0)?
+    e.buf(8, sc.part_o, 0)?
+    e.buf(9, sc.part_ms, 0)?
+    e.params(10, [
+        c.heads, c.kv_heads, cache.cap, pos, c.window, c.rel_extent,
+        n_parts, c.log_scale_floor,
+        scale.to_bits(), c.qk_clip.to_bits(), c.rel_clip.to_bits(), c.log_scale_alpha.to_bits()
+    ])?
+    e.dispatch([c.kv_heads * n_hgroups, 1u32, n_parts], [rh * 32, 1u32, 1u32])?
+    e.barrier()?
+
+    // 3. Merge partitions, include zero-value sink logit, fuse sigmoid(gate)
+    e.pipe(p.merge)?
+    e.buf(0, sc.part_o, 0)?
+    e.buf(1, sc.part_ms, 0)?
+    e.buf(2, inp.sink.buf, inp.sink.off)?
+    e.buf(3, inp.gate.buf, inp.gate.off)?
+    e.buf(4, out.buf, out.off)?
+    e.params(5, [c.heads, n_parts])?
+    e.dispatch([(c.heads + 3) / 4, 1u32, 1u32], [128u32, 1u32, 1u32])?
+
+    ink_advance_cache(mut cache, 1u32)
+}
+
+/// Encodes a complete 1-row decode step (K/V prepare+store, optional bias table, split-KV decode,
+/// merge with sink and sigmoid gate) and advances `cache.len` by 1.
+/// Set `use_bias_tab = false` for in-loop `r . rel_bias[dist]` or `true` for precomputed `rel_extent x heads` table.
+pub fn InkAttnPipes.enc_decode_step_mode(
+    p: InkAttnPipes,
+    e: Enc,
+    c: InkAttnConfig,
+    mut cache: InkAttnCache,
+    sc: InkAttnScratch,
+    inp: InkAttnInputs,
+    w: InkAttnWeights,
+    out: At,
+    use_bias_tab: bool,
+) needs { GpuSys } fails { GpuError } {
+    p.enc_decode_step_parts(e, c, mut cache, sc, inp, w, out, use_bias_tab, 0u32)?
+}
+
+/// Encodes causal gated prefill attention for `rows` tokens (1..512) starting at `cache.len`.
+/// Expects `sc.q_ready`, `sc.r_ready`, and `cache.k_cache`/`v_cache` to have been populated by `enc_prepare` + barrier.
+pub fn InkAttnPipes.enc_attend_prefill(
+    p: InkAttnPipes,
+    e: Enc,
+    c: InkAttnConfig,
+    cache: InkAttnCache,
+    sc: InkAttnScratch,
+    inp: InkAttnInputs,
+    w: InkAttnWeights,
+    out: At,
+    rows: u32,
+) needs { GpuSys } fails { GpuError } {
+    if rows == 0 || rows > sc.max_rows {
+        fail GpuError { message: "ink_attn: rows (${rows}) out of range 1..${sc.max_rows}" }
+    }
+    ink_check_step_bounds(c, cache, rows)?
+    let scale = (1.0 / std.f64.sqrt(c.head_dim.to_f64())).to_f32()
+    let pipe = if cache.full { p.prefill_full } else { p.prefill_win }
+    e.pipe(pipe)?
+    e.buf(0, sc.q_ready, 0)?
+    e.buf(1, sc.r_ready, 0)?
+    e.buf(2, w.rel_bias.buf, w.rel_bias.off)?
+    e.buf(3, cache.k_cache, 0)?
+    e.buf(4, cache.v_cache, 0)?
+    e.buf(5, inp.sink.buf, inp.sink.off)?
+    e.buf(6, inp.gate.buf, inp.gate.off)?
+    e.buf(7, out.buf, out.off)?
+    e.params(8, [rows, c.heads, c.kv_heads, cache.cap, cache.len, c.window, c.rel_extent, scale.to_bits()])?
+    e.dispatch([c.heads, (rows + 7) / 8, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Full Inkling 2 attention forward step for `rows` tokens (1 for decode, up to 512 for prefill).
+/// Prepares Q/R/K/V, stores K/V into f16 cache (linear for full, ring for windowed), runs causal
+/// attention with learned distance bias, zero-value sink, and fused sigmoid gate into `out [rows, heads * head_dim]`,
+/// and advances `cache.len` by `rows`.
+pub fn InkAttnPipes.enc_forward(
+    p: InkAttnPipes,
+    e: Enc,
+    c: InkAttnConfig,
+    mut cache: InkAttnCache,
+    sc: InkAttnScratch,
+    inp: InkAttnInputs,
+    w: InkAttnWeights,
+    out: At,
+    rows: u32,
+) needs { GpuSys } fails { GpuError } {
+    if rows == 1 {
+        p.enc_decode_step_mode(e, c, mut cache, sc, inp, w, out, false)?
+        return
+    }
+    p.enc_prepare(e, c, cache, sc, inp, w, rows)?
+    e.barrier()?
+    p.enc_attend_prefill(e, c, cache, sc, inp, w, out, rows)?
+    ink_advance_cache(mut cache, rows)
+}

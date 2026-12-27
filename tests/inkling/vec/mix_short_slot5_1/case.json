@@ -1,0 +1,28 @@
+{
+ "slot": 5,
+ "files": {
+  "states": {
+   "file": "states.f32",
+   "shape": [
+    10,
+    2,
+    2304
+   ]
+  },
+  "query": {
+   "file": "query.f32",
+   "shape": [
+    3,
+    2304
+   ]
+  },
+  "y": {
+   "file": "y.f32",
+   "shape": [
+    3,
+    10,
+    2304
+   ]
+  }
+ }
+}

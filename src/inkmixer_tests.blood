@@ -1,0 +1,1038 @@
+/// Tests for Inkling 2 mixer kernels: normed store, depth mix, loop control, and short convolutions.
+namespace bcpp
+
+priv fn ink_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?
+}
+
+priv fn ink_upload(g: Gpu, bytes: [u8]) -> Buf needs { GpuSys } fails { GpuError } {
+    let b = g.buffer(bytes.len())?
+    b.write(0, bytes)?
+    b
+}
+
+priv fn ink_read_f32_mixer(b: Buf, n: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.filled(n * 4u64, 0u8)
+    b.read(0, mut raw)?
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64)))
+    }
+    out
+}
+
+priv fn ink_bytes_to_f32(raw: [u8]) -> Vec<f32> {
+    let n = raw.len() / 4u64
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64)))
+    }
+    out
+}
+
+priv fn ink_f32_to_bytes(vals: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(vals.len() * 4u64)
+    for v in vals {
+        out.push_u32_le(v.to_bits())
+    }
+    out
+}
+
+/// Returns (l2_rel_err, max_norm_rel_err) in f64; returns (1.0, 1.0) on any non-finite value.
+priv fn ink_rel_err_mixer(got: [f32], want: [f32]) -> (f64, f64) {
+    if got.len() != want.len() { return (1.0f64, 1.0f64) }
+    let n = want.len()
+    let diff2: f64 = 0.0f64
+    let ref2: f64 = 0.0f64
+    let max_d: f64 = 0.0f64
+    let max_r: f64 = 0.0f64
+    for i in 0u64..n {
+        let g = got[i].to_f64()
+        let w = want[i].to_f64()
+        if !std.f64.is_finite(g) || !std.f64.is_finite(w) { return (1.0f64, 1.0f64) }
+        let d = std.f64.abs(g - w)
+        let aw = std.f64.abs(w)
+        diff2 += d * d
+        ref2 += w * w
+        if d > max_d { max_d = d }
+        if aw > max_r { max_r = aw }
+    }
+    let l2 = if ref2 > 0.0f64 { std.f64.sqrt(diff2) / std.f64.sqrt(ref2) } else { std.f64.sqrt(diff2) }
+    let linf = if max_r > 0.0f64 { max_d / max_r } else { max_d }
+    (l2, linf)
+}
+
+priv fn ink_check_mix_sheet(
+    g: Gpu, p: InkMixerPipes, name: str, rows: u32, n_st: u32, nq: u32, d: u32,
+) -> (f64, f64) needs { GpuSys, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let dir = "tests/inkling/vec/${name}"
+    let st_raw = ink_read_bytes("${dir}/states.f32")?
+    let q_raw = ink_read_bytes("${dir}/query.f32")?
+    let y_want = ink_bytes_to_f32(ink_read_bytes("${dir}/y.f32")?)
+    assert st_raw.len() == rows.to_u64() * n_st.to_u64() * d.to_u64() * 4u64
+    assert q_raw.len() == nq.to_u64() * d.to_u64() * 4u64
+    assert y_want.len() == nq.to_u64() * rows.to_u64() * d.to_u64()
+
+    let b_st = ink_upload(g, st_raw)?
+    let b_q = ink_upload(g, q_raw)?
+
+    // Path A: norm first (n_st - 1) blocks via normed store into block-major buffer, pass last state as unnormed cur.
+    let n_blk = n_st - 1u32
+    let blk_elems = rows.to_u64() * d.to_u64()
+    let b_norm_blk = g.buffer(n_blk.to_u64() * blk_elems * 4u64)?
+    let b_cur = g.buffer(blk_elems * 4u64)?
+    let st_f = ink_bytes_to_f32(st_raw)
+    let cur_f: Vec<f32> = Vec.with_capacity(blk_elems)
+    for r in 0u64..rows.to_u64() {
+        let base = (r * n_st.to_u64() + n_blk.to_u64()) * d.to_u64()
+        for j in 0u64..d.to_u64() { cur_f.push(st_f[base + j]) }
+    }
+    b_cur.write(0, ink_f32_to_bytes(cur_f))?
+
+    let out_elems = nq.to_u64() * rows.to_u64() * d.to_u64()
+    let b_y1 = g.buffer(out_elems * 4u64)?
+    let b_y2 = g.buffer(out_elems * 4u64)?
+    let b_all_norm = g.buffer(rows.to_u64() * n_st.to_u64() * d.to_u64() * 4u64)?
+
+    let e = g.begin()?
+    // Norm first n_blk states from [rows, n_st, d] into block-major [n_blk, rows, d]
+    for s in 0u32..n_blk {
+        p.enc_norm_store_strided(
+            e,
+            At { buf: b_st, off: s.to_u64() * d.to_u64() * 4u64 },
+            At { buf: b_norm_blk, off: s.to_u64() * blk_elems * 4u64 },
+            rows, d, n_st * d, d, INK_MIX_EPS,
+        )?
+    }
+    // Path B: also norm all n_st states into row-major [rows, n_st, d] (all pre-normed, has_cur = false)
+    p.enc_norm_store(e, At { buf: b_st, off: 0 }, At { buf: b_all_norm, off: 0 }, rows * n_st, d, INK_MIX_EPS)?
+    e.barrier()?
+
+    let blks_a = InkMixBlocks.block_major(At { buf: b_norm_blk, off: 0 }, n_blk, rows, d)?
+    p.enc_mix(e, blks_a, At { buf: b_cur, off: 0 }, true, At { buf: b_q, off: 0 }, At { buf: b_y1, off: 0 }, rows, d, nq)?
+
+    let blks_b = InkMixBlocks.row_major(At { buf: b_all_norm, off: 0 }, n_st, d)?
+    p.enc_mix(e, blks_b, At { buf: b_all_norm, off: 0 }, false, At { buf: b_q, off: 0 }, At { buf: b_y2, off: 0 }, rows, d, nq)?
+
+    e.submit()?
+    let _sp = e.wait()?
+
+    let err1 = ink_rel_err_mixer(ink_read_f32_mixer(b_y1, out_elems)?, y_want)
+    let err2 = ink_rel_err_mixer(ink_read_f32_mixer(b_y2, out_elems)?, y_want)
+    assert err1.0 < 1e-4f64 && err1.1 < 1e-4f64
+    assert err2.0 < 1e-4f64 && err2.1 < 1e-4f64
+    let l2 = if err1.0 > err2.0 { err1.0 } else { err2.0 }
+    let linf = if err1.1 > err2.1 { err1.1 } else { err2.1 }
+    (l2, linf)
+}
+
+test "ink_mix all 11 mix sheets match reference (normed store + cur and all-prenormed)" {
+    provide { GpuSys, std.sys.SystemFs } {
+        let g = Gpu.open()?
+        let p = InkMixerPipes.open(g)?
+        let _e0 = ink_check_mix_sheet(g, p, "mix_short_slot0_1", 10, 2, 1, 2304)?
+        let _e1 = ink_check_mix_sheet(g, p, "mix_short_slot4_1", 10, 2, 1, 2304)?
+        let _e2 = ink_check_mix_sheet(g, p, "mix_short_slot4_2", 10, 2, 1, 2304)?
+        let _e3 = ink_check_mix_sheet(g, p, "mix_short_slot5_1", 10, 2, 3, 2304)?
+        let _e4 = ink_check_mix_sheet(g, p, "mix_short_slot5_2", 10, 2, 1, 2304)?
+        let _e5 = ink_check_mix_sheet(g, p, "mix_short_slot24_1", 10, 2, 1, 2304)?
+        let _e6 = ink_check_mix_sheet(g, p, "mix_short_slot24_2", 10, 3, 1, 2304)?
+        let _e7 = ink_check_mix_sheet(g, p, "mix_short_slot24_3", 10, 2, 4, 2304)?
+        let _e8 = ink_check_mix_sheet(g, p, "mix_short_slot29_1", 10, 3, 3, 2304)?
+        let _e9 = ink_check_mix_sheet(g, p, "mix_short_slot29_2", 10, 3, 1, 2304)?
+        let _ea = ink_check_mix_sheet(g, p, "mix_short_slot29_3", 10, 2, 4, 2304)?
+    }
+}
+
+test "ink_mix fused weighted norm, 6 states, 1-row, and invalid shape rejection" {
+    provide { GpuSys, std.sys.SystemFs } {
+        let g = Gpu.open()?
+        let p = InkMixerPipes.open(g)?
+        let d: u32 = 2304
+        let rows: u32 = 10
+        let n_st: u32 = 3
+        let nq: u32 = 3
+
+        let dir = "tests/inkling/vec/mix_short_slot29_1"
+        let st_raw = ink_read_bytes("${dir}/states.f32")?
+        let q_raw = ink_read_bytes("${dir}/query.f32")?
+        let y_want = ink_bytes_to_f32(ink_read_bytes("${dir}/y.f32")?)
+
+        // Build 3 distinct gamma vectors [3, d] and check both n_gammas=3 (full) and n_gammas=1 (shared).
+        let gammas: Vec<f32> = Vec.with_capacity(3u64 * d.to_u64())
+        for iq in 0u64..3u64 {
+            for j in 0u64..d.to_u64() {
+                let v = 0.7f64 + 0.15f64 * (iq + 1u64).to_f64() + 0.001f64 * ((j % 37u64).to_f64() - 18.0f64)
+                gammas.push(v.to_f32())
+            }
+        }
+        let b_st = ink_upload(g, st_raw)?
+        let b_q = ink_upload(g, q_raw)?
+        let b_g = ink_upload(g, ink_f32_to_bytes(gammas))?
+        let b_all_norm = g.buffer(rows.to_u64() * n_st.to_u64() * d.to_u64() * 4u64)?
+        let out_elems = nq.to_u64() * rows.to_u64() * d.to_u64()
+        let b_yn3 = g.buffer(out_elems * 4u64)?
+        let b_yn1 = g.buffer(out_elems * 4u64)?
+
+        let e = g.begin()?
+        p.enc_norm_store(e, At { buf: b_st, off: 0 }, At { buf: b_all_norm, off: 0 }, rows * n_st, d, INK_MIX_EPS)?
+        e.barrier()?
+        let blks = InkMixBlocks.row_major(At { buf: b_all_norm, off: 0 }, n_st, d)?
+        p.enc_mix_norm(e, blks, At { buf: b_all_norm, off: 0 }, false, At { buf: b_q, off: 0 },
+                       At { buf: b_g, off: 0 }, 3u32, At { buf: b_yn3, off: 0 }, rows, d, nq, 1e-6f32)?
+        p.enc_mix_norm(e, blks, At { buf: b_all_norm, off: 0 }, false, At { buf: b_q, off: 0 },
+                       At { buf: b_g, off: 0 }, 1u32, At { buf: b_yn1, off: 0 }, rows, d, nq, 1e-6f32)?
+        e.submit()?
+        let _sp = e.wait()?
+
+        let got3 = ink_read_f32_mixer(b_yn3, out_elems)?
+        let got1 = ink_read_f32_mixer(b_yn1, out_elems)?
+
+        // Reference weighted RMSNorm of y_want in f64
+        let ref3: Vec<f32> = Vec.with_capacity(out_elems)
+        let ref1: Vec<f32> = Vec.with_capacity(out_elems)
+        for iq in 0u64..3u64 {
+            for r in 0u64..rows.to_u64() {
+                let base = (iq * rows.to_u64() + r) * d.to_u64()
+                let sq: f64 = 0.0f64
+                for j in 0u64..d.to_u64() {
+                    let v = y_want[base + j].to_f64()
+                    sq += v * v
+                }
+                let inv = 1.0f64 / std.f64.sqrt(sq / d.to_f64() + 1e-6f64)
+                for j in 0u64..d.to_u64() {
+                    let v = y_want[base + j].to_f64() * inv
+                    ref3.push((v * gammas[iq * d.to_u64() + j].to_f64()).to_f32())
+                    ref1.push((v * gammas[j].to_f64()).to_f32())
+                }
+            }
+        }
+        let e3 = ink_rel_err_mixer(got3, ref3)
+        let e1 = ink_rel_err_mixer(got1, ref1)
+        assert e3.0 < 1e-4f64 && e3.1 < 1e-4f64
+        assert e1.0 < 1e-4f64 && e1.1 < 1e-4f64
+
+        // Test 6 states (5 pre-normed blocks + 1 unnormed cur) for 1 row against CPU f64 ref.
+        let s6_raw: Vec<f32> = Vec.with_capacity(6u64 * d.to_u64())
+        for s in 0u64..6u64 {
+            for j in 0u64..d.to_u64() {
+                let v = std.f64.sin(((s + 1u64) * 17u64 + j * 3u64).to_f64() * 0.013f64) * (0.5f64 + 0.2f64 * s.to_f64())
+                s6_raw.push(v.to_f32())
+            }
+        }
+        let b_s6 = ink_upload(g, ink_f32_to_bytes(s6_raw))?
+        let b_s6_blk = g.buffer(5u64 * d.to_u64() * 4u64)?
+        let b_s6_y = g.buffer(3u64 * d.to_u64() * 4u64)?
+        let e6 = g.begin()?
+        p.enc_norm_store(e6, At { buf: b_s6, off: 0 }, At { buf: b_s6_blk, off: 0 }, 5u32, d, INK_MIX_EPS)?
+        e6.barrier()?
+        let blks6 = InkMixBlocks.block_major(At { buf: b_s6_blk, off: 0 }, 5u32, 1u32, d)?
+        p.enc_mix(e6, blks6, At { buf: b_s6, off: 5u64 * d.to_u64() * 4u64 }, true,
+                  At { buf: b_q, off: 0 }, At { buf: b_s6_y, off: 0 }, 1u32, d, 3u32)?
+        e6.submit()?
+        let _sp6 = e6.wait()?
+        let got6 = ink_read_f32_mixer(b_s6_y, 3u64 * d.to_u64())?
+
+        // CPU f64 reference for 6 states, 1 row, 3 queries
+        let q_f = ink_bytes_to_f32(q_raw)
+        let st6_n: Vec<f64> = Vec.with_capacity(6u64 * d.to_u64())
+        for s in 0u64..6u64 {
+            let sq: f64 = 0.0f64
+            for j in 0u64..d.to_u64() {
+                let v = s6_raw[s * d.to_u64() + j].to_f64()
+                sq += v * v
+            }
+            let inv = 1.0f64 / std.f64.sqrt(sq / d.to_f64() + 1e-6f64)
+            for j in 0u64..d.to_u64() { st6_n.push(s6_raw[s * d.to_u64() + j].to_f64() * inv) }
+        }
+        let ref6: Vec<f32> = Vec.with_capacity(3u64 * d.to_u64())
+        for iq in 0u64..3u64 {
+            let sc: Vec<f64> = Vec.with_capacity(6u64)
+            let mx: f64 = -1e30f64
+            for s in 0u64..6u64 {
+                let acc: f64 = 0.0f64
+                for j in 0u64..d.to_u64() { acc += st6_n[s * d.to_u64() + j] * q_f[iq * d.to_u64() + j].to_f64() }
+                let v = acc / std.f64.sqrt(d.to_f64())
+                if v > mx { mx = v }
+                sc.push(v)
+            }
+            let es: f64 = 0.0f64
+            let w: Vec<f64> = Vec.with_capacity(6u64)
+            for s in 0u64..6u64 { let ev = std.f64.exp(sc[s] - mx); es += ev; w.push(ev) }
+            for j in 0u64..d.to_u64() {
+                let acc: f64 = 0.0f64
+                for s in 0u64..6u64 { acc += (w[s] / es) * st6_n[s * d.to_u64() + j] }
+                ref6.push(acc.to_f32())
+            }
+        }
+        let e6r = ink_rel_err_mixer(got6, ref6)
+        assert e6r.0 < 1e-4f64 && e6r.1 < 1e-4f64
+
+        // Invalid shapes must return GpuError, never trap.
+        let a = At { buf: b_q, off: 0 }
+        let eb = g.begin()?
+        let r1 = try { p.enc_norm_store(eb, a, a, 0, d, 1e-6f32)?; "ok" } catch { GpuError { message } => message }
+        let r2 = try { p.enc_norm_store(eb, a, a, 1, 255, 1e-6f32)?; "ok" } catch { GpuError { message } => message }
+        let r3 = try { p.enc_mix(eb, InkMixBlocks.empty(a), a, false, a, a, 1, d, 1)?; "ok" } catch { GpuError { message } => message }
+        let r4 = try { p.enc_mix(eb, InkMixBlocks { data: a, n_blocks: 6, row_stride: d, slot_stride: d }, a, true, a, a, 1, d, 1)?; "ok" } catch { GpuError { message } => message }
+        let r5 = try { p.enc_mix(eb, blks, a, false, a, a, 1, d, 5)?; "ok" } catch { GpuError { message } => message }
+        let r6 = try { p.enc_mix_norm(eb, blks, a, false, a, a, 2, a, 1, d, 3, 1e-6f32)?; "ok" } catch { GpuError { message } => message }
+        eb.submit()?
+        let _sb = eb.wait()?
+        assert r1 != "ok" && r2 != "ok" && r3 != "ok" && r4 != "ok" && r5 != "ok" && r6 != "ok"
+    }
+}
+
+priv fn ink_check_conv_sheet(
+    g: Gpu, p: InkMixerPipes, name: str, rows: u32, channels: u32, n_heads: u32,
+) -> (f64, f64) needs { GpuSys, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let dir = "tests/inkling/vec/${name}"
+    let x_raw = ink_read_bytes("${dir}/x.f32")?
+    let w_raw = ink_read_bytes("${dir}/w.f32")?
+    let y_want = ink_bytes_to_f32(ink_read_bytes("${dir}/y.f32")?)
+    assert x_raw.len() == rows.to_u64() * channels.to_u64() * 4u64
+    assert w_raw.len() == channels.to_u64() * 4u64 * 4u64
+    assert y_want.len() == rows.to_u64() * channels.to_u64()
+
+    let b_x = ink_upload(g, x_raw)?
+    let b_w = ink_upload(g, w_raw)?
+    let b_taps = if n_heads > 0u32 {
+        let t_raw = ink_read_bytes("${dir}/taps.f32")?
+        assert t_raw.len() == rows.to_u64() * n_heads.to_u64() * 4u64 * 4u64
+        ink_upload(g, t_raw)?
+    } else {
+        b_x
+    }
+    let zeros: Vec<u8> = Vec.filled(3u64 * channels.to_u64() * 4u64, 0u8)
+    let b_st = ink_upload(g, zeros)?
+    let b_y = g.buffer(rows.to_u64() * channels.to_u64() * 4u64)?
+
+    let e = g.begin()?
+    p.enc_conv(e, At { buf: b_x, off: 0 }, At { buf: b_w, off: 0 }, At { buf: b_taps, off: 0 },
+               At { buf: b_st, off: 0 }, At { buf: b_y, off: 0 }, rows, channels, n_heads)?
+    e.submit()?
+    let _sp = e.wait()?
+
+    let got_y = ink_read_f32_mixer(b_y, rows.to_u64() * channels.to_u64())?
+    let err = ink_rel_err_mixer(got_y, y_want)
+    assert err.0 < 1e-4f64 && err.1 < 1e-4f64
+
+    // Verify conv_state holds the last 3 raw inputs x[rows-3 .. rows].
+    if rows >= 3u32 {
+        let x_f = ink_bytes_to_f32(x_raw)
+        let st_got = ink_read_f32_mixer(b_st, 3u64 * channels.to_u64())?
+        let st_want: Vec<f32> = Vec.with_capacity(3u64 * channels.to_u64())
+        for r in (rows - 3u32).to_u64()..rows.to_u64() {
+            for c in 0u64..channels.to_u64() { st_want.push(x_f[r * channels.to_u64() + c]) }
+        }
+        let est = ink_rel_err_mixer(st_got, st_want)
+        assert est.0 == 0.0f64 && est.1 == 0.0f64
+    }
+    err
+}
+
+priv fn ink_check_conv_chunks(
+    g: Gpu, p: InkMixerPipes, name: str, rows: u32, channels: u32, n_heads: u32, chunks: [u32],
+) needs { GpuSys, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let dir = "tests/inkling/vec/${name}"
+    let b_x = ink_upload(g, ink_read_bytes("${dir}/x.f32")?)?
+    let b_w = ink_upload(g, ink_read_bytes("${dir}/w.f32")?)?
+    let b_taps = if n_heads > 0u32 { ink_upload(g, ink_read_bytes("${dir}/taps.f32")?)? } else { b_x }
+    let y_want = ink_bytes_to_f32(ink_read_bytes("${dir}/y.f32")?)
+    let zeros: Vec<u8> = Vec.filled(3u64 * channels.to_u64() * 4u64, 0u8)
+    let b_st = ink_upload(g, zeros)?
+    let b_y = g.buffer(rows.to_u64() * channels.to_u64() * 4u64)?
+
+    let e = g.begin()?
+    let pos: u32 = 0u32
+    for ci in 0u64..chunks.len() {
+        let nr = chunks[ci]
+        let x_off = pos.to_u64() * channels.to_u64() * 4u64
+        let t_off = if n_heads > 0u32 { pos.to_u64() * n_heads.to_u64() * 4u64 * 4u64 } else { 0u64 }
+        p.enc_conv(e, At { buf: b_x, off: x_off }, At { buf: b_w, off: 0 }, At { buf: b_taps, off: t_off },
+                   At { buf: b_st, off: 0 }, At { buf: b_y, off: x_off }, nr, channels, n_heads)?
+        if ci + 1u64 < chunks.len() { e.barrier()? }
+        pos += nr
+    }
+    assert pos == rows
+    e.submit()?
+    let _sp = e.wait()?
+
+    let got_y = ink_read_f32_mixer(b_y, rows.to_u64() * channels.to_u64())?
+    let err = ink_rel_err_mixer(got_y, y_want)
+    assert err.0 < 1e-4f64 && err.1 < 1e-4f64
+}
+
+test "ink_conv all 20 conv sheets match reference" {
+    provide { GpuSys, std.sys.SystemFs } {
+        let g = Gpu.open()?
+        let p = InkMixerPipes.open(g)?
+        // Slot 0 (SWA)
+        let _c01 = ink_check_conv_sheet(g, p, "conv_short_slot0_1", 10, 1024, 0)?
+        let _c02 = ink_check_conv_sheet(g, p, "conv_short_slot0_2", 10, 1024, 0)?
+        let _c03 = ink_check_conv_sheet(g, p, "conv_short_slot0_3", 10, 2304, 0)?
+        let _c04 = ink_check_conv_sheet(g, p, "conv_short_slot0_4", 10, 2304, 0)?
+        // Slot 4 (SWA)
+        let _c41 = ink_check_conv_sheet(g, p, "conv_short_slot4_1", 10, 1024, 0)?
+        let _c42 = ink_check_conv_sheet(g, p, "conv_short_slot4_2", 10, 1024, 0)?
+        let _c43 = ink_check_conv_sheet(g, p, "conv_short_slot4_3", 10, 2304, 0)?
+        let _c44 = ink_check_conv_sheet(g, p, "conv_short_slot4_4", 10, 2304, 0)?
+        // Slot 5 (Full: k & v have 8-head dynamic taps)
+        let _c51 = ink_check_conv_sheet(g, p, "conv_short_slot5_1", 10, 1024, 8)?
+        let _c52 = ink_check_conv_sheet(g, p, "conv_short_slot5_2", 10, 1024, 8)?
+        let _c53 = ink_check_conv_sheet(g, p, "conv_short_slot5_3", 10, 2304, 0)?
+        let _c54 = ink_check_conv_sheet(g, p, "conv_short_slot5_4", 10, 2304, 0)?
+        // Slot 24 (SWA, pass 1)
+        let _ca1 = ink_check_conv_sheet(g, p, "conv_short_slot24_1", 10, 1024, 0)?
+        let _ca2 = ink_check_conv_sheet(g, p, "conv_short_slot24_2", 10, 1024, 0)?
+        let _ca3 = ink_check_conv_sheet(g, p, "conv_short_slot24_3", 10, 2304, 0)?
+        let _ca4 = ink_check_conv_sheet(g, p, "conv_short_slot24_4", 10, 2304, 0)?
+        // Slot 29 (Full, pass 1: k & v have 8-head dynamic taps)
+        let _cb1 = ink_check_conv_sheet(g, p, "conv_short_slot29_1", 10, 1024, 8)?
+        let _cb2 = ink_check_conv_sheet(g, p, "conv_short_slot29_2", 10, 1024, 8)?
+        let _cb3 = ink_check_conv_sheet(g, p, "conv_short_slot29_3", 10, 2304, 0)?
+        let _cb4 = ink_check_conv_sheet(g, p, "conv_short_slot29_4", 10, 2304, 0)?
+    }
+}
+
+test "ink_conv chunk splits, fused conv+add, fused kv, and invalid shapes" {
+    provide { GpuSys, std.sys.SystemFs } {
+        let g = Gpu.open()?
+        let p = InkMixerPipes.open(g)?
+
+        // Chunk splits: 1+rest, 3+4+rest, all single — static (2304) and dynamic-taps (1024, 8 heads)
+        let one_rest: [u32; 2] = [1u32, 9u32]
+        let three_four: [u32; 3] = [3u32, 4u32, 3u32]
+        let singles: [u32; 10] = [1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32]
+        ink_check_conv_chunks(g, p, "conv_short_slot0_3", 10, 2304, 0, one_rest)?
+        ink_check_conv_chunks(g, p, "conv_short_slot0_3", 10, 2304, 0, three_four)?
+        ink_check_conv_chunks(g, p, "conv_short_slot0_3", 10, 2304, 0, singles)?
+        ink_check_conv_chunks(g, p, "conv_short_slot5_1", 10, 1024, 8, one_rest)?
+        ink_check_conv_chunks(g, p, "conv_short_slot5_1", 10, 1024, 8, three_four)?
+        ink_check_conv_chunks(g, p, "conv_short_slot5_1", 10, 1024, 8, singles)?
+        ink_check_conv_chunks(g, p, "conv_short_slot29_2", 10, 1024, 8, three_four)?
+
+        // Fused conv + residual add (in-place on res) on conv_short_slot4_4
+        let dir_add = "tests/inkling/vec/conv_short_slot4_4"
+        let b_ax = ink_upload(g, ink_read_bytes("${dir_add}/x.f32")?)?
+        let b_aw = ink_upload(g, ink_read_bytes("${dir_add}/w.f32")?)?
+        let y_add_base = ink_bytes_to_f32(ink_read_bytes("${dir_add}/y.f32")?)
+        let n_el = 10u64 * 2304u64
+        let res_f: Vec<f32> = Vec.with_capacity(n_el)
+        let want_add: Vec<f32> = Vec.with_capacity(n_el)
+        for i in 0u64..n_el {
+            let rv = (std.f64.cos(i.to_f64() * 0.017f64) * 0.8f64).to_f32()
+            res_f.push(rv)
+            want_add.push((rv.to_f64() + y_add_base[i].to_f64()).to_f32())
+        }
+        let b_res = ink_upload(g, ink_f32_to_bytes(res_f))?
+        let b_ast = ink_upload(g, Vec.filled(3u64 * 2304u64 * 4u64, 0u8))?
+        let e_add = g.begin()?
+        p.enc_conv_add(e_add, At { buf: b_ax, off: 0 }, At { buf: b_aw, off: 0 }, At { buf: b_ast, off: 0 },
+                       At { buf: b_res, off: 0 }, At { buf: b_res, off: 0 }, 10u32, 2304u32)?
+        e_add.submit()?
+        let _sa = e_add.wait()?
+        let err_add = ink_rel_err_mixer(ink_read_f32_mixer(b_res, n_el)?, want_add)
+        assert err_add.0 < 1e-4f64 && err_add.1 < 1e-4f64
+
+        // Fused K + V conv together: Full layer (slot29_1 + slot29_2 with taps) in 3+4+3 chunks, and SWA (slot0_1 + slot0_2)
+        let b_kx = ink_upload(g, ink_read_bytes("tests/inkling/vec/conv_short_slot29_1/x.f32")?)?
+        let b_kw = ink_upload(g, ink_read_bytes("tests/inkling/vec/conv_short_slot29_1/w.f32")?)?
+        let b_kt = ink_upload(g, ink_read_bytes("tests/inkling/vec/conv_short_slot29_1/taps.f32")?)?
+        let b_vx = ink_upload(g, ink_read_bytes("tests/inkling/vec/conv_short_slot29_2/x.f32")?)?
+        let b_vw = ink_upload(g, ink_read_bytes("tests/inkling/vec/conv_short_slot29_2/w.f32")?)?
+        let b_vt = ink_upload(g, ink_read_bytes("tests/inkling/vec/conv_short_slot29_2/taps.f32")?)?
+        let b_ks = ink_upload(g, Vec.filled(3u64 * 1024u64 * 4u64, 0u8))?
+        let b_vs = ink_upload(g, Vec.filled(3u64 * 1024u64 * 4u64, 0u8))?
+        let b_ky = g.buffer(10u64 * 1024u64 * 4u64)?
+        let b_vy = g.buffer(10u64 * 1024u64 * 4u64)?
+
+        let e_kv = g.begin()?
+        let pos: u32 = 0u32
+        for ci in 0u64..three_four.len() {
+            let nr = three_four[ci]
+            let xo = pos.to_u64() * 1024u64 * 4u64
+            let to = pos.to_u64() * 32u64 * 4u64
+            p.enc_conv_kv(e_kv,
+                At { buf: b_kx, off: xo }, At { buf: b_kw, off: 0 }, At { buf: b_kt, off: to }, At { buf: b_ks, off: 0 }, At { buf: b_ky, off: xo },
+                At { buf: b_vx, off: xo }, At { buf: b_vw, off: 0 }, At { buf: b_vt, off: to }, At { buf: b_vs, off: 0 }, At { buf: b_vy, off: xo },
+                nr, 1024u32, 8u32)?
+            if ci + 1u64 < three_four.len() { e_kv.barrier()? }
+            pos += nr
+        }
+        e_kv.submit()?
+        let _skv = e_kv.wait()?
+        let ek = ink_rel_err_mixer(ink_read_f32_mixer(b_ky, 10u64 * 1024u64)?, ink_bytes_to_f32(ink_read_bytes("tests/inkling/vec/conv_short_slot29_1/y.f32")?))
+        let ev = ink_rel_err_mixer(ink_read_f32_mixer(b_vy, 10u64 * 1024u64)?, ink_bytes_to_f32(ink_read_bytes("tests/inkling/vec/conv_short_slot29_2/y.f32")?))
+        assert ek.0 < 1e-4f64 && ek.1 < 1e-4f64
+        assert ev.0 < 1e-4f64 && ev.1 < 1e-4f64
+
+        // SWA fused K + V without taps (slot0_1 + slot0_2)
+        let b_skx = ink_upload(g, ink_read_bytes("tests/inkling/vec/conv_short_slot0_1/x.f32")?)?
+        let b_skw = ink_upload(g, ink_read_bytes("tests/inkling/vec/conv_short_slot0_1/w.f32")?)?
+        let b_svx = ink_upload(g, ink_read_bytes("tests/inkling/vec/conv_short_slot0_2/x.f32")?)?
+        let b_svw = ink_upload(g, ink_read_bytes("tests/inkling/vec/conv_short_slot0_2/w.f32")?)?
+        let b_sks = ink_upload(g, Vec.filled(3u64 * 1024u64 * 4u64, 0u8))?
+        let b_svs = ink_upload(g, Vec.filled(3u64 * 1024u64 * 4u64, 0u8))?
+        let e_skv = g.begin()?
+        p.enc_conv_kv(e_skv,
+            At { buf: b_skx, off: 0 }, At { buf: b_skw, off: 0 }, At { buf: b_skx, off: 0 }, At { buf: b_sks, off: 0 }, At { buf: b_ky, off: 0 },
+            At { buf: b_svx, off: 0 }, At { buf: b_svw, off: 0 }, At { buf: b_svx, off: 0 }, At { buf: b_svs, off: 0 }, At { buf: b_vy, off: 0 },
+            10u32, 1024u32, 0u32)?
+        e_skv.submit()?
+        let _sskv = e_skv.wait()?
+        let esk = ink_rel_err_mixer(ink_read_f32_mixer(b_ky, 10u64 * 1024u64)?, ink_bytes_to_f32(ink_read_bytes("tests/inkling/vec/conv_short_slot0_1/y.f32")?))
+        let esv = ink_rel_err_mixer(ink_read_f32_mixer(b_vy, 10u64 * 1024u64)?, ink_bytes_to_f32(ink_read_bytes("tests/inkling/vec/conv_short_slot0_2/y.f32")?))
+        assert esk.0 < 1e-4f64 && esk.1 < 1e-4f64
+        assert esv.0 < 1e-4f64 && esv.1 < 1e-4f64
+
+        // Invalid conv shapes must fail cleanly without trapping.
+        let a = At { buf: b_ky, off: 0 }
+        let eb = g.begin()?
+        let r1 = try { p.enc_conv(eb, a, a, a, a, a, 0, 1024, 0)?; "ok" } catch { GpuError { message } => message }
+        let r2 = try { p.enc_conv(eb, a, a, a, a, a, 1, 1022, 0)?; "ok" } catch { GpuError { message } => message }
+        let r3 = try { p.enc_conv(eb, a, a, a, a, a, 1, 1024, 7)?; "ok" } catch { GpuError { message } => message }
+        let r4 = try { p.enc_conv_add(eb, a, a, a, a, a, 0, 2304)?; "ok" } catch { GpuError { message } => message }
+        eb.submit()?
+        let _sbb = eb.wait()?
+        assert r1 != "ok" && r2 != "ok" && r3 != "ok" && r4 != "ok"
+    }
+}
+
+priv fn ink_check_ctrl_sheet(
+    g: Gpu, p: InkMixerPipes, name: str, rows: u32, d: u32, rank: u32,
+) -> (f64, f64, f64, f64) needs { GpuSys, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let dir = "tests/inkling/vec/${name}"
+    let b_x = ink_upload(g, ink_read_bytes("${dir}/x.f32")?)?
+    let b_msg = ink_upload(g, ink_read_bytes("${dir}/msg.f32")?)?
+    let b_down = ink_upload(g, ink_read_bytes("${dir}/down.f32")?)?
+    let b_gain = ink_upload(g, ink_read_bytes("${dir}/gain.f32")?)?
+    let b_forget = ink_upload(g, ink_read_bytes("${dir}/forget.f32")?)?
+    let y_want = ink_bytes_to_f32(ink_read_bytes("${dir}/y.f32")?)
+
+    let w_f32 = InkCtrlWeights {
+        down: At { buf: b_down, off: 0 },
+        gain: At { buf: b_gain, off: 0 },
+        forget: At { buf: b_forget, off: 0 },
+        is_f16: false,
+    }
+    let b_w16 = g.buffer(ink_ctrl_f16_bytes(d, rank))?
+    let b_scr = g.buffer(ink_ctrl_scratch_bytes(rows, rank))?
+    let out_elems = rows.to_u64() * d.to_u64()
+    let b_y32_mm = g.buffer(out_elems * 4u64)?
+    let b_y32_r1 = g.buffer(out_elems * 4u64)?
+    let b_y16_mm = g.buffer(out_elems * 4u64)?
+    let b_y16_r1 = g.buffer(out_elems * 4u64)?
+
+    let e = g.begin()?
+    let w_f16 = p.enc_ctrl_to_f16(e, w_f32, b_w16, 0, d, rank)?
+    e.barrier()?
+
+    // f32: multi-row (mm) + all-single (r1)
+    p.enc_control(e, At { buf: b_x, off: 0 }, At { buf: b_msg, off: 0 }, w_f32,
+                  At { buf: b_scr, off: 0 }, At { buf: b_y32_mm, off: 0 }, rows, d, rank)?
+    e.barrier()?
+    for r in 0u32..rows {
+        let ro = r.to_u64() * d.to_u64() * 4u64
+        p.enc_control(e, At { buf: b_x, off: ro }, At { buf: b_msg, off: ro }, w_f32,
+                      At { buf: b_scr, off: 0 }, At { buf: b_y32_r1, off: ro }, 1u32, d, rank)?
+        e.barrier()?
+    }
+
+    // f16: multi-row (mm) + all-single (r1)
+    p.enc_control(e, At { buf: b_x, off: 0 }, At { buf: b_msg, off: 0 }, w_f16,
+                  At { buf: b_scr, off: 0 }, At { buf: b_y16_mm, off: 0 }, rows, d, rank)?
+    e.barrier()?
+    for r in 0u32..rows {
+        let ro = r.to_u64() * d.to_u64() * 4u64
+        p.enc_control(e, At { buf: b_x, off: ro }, At { buf: b_msg, off: ro }, w_f16,
+                      At { buf: b_scr, off: 0 }, At { buf: b_y16_r1, off: ro }, 1u32, d, rank)?
+        e.barrier()?
+    }
+    e.submit()?
+    let _sp = e.wait()?
+
+    let e32_mm = ink_rel_err_mixer(ink_read_f32_mixer(b_y32_mm, out_elems)?, y_want)
+    let e32_r1 = ink_rel_err_mixer(ink_read_f32_mixer(b_y32_r1, out_elems)?, y_want)
+    let e16_mm = ink_rel_err_mixer(ink_read_f32_mixer(b_y16_mm, out_elems)?, y_want)
+    let e16_r1 = ink_rel_err_mixer(ink_read_f32_mixer(b_y16_r1, out_elems)?, y_want)
+
+    assert e32_mm.0 < 1e-4f64 && e32_mm.1 < 1e-4f64
+    assert e32_r1.0 < 1e-4f64 && e32_r1.1 < 1e-4f64
+    assert e16_mm.0 < 1e-4f64 && e16_mm.1 < 1e-4f64
+    assert e16_r1.0 < 1e-4f64 && e16_r1.1 < 1e-4f64
+
+    let l2_32 = if e32_mm.0 > e32_r1.0 { e32_mm.0 } else { e32_r1.0 }
+    let li_32 = if e32_mm.1 > e32_r1.1 { e32_mm.1 } else { e32_r1.1 }
+    let l2_16 = if e16_mm.0 > e16_r1.0 { e16_mm.0 } else { e16_r1.0 }
+    let li_16 = if e16_mm.1 > e16_r1.1 { e16_mm.1 } else { e16_r1.1 }
+    (l2_32, li_32, l2_16, li_16)
+}
+
+test "ink_ctrl all 8 control sheets match reference in f32 and f16 (mm and r1)" {
+    provide { GpuSys, std.sys.SystemFs } {
+        let g = Gpu.open()?
+        let p = InkMixerPipes.open(g)?
+        let _c0 = ink_check_ctrl_sheet(g, p, "control_short_slot24_1", 10, 2304, 64)?
+        let _c1 = ink_check_ctrl_sheet(g, p, "control_short_slot24_2", 10, 2304, 64)?
+        let _c2 = ink_check_ctrl_sheet(g, p, "control_short_slot24_3", 10, 2304, 64)?
+        let _c3 = ink_check_ctrl_sheet(g, p, "control_short_slot24_4", 10, 2304, 64)?
+        let _c4 = ink_check_ctrl_sheet(g, p, "control_short_slot29_1", 10, 2304, 64)?
+        let _c5 = ink_check_ctrl_sheet(g, p, "control_short_slot29_2", 10, 2304, 64)?
+        let _c6 = ink_check_ctrl_sheet(g, p, "control_short_slot29_3", 10, 2304, 64)?
+        let _c7 = ink_check_ctrl_sheet(g, p, "control_short_slot29_4", 10, 2304, 64)?
+
+        // Verify in-place y == x and invalid shape rejection.
+        let dir = "tests/inkling/vec/control_short_slot24_1"
+        let b_x = ink_upload(g, ink_read_bytes("${dir}/x.f32")?)?
+        let b_msg = ink_upload(g, ink_read_bytes("${dir}/msg.f32")?)?
+        let b_down = ink_upload(g, ink_read_bytes("${dir}/down.f32")?)?
+        let b_gain = ink_upload(g, ink_read_bytes("${dir}/gain.f32")?)?
+        let b_forget = ink_upload(g, ink_read_bytes("${dir}/forget.f32")?)?
+        let w = InkCtrlWeights {
+            down: At { buf: b_down, off: 0 }, gain: At { buf: b_gain, off: 0 },
+            forget: At { buf: b_forget, off: 0 }, is_f16: false,
+        }
+        let b_scr = g.buffer(ink_ctrl_scratch_bytes(10, 64))?
+        let e = g.begin()?
+        p.enc_control(e, At { buf: b_x, off: 0 }, At { buf: b_msg, off: 0 }, w,
+                      At { buf: b_scr, off: 0 }, At { buf: b_x, off: 0 }, 10, 2304, 64)?
+        e.submit()?
+        let _sp = e.wait()?
+        let e_ip = ink_rel_err_mixer(ink_read_f32_mixer(b_x, 10u64 * 2304u64)?, ink_bytes_to_f32(ink_read_bytes("${dir}/y.f32")?))
+        assert e_ip.0 < 1e-4f64 && e_ip.1 < 1e-4f64
+
+        let a = At { buf: b_x, off: 0 }
+        let eb = g.begin()?
+        let r1 = try { p.enc_control(eb, a, a, w, a, a, 0, 2304, 64)?; "ok" } catch { GpuError { message } => message }
+        let r2 = try { p.enc_control(eb, a, a, w, a, a, 1, 2304, 12)?; "ok" } catch { GpuError { message } => message }
+        let r3 = try { p.enc_control(eb, a, a, w, a, a, 1, 2302, 64)?; "ok" } catch { GpuError { message } => message }
+        let r4 = try { p.enc_f32_to_f16(eb, a, a, 0)?; "ok" } catch { GpuError { message } => message }
+        eb.submit()?
+        let _sbb = eb.wait()?
+        assert r1 != "ok" && r2 != "ok" && r3 != "ok" && r4 != "ok"
+    }
+}
+
+priv fn ink_cpu_rms_norm_w(x: [f32], gamma: [f32], rows: u32, d: u32, eps: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(rows.to_u64() * d.to_u64())
+    for r in 0u64..rows.to_u64() {
+        let base = r * d.to_u64()
+        let sq: f64 = 0.0f64
+        for j in 0u64..d.to_u64() {
+            let v = x[base + j].to_f64()
+            sq += v * v
+        }
+        let inv = 1.0f64 / std.f64.sqrt(sq / d.to_f64() + eps)
+        for j in 0u64..d.to_u64() {
+            out.push((x[base + j].to_f64() * inv * gamma[j].to_f64()).to_f32())
+        }
+    }
+    out
+}
+
+priv fn ink_load_ctrl_f32(g: Gpu, dir: str) -> InkCtrlWeights needs { GpuSys, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let b_d = ink_upload(g, ink_read_bytes("${dir}/down.f32")?)?
+    let b_g = ink_upload(g, ink_read_bytes("${dir}/gain.f32")?)?
+    let b_f = ink_upload(g, ink_read_bytes("${dir}/forget.f32")?)?
+    InkCtrlWeights {
+        down: At { buf: b_d, off: 0 },
+        gain: At { buf: b_g, off: 0 },
+        forget: At { buf: b_f, off: 0 },
+        is_f16: false,
+    }
+}
+
+priv fn ink_check_fused_slot(
+    g: Gpu, p: InkMixerPipes, slot: u32, is_swa: bool, n_st_attn: u32, n_st_ffn: u32,
+) needs { GpuSys, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let rows: u32 = 10
+    let d: u32 = 2304
+    let rank: u32 = 64
+    let eps = 1e-6f32
+
+    // 1) Load the exact loop messages for slot's Q, K, V, FFN controllers (packed [4, rows, d])
+    let m_q = ink_read_bytes("tests/inkling/vec/control_short_slot${slot}_1/msg.f32")?
+    let m_k = ink_read_bytes("tests/inkling/vec/control_short_slot${slot}_2/msg.f32")?
+    let m_v = ink_read_bytes("tests/inkling/vec/control_short_slot${slot}_3/msg.f32")?
+    let m_f = ink_read_bytes("tests/inkling/vec/control_short_slot${slot}_4/msg.f32")?
+    let stride_bytes = rows.to_u64() * d.to_u64() * 4u64
+    let b_msgs = g.buffer(4u64 * stride_bytes)?
+    b_msgs.write(0u64 * stride_bytes, m_q)?
+    b_msgs.write(1u64 * stride_bytes, m_k)?
+    b_msgs.write(2u64 * stride_bytes, m_v)?
+    b_msgs.write(3u64 * stride_bytes, m_f)?
+
+    // 2) Attention mix states & query (mix_short_slot{slot}_1) + 3 controllers (control_short_slot{slot}_{1,2,3})
+    let dir_am = "tests/inkling/vec/mix_short_slot${slot}_1"
+    let b_ast = ink_upload(g, ink_read_bytes("${dir_am}/states.f32")?)?
+    let b_aq = ink_upload(g, ink_read_bytes("${dir_am}/query.f32")?)?
+    let b_ast_n = g.buffer(rows.to_u64() * n_st_attn.to_u64() * d.to_u64() * 4u64)?
+
+    let wq32 = ink_load_ctrl_f32(g, "tests/inkling/vec/control_short_slot${slot}_1")?
+    let wk32 = ink_load_ctrl_f32(g, "tests/inkling/vec/control_short_slot${slot}_2")?
+    let wv32 = ink_load_ctrl_f32(g, "tests/inkling/vec/control_short_slot${slot}_3")?
+
+    // 3) FFN mix states & query (mix_short_slot{slot}_2) + controller (control_short_slot{slot}_4)
+    let dir_fm = "tests/inkling/vec/mix_short_slot${slot}_2"
+    let b_fst = ink_upload(g, ink_read_bytes("${dir_fm}/states.f32")?)?
+    let b_fq = ink_upload(g, ink_read_bytes("${dir_fm}/query.f32")?)?
+    let b_fst_n = g.buffer(rows.to_u64() * n_st_ffn.to_u64() * d.to_u64() * 4u64)?
+    let wf32 = ink_load_ctrl_f32(g, "tests/inkling/vec/control_short_slot${slot}_4")?
+
+    // Build 4 distinct gamma vectors (q, k, v, ffn)
+    let gq: Vec<f32> = Vec.with_capacity(d.to_u64())
+    let gk: Vec<f32> = Vec.with_capacity(d.to_u64())
+    let gv: Vec<f32> = Vec.with_capacity(d.to_u64())
+    let gf: Vec<f32> = Vec.with_capacity(d.to_u64())
+    for j in 0u64..d.to_u64() {
+        let jf = j.to_f64()
+        gq.push((0.85f64 + 0.1f64 * std.f64.sin(jf * 0.011f64)).to_f32())
+        gk.push((1.05f64 + 0.1f64 * std.f64.cos(jf * 0.013f64)).to_f32())
+        gv.push((0.95f64 + 0.1f64 * std.f64.sin(jf * 0.017f64)).to_f32())
+        gf.push((1.15f64 + 0.1f64 * std.f64.cos(jf * 0.019f64)).to_f32())
+    }
+    let b_gq = ink_upload(g, ink_f32_to_bytes(gq))?
+    let b_gk = ink_upload(g, ink_f32_to_bytes(gk))?
+    let b_gv = ink_upload(g, ink_f32_to_bytes(gv))?
+    let b_gf = ink_upload(g, ink_f32_to_bytes(gf))?
+
+    // Convert all 4 controllers to f16 in one buffer
+    let cbytes = ink_ctrl_f16_bytes(d, rank)
+    let b_w16 = g.buffer(4u64 * cbytes)?
+
+    let b_qkv_scr = g.buffer(ink_mix_ctrl_qkv_scratch_bytes(rows, d, rank, is_swa))?
+    let b_ffn_scr = g.buffer(ink_mix_ctrl_ffn_scratch_bytes(rows, d, rank))?
+    let b_qkv_32 = g.buffer(3u64 * rows.to_u64() * d.to_u64() * 4u64)?
+    let b_qkv_16 = g.buffer(3u64 * rows.to_u64() * d.to_u64() * 4u64)?
+    let b_qkv_r1 = g.buffer(3u64 * rows.to_u64() * d.to_u64() * 4u64)?
+    let b_ffn_32 = g.buffer(rows.to_u64() * d.to_u64() * 4u64)?
+    let b_ffn_16 = g.buffer(rows.to_u64() * d.to_u64() * 4u64)?
+    let b_ffn_r1 = g.buffer(rows.to_u64() * d.to_u64() * 4u64)?
+
+    let e = g.begin()?
+    let wq16 = p.enc_ctrl_to_f16(e, wq32, b_w16, 0u64 * cbytes, d, rank)?
+    let wk16 = p.enc_ctrl_to_f16(e, wk32, b_w16, 1u64 * cbytes, d, rank)?
+    let wv16 = p.enc_ctrl_to_f16(e, wv32, b_w16, 2u64 * cbytes, d, rank)?
+    let wf16 = p.enc_ctrl_to_f16(e, wf32, b_w16, 3u64 * cbytes, d, rank)?
+    p.enc_norm_store(e, At { buf: b_ast, off: 0 }, At { buf: b_ast_n, off: 0 }, rows * n_st_attn, d, INK_MIX_EPS)?
+    p.enc_norm_store(e, At { buf: b_fst, off: 0 }, At { buf: b_fst_n, off: 0 }, rows * n_st_ffn, d, INK_MIX_EPS)?
+    e.barrier()?
+
+    let a_blks = InkMixBlocks.row_major(At { buf: b_ast_n, off: 0 }, n_st_attn, d)?
+    let f_blks = InkMixBlocks.row_major(At { buf: b_fst_n, off: 0 }, n_st_ffn, d)?
+    let msg_ffn = At { buf: b_msgs, off: 3u64 * rows.to_u64() * d.to_u64() * 4u64 }
+
+    // Multi-row (n_rows=10) f32 and f16
+    p.enc_mix_ctrl_norm_qkv(e, a_blks, At { buf: b_ast_n, off: 0 }, false, is_swa,
+        At { buf: b_aq, off: 0 }, At { buf: b_msgs, off: 0 }, wq32, wk32, wv32,
+        At { buf: b_gq, off: 0 }, At { buf: b_gk, off: 0 }, At { buf: b_gv, off: 0 },
+        At { buf: b_qkv_scr, off: 0 }, At { buf: b_qkv_32, off: 0 }, rows, d, rank, eps)?
+    e.barrier()?
+    p.enc_mix_ctrl_norm_qkv(e, a_blks, At { buf: b_ast_n, off: 0 }, false, is_swa,
+        At { buf: b_aq, off: 0 }, At { buf: b_msgs, off: 0 }, wq16, wk16, wv16,
+        At { buf: b_gq, off: 0 }, At { buf: b_gk, off: 0 }, At { buf: b_gv, off: 0 },
+        At { buf: b_qkv_scr, off: 0 }, At { buf: b_qkv_16, off: 0 }, rows, d, rank, eps)?
+    e.barrier()?
+    p.enc_mix_ctrl_norm_ffn(e, f_blks, At { buf: b_fst_n, off: 0 }, false,
+        At { buf: b_fq, off: 0 }, msg_ffn, wf32, At { buf: b_gf, off: 0 },
+        At { buf: b_ffn_scr, off: 0 }, At { buf: b_ffn_32, off: 0 }, rows, d, rank, eps)?
+    e.barrier()?
+    p.enc_mix_ctrl_norm_ffn(e, f_blks, At { buf: b_fst_n, off: 0 }, false,
+        At { buf: b_fq, off: 0 }, msg_ffn, wf16, At { buf: b_gf, off: 0 },
+        At { buf: b_ffn_scr, off: 0 }, At { buf: b_ffn_16, off: 0 }, rows, d, rank, eps)?
+    e.barrier()?
+
+    // Also test 1-row decode path (row 0, f16) for both QKV and FFN!
+    // For row 0 of msgs [4, rows, d], pack row 0 of Q, K, V msgs contiguously into a 3*d buffer.
+    let b_m0 = g.buffer(3u64 * d.to_u64() * 4u64)?
+    e.submit()?
+    let _sp = e.wait()?
+
+    let msgs_all = ink_read_f32_mixer(b_msgs, 4u64 * rows.to_u64() * d.to_u64())?
+    let m0_vec: Vec<f32> = Vec.with_capacity(3u64 * d.to_u64())
+    for ci in 0u64..3u64 {
+        let base = ci * rows.to_u64() * d.to_u64()
+        for j in 0u64..d.to_u64() { m0_vec.push(msgs_all[base + j]) }
+    }
+    b_m0.write(0, ink_f32_to_bytes(m0_vec))?
+
+    let e1 = g.begin()?
+    p.enc_mix_ctrl_norm_qkv(e1, a_blks, At { buf: b_ast_n, off: 0 }, false, is_swa,
+        At { buf: b_aq, off: 0 }, At { buf: b_m0, off: 0 }, wq16, wk16, wv16,
+        At { buf: b_gq, off: 0 }, At { buf: b_gk, off: 0 }, At { buf: b_gv, off: 0 },
+        At { buf: b_qkv_scr, off: 0 }, At { buf: b_qkv_r1, off: 0 }, 1u32, d, rank, eps)?
+    e1.barrier()?
+    p.enc_mix_ctrl_norm_ffn(e1, f_blks, At { buf: b_fst_n, off: 0 }, false,
+        At { buf: b_fq, off: 0 }, msg_ffn, wf16, At { buf: b_gf, off: 0 },
+        At { buf: b_ffn_scr, off: 0 }, At { buf: b_ffn_r1, off: 0 }, 1u32, d, rank, eps)?
+    e1.submit()?
+    let _sp1 = e1.wait()?
+
+    // Compare against CPU f64 weighted RMSNorm of control_short_slot{slot}_{1,2,3,4}/y.f32
+    let yq_want = ink_cpu_rms_norm_w(ink_bytes_to_f32(ink_read_bytes("tests/inkling/vec/control_short_slot${slot}_1/y.f32")?), gq, rows, d, 1e-6f64)
+    let yk_want = ink_cpu_rms_norm_w(ink_bytes_to_f32(ink_read_bytes("tests/inkling/vec/control_short_slot${slot}_2/y.f32")?), if is_swa { gq } else { gk }, rows, d, 1e-6f64)
+    let yv_want = ink_cpu_rms_norm_w(ink_bytes_to_f32(ink_read_bytes("tests/inkling/vec/control_short_slot${slot}_3/y.f32")?), if is_swa { gq } else { gv }, rows, d, 1e-6f64)
+    let yf_want = ink_cpu_rms_norm_w(ink_bytes_to_f32(ink_read_bytes("tests/inkling/vec/control_short_slot${slot}_4/y.f32")?), gf, rows, d, 1e-6f64)
+
+    let qkv_want: Vec<f32> = Vec.with_capacity(3u64 * rows.to_u64() * d.to_u64())
+    for v in yq_want { qkv_want.push(v) }
+    for v in yk_want { qkv_want.push(v) }
+    for v in yv_want { qkv_want.push(v) }
+
+    let eq32 = ink_rel_err_mixer(ink_read_f32_mixer(b_qkv_32, 3u64 * rows.to_u64() * d.to_u64())?, qkv_want)
+    let eq16 = ink_rel_err_mixer(ink_read_f32_mixer(b_qkv_16, 3u64 * rows.to_u64() * d.to_u64())?, qkv_want)
+    let ef32 = ink_rel_err_mixer(ink_read_f32_mixer(b_ffn_32, rows.to_u64() * d.to_u64())?, yf_want)
+    let ef16 = ink_rel_err_mixer(ink_read_f32_mixer(b_ffn_16, rows.to_u64() * d.to_u64())?, yf_want)
+
+    assert eq32.0 < 1e-4f64 && eq32.1 < 1e-4f64
+    assert eq16.0 < 1e-4f64 && eq16.1 < 1e-4f64
+    assert ef32.0 < 1e-4f64 && ef32.1 < 1e-4f64
+    assert ef16.0 < 1e-4f64 && ef16.1 < 1e-4f64
+
+    // Check row 0 of r1 decode matches row 0 of want
+    let r1_qkv_want: Vec<f32> = Vec.with_capacity(3u64 * d.to_u64())
+    for j in 0u64..d.to_u64() { r1_qkv_want.push(yq_want[j]) }
+    for j in 0u64..d.to_u64() { r1_qkv_want.push(yk_want[j]) }
+    for j in 0u64..d.to_u64() { r1_qkv_want.push(yv_want[j]) }
+    let r1_ffn_want: Vec<f32> = Vec.with_capacity(d.to_u64())
+    for j in 0u64..d.to_u64() { r1_ffn_want.push(yf_want[j]) }
+
+    let er1_q = ink_rel_err_mixer(ink_read_f32_mixer(b_qkv_r1, 3u64 * d.to_u64())?, r1_qkv_want)
+    let er1_f = ink_rel_err_mixer(ink_read_f32_mixer(b_ffn_r1, d.to_u64())?, r1_ffn_want)
+    assert er1_q.0 < 1e-4f64 && er1_q.1 < 1e-4f64
+    assert er1_f.0 < 1e-4f64 && er1_f.1 < 1e-4f64
+}
+
+test "ink_fused mix+control+norm for SWA (slot 24) and Full (slot 29) plus mix_norm_qkv" {
+    provide { GpuSys, std.sys.SystemFs } {
+        let g = Gpu.open()?
+        let p = InkMixerPipes.open(g)?
+        ink_check_fused_slot(g, p, 24u32, true, 2u32, 3u32)?
+        ink_check_fused_slot(g, p, 29u32, false, 3u32, 3u32)?
+
+        // Also verify enc_mix_norm_qkv (3 separate At gammas) on mix_short_slot5_1
+        let d: u32 = 2304
+        let rows: u32 = 10
+        let dir = "tests/inkling/vec/mix_short_slot5_1"
+        let b_st = ink_upload(g, ink_read_bytes("${dir}/states.f32")?)?
+        let b_q = ink_upload(g, ink_read_bytes("${dir}/query.f32")?)?
+        let y_base = ink_bytes_to_f32(ink_read_bytes("${dir}/y.f32")?)
+        let b_st_n = g.buffer(rows.to_u64() * 2u64 * d.to_u64() * 4u64)?
+        let gq: Vec<f32> = Vec.with_capacity(d.to_u64())
+        let gk: Vec<f32> = Vec.with_capacity(d.to_u64())
+        let gv: Vec<f32> = Vec.with_capacity(d.to_u64())
+        for j in 0u64..d.to_u64() {
+            gq.push((0.9f64 + 0.05f64 * std.f64.sin(j.to_f64() * 0.02f64)).to_f32())
+            gk.push((1.1f64 + 0.05f64 * std.f64.cos(j.to_f64() * 0.03f64)).to_f32())
+            gv.push((1.0f64 + 0.05f64 * std.f64.sin(j.to_f64() * 0.05f64)).to_f32())
+        }
+        let b_gq = ink_upload(g, ink_f32_to_bytes(gq))?
+        let b_gk = ink_upload(g, ink_f32_to_bytes(gk))?
+        let b_gv = ink_upload(g, ink_f32_to_bytes(gv))?
+        let b_y = g.buffer(3u64 * rows.to_u64() * d.to_u64() * 4u64)?
+        let e = g.begin()?
+        p.enc_norm_store(e, At { buf: b_st, off: 0 }, At { buf: b_st_n, off: 0 }, rows * 2u32, d, INK_MIX_EPS)?
+        e.barrier()?
+        let blks = InkMixBlocks.row_major(At { buf: b_st_n, off: 0 }, 2u32, d)?
+        p.enc_mix_norm_qkv(e, blks, At { buf: b_st_n, off: 0 }, false, At { buf: b_q, off: 0 },
+                           At { buf: b_gq, off: 0 }, At { buf: b_gk, off: 0 }, At { buf: b_gv, off: 0 },
+                           At { buf: b_y, off: 0 }, rows, d, 1e-6f32)?
+        e.submit()?
+        let _sp = e.wait()?
+
+        let got = ink_read_f32_mixer(b_y, 3u64 * rows.to_u64() * d.to_u64())?
+        let stride = rows.to_u64() * d.to_u64()
+        let y0_in: Vec<f32> = Vec.with_capacity(stride)
+        let y1_in: Vec<f32> = Vec.with_capacity(stride)
+        let y2_in: Vec<f32> = Vec.with_capacity(stride)
+        for i in 0u64..stride {
+            y0_in.push(y_base[i])
+            y1_in.push(y_base[stride + i])
+            y2_in.push(y_base[2u64 * stride + i])
+        }
+        let w0 = ink_cpu_rms_norm_w(y0_in, gq, rows, d, 1e-6f64)
+        let w1 = ink_cpu_rms_norm_w(y1_in, gk, rows, d, 1e-6f64)
+        let w2 = ink_cpu_rms_norm_w(y2_in, gv, rows, d, 1e-6f64)
+        let want: Vec<f32> = Vec.with_capacity(3u64 * stride)
+        for v in w0 { want.push(v) }
+        for v in w1 { want.push(v) }
+        for v in w2 { want.push(v) }
+        let em = ink_rel_err_mixer(got, want)
+        assert em.0 < 1e-4f64 && em.1 < 1e-4f64
+    }
+}
+
+priv fn ink_fmt_us(ns: u64) -> str {
+    let whole = ns / 1000u64
+    let frac = (ns % 1000u64) / 10u64
+    let pad = if frac < 10u64 { "0" } else { "" }
+    "${whole}.${pad}${frac}us"
+}
+
+test "ink_bench real sizes (1 row and 512 rows)" {
+    provide { GpuSys, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let p = InkMixerPipes.open(g)?
+        let d: u32 = 2304
+        let rank: u32 = 64
+        let c_kv: u32 = 1024
+        let h_kv: u32 = 8
+        let eps = 1e-6f32
+
+        // Allocate real-size buffers for up to 512 rows
+        let max_rows: u64 = 512u64
+        let b_blocks = g.buffer(5u64 * max_rows * d.to_u64() * 4u64)?
+        let b_cur = g.buffer(max_rows * d.to_u64() * 4u64)?
+        let b_q4 = g.buffer(4u64 * d.to_u64() * 4u64)?
+        let b_g3 = g.buffer(3u64 * d.to_u64() * 4u64)?
+        let b_msgs = g.buffer(4u64 * max_rows * d.to_u64() * 4u64)?
+        let b_out4 = g.buffer(4u64 * max_rows * d.to_u64() * 4u64)?
+
+        // 3 controllers in f32 and f16
+        let b_down32 = g.buffer(3u64 * rank.to_u64() * 2u64 * d.to_u64() * 4u64)?
+        let b_gain32 = g.buffer(3u64 * d.to_u64() * rank.to_u64() * 4u64)?
+        let b_forg32 = g.buffer(3u64 * d.to_u64() * rank.to_u64() * 4u64)?
+        let ds32 = rank.to_u64() * 2u64 * d.to_u64() * 4u64
+        let gs32 = d.to_u64() * rank.to_u64() * 4u64
+        let wq32 = InkCtrlWeights { down: At { buf: b_down32, off: 0u64 }, gain: At { buf: b_gain32, off: 0u64 }, forget: At { buf: b_forg32, off: 0u64 }, is_f16: false }
+        let wk32 = InkCtrlWeights { down: At { buf: b_down32, off: ds32 }, gain: At { buf: b_gain32, off: gs32 }, forget: At { buf: b_forg32, off: gs32 }, is_f16: false }
+        let wv32 = InkCtrlWeights { down: At { buf: b_down32, off: 2u64 * ds32 }, gain: At { buf: b_gain32, off: 2u64 * gs32 }, forget: At { buf: b_forg32, off: 2u64 * gs32 }, is_f16: false }
+
+        let c16 = ink_ctrl_f16_bytes(d, rank)
+        let b_w16 = g.buffer(3u64 * c16)?
+        let ec = g.begin()?
+        let wq16 = p.enc_ctrl_to_f16(ec, wq32, b_w16, 0u64 * c16, d, rank)?
+        let wk16 = p.enc_ctrl_to_f16(ec, wk32, b_w16, 1u64 * c16, d, rank)?
+        let wv16 = p.enc_ctrl_to_f16(ec, wv32, b_w16, 2u64 * c16, d, rank)?
+        ec.submit()?
+        let _sc = ec.wait()?
+
+        let b_scr = g.buffer(ink_mix_ctrl_qkv_scratch_bytes(512u32, d, rank, false))?
+
+        // Conv buffers
+        let b_cx = g.buffer(max_rows * d.to_u64() * 4u64)?
+        let b_cy = g.buffer(max_rows * d.to_u64() * 4u64)?
+        let b_cw = g.buffer(d.to_u64() * 4u64 * 4u64)?
+        let b_cs = g.buffer(3u64 * d.to_u64() * 4u64)?
+        let b_kx = g.buffer(max_rows * c_kv.to_u64() * 4u64)?
+        let b_ky = g.buffer(max_rows * c_kv.to_u64() * 4u64)?
+        let b_kw = g.buffer(c_kv.to_u64() * 4u64 * 4u64)?
+        let b_kt = g.buffer(max_rows * h_kv.to_u64() * 4u64 * 4u64)?
+        let b_ks = g.buffer(3u64 * c_kv.to_u64() * 4u64)?
+        let b_vx = g.buffer(max_rows * c_kv.to_u64() * 4u64)?
+        let b_vy = g.buffer(max_rows * c_kv.to_u64() * 4u64)?
+        let b_vw = g.buffer(c_kv.to_u64() * 4u64 * 4u64)?
+        let b_vt = g.buffer(max_rows * h_kv.to_u64() * 4u64 * 4u64)?
+        let b_vs = g.buffer(3u64 * c_kv.to_u64() * 4u64)?
+
+        let gq = At { buf: b_g3, off: 0u64 }
+        let gk = At { buf: b_g3, off: d.to_u64() * 4u64 }
+        let gv = At { buf: b_g3, off: 2u64 * d.to_u64() * 4u64 }
+
+        for rows in [512u32, 1u32] {
+            let iters: u32 = if rows == 1u32 { 60u32 } else { 5u32 }
+            let blks4 = InkMixBlocks.block_major(At { buf: b_blocks, off: 0 }, 4u32, rows, d)?
+            let blks2 = InkMixBlocks.block_major(At { buf: b_blocks, off: 0 }, 2u32, rows, d)?
+
+            let t_ns: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_m1: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_m4: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_mn1: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_mn3: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_c32: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_c16: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_ffn32: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_ffn16: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_qkv_swa16: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_qkv_full16: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_qkv_full32: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_conv_add: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_conv_kv_swa: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_conv_kv_full: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+            for rep in 0u32..5u32 {
+                let e = g.begin()?
+                for _i in 0u32..iters { p.enc_norm_store(e, At { buf: b_cur, off: 0 }, At { buf: b_out4, off: 0 }, rows, d, eps)?; e.barrier()? }
+                e.submit()?; let s = e.wait()?; let dt = (s.end_ns - s.start_ns) / iters.to_u64()
+                if rep > 0 && dt < t_ns { t_ns = dt }
+
+                let e2 = g.begin()?
+                for _i in 0u32..iters { p.enc_mix(e2, blks4, At { buf: b_cur, off: 0 }, true, At { buf: b_q4, off: 0 }, At { buf: b_out4, off: 0 }, rows, d, 1u32)?; e2.barrier()? }
+                e2.submit()?; let s2 = e2.wait()?; let dt2 = (s2.end_ns - s2.start_ns) / iters.to_u64()
+                if rep > 0 && dt2 < t_m1 { t_m1 = dt2 }
+
+                let e3 = g.begin()?
+                for _i in 0u32..iters { p.enc_mix(e3, blks2, At { buf: b_cur, off: 0 }, false, At { buf: b_q4, off: 0 }, At { buf: b_out4, off: 0 }, rows, d, 4u32)?; e3.barrier()? }
+                e3.submit()?; let s3 = e3.wait()?; let dt3 = (s3.end_ns - s3.start_ns) / iters.to_u64()
+                if rep > 0 && dt3 < t_m4 { t_m4 = dt3 }
+
+                let e4 = g.begin()?
+                for _i in 0u32..iters { p.enc_mix_norm(e4, blks4, At { buf: b_cur, off: 0 }, true, At { buf: b_q4, off: 0 }, gq, 1u32, At { buf: b_out4, off: 0 }, rows, d, 1u32, eps)?; e4.barrier()? }
+                e4.submit()?; let s4 = e4.wait()?; let dt4 = (s4.end_ns - s4.start_ns) / iters.to_u64()
+                if rep > 0 && dt4 < t_mn1 { t_mn1 = dt4 }
+
+                let e5 = g.begin()?
+                for _i in 0u32..iters { p.enc_mix_norm_qkv(e5, blks4, At { buf: b_cur, off: 0 }, true, At { buf: b_q4, off: 0 }, gq, gk, gv, At { buf: b_out4, off: 0 }, rows, d, eps)?; e5.barrier()? }
+                e5.submit()?; let s5 = e5.wait()?; let dt5 = (s5.end_ns - s5.start_ns) / iters.to_u64()
+                if rep > 0 && dt5 < t_mn3 { t_mn3 = dt5 }
+
+                let e6 = g.begin()?
+                for _i in 0u32..iters { p.enc_control(e6, At { buf: b_cur, off: 0 }, At { buf: b_msgs, off: 0 }, wq32, At { buf: b_scr, off: 0 }, At { buf: b_out4, off: 0 }, rows, d, rank)?; e6.barrier()? }
+                e6.submit()?; let s6 = e6.wait()?; let dt6 = (s6.end_ns - s6.start_ns) / iters.to_u64()
+                if rep > 0 && dt6 < t_c32 { t_c32 = dt6 }
+
+                let e7 = g.begin()?
+                for _i in 0u32..iters { p.enc_control(e7, At { buf: b_cur, off: 0 }, At { buf: b_msgs, off: 0 }, wq16, At { buf: b_scr, off: 0 }, At { buf: b_out4, off: 0 }, rows, d, rank)?; e7.barrier()? }
+                e7.submit()?; let s7 = e7.wait()?; let dt7 = (s7.end_ns - s7.start_ns) / iters.to_u64()
+                if rep > 0 && dt7 < t_c16 { t_c16 = dt7 }
+
+                let e8 = g.begin()?
+                for _i in 0u32..iters { p.enc_mix_ctrl_norm_ffn(e8, blks4, At { buf: b_cur, off: 0 }, true, At { buf: b_q4, off: 0 }, At { buf: b_msgs, off: 0 }, wq32, gq, At { buf: b_scr, off: 0 }, At { buf: b_out4, off: 0 }, rows, d, rank, eps)?; e8.barrier()? }
+                e8.submit()?; let s8 = e8.wait()?; let dt8 = (s8.end_ns - s8.start_ns) / iters.to_u64()
+                if rep > 0 && dt8 < t_ffn32 { t_ffn32 = dt8 }
+
+                let e9 = g.begin()?
+                for _i in 0u32..iters { p.enc_mix_ctrl_norm_ffn(e9, blks4, At { buf: b_cur, off: 0 }, true, At { buf: b_q4, off: 0 }, At { buf: b_msgs, off: 0 }, wq16, gq, At { buf: b_scr, off: 0 }, At { buf: b_out4, off: 0 }, rows, d, rank, eps)?; e9.barrier()? }
+                e9.submit()?; let s9 = e9.wait()?; let dt9 = (s9.end_ns - s9.start_ns) / iters.to_u64()
+                if rep > 0 && dt9 < t_ffn16 { t_ffn16 = dt9 }
+
+                let ea = g.begin()?
+                for _i in 0u32..iters { p.enc_mix_ctrl_norm_qkv(ea, blks4, At { buf: b_cur, off: 0 }, true, true, At { buf: b_q4, off: 0 }, At { buf: b_msgs, off: 0 }, wq16, wk16, wv16, gq, gq, gq, At { buf: b_scr, off: 0 }, At { buf: b_out4, off: 0 }, rows, d, rank, eps)?; ea.barrier()? }
+                ea.submit()?; let sa = ea.wait()?; let dta = (sa.end_ns - sa.start_ns) / iters.to_u64()
+                if rep > 0 && dta < t_qkv_swa16 { t_qkv_swa16 = dta }
+
+                let eb = g.begin()?
+                for _i in 0u32..iters { p.enc_mix_ctrl_norm_qkv(eb, blks4, At { buf: b_cur, off: 0 }, true, false, At { buf: b_q4, off: 0 }, At { buf: b_msgs, off: 0 }, wq16, wk16, wv16, gq, gk, gv, At { buf: b_scr, off: 0 }, At { buf: b_out4, off: 0 }, rows, d, rank, eps)?; eb.barrier()? }
+                eb.submit()?; let sb = eb.wait()?; let dtb = (sb.end_ns - sb.start_ns) / iters.to_u64()
+                if rep > 0 && dtb < t_qkv_full16 { t_qkv_full16 = dtb }
+
+                let ec2 = g.begin()?
+                for _i in 0u32..iters { p.enc_mix_ctrl_norm_qkv(ec2, blks4, At { buf: b_cur, off: 0 }, true, false, At { buf: b_q4, off: 0 }, At { buf: b_msgs, off: 0 }, wq32, wk32, wv32, gq, gk, gv, At { buf: b_scr, off: 0 }, At { buf: b_out4, off: 0 }, rows, d, rank, eps)?; ec2.barrier()? }
+                ec2.submit()?; let sc2 = ec2.wait()?; let dtc = (sc2.end_ns - sc2.start_ns) / iters.to_u64()
+                if rep > 0 && dtc < t_qkv_full32 { t_qkv_full32 = dtc }
+
+                let ed = g.begin()?
+                for _i in 0u32..iters { p.enc_conv_add(ed, At { buf: b_cx, off: 0 }, At { buf: b_cw, off: 0 }, At { buf: b_cs, off: 0 }, At { buf: b_cy, off: 0 }, At { buf: b_cy, off: 0 }, rows, d)?; ed.barrier()? }
+                ed.submit()?; let sd = ed.wait()?; let dtd = (sd.end_ns - sd.start_ns) / iters.to_u64()
+                if rep > 0 && dtd < t_conv_add { t_conv_add = dtd }
+
+                let ee = g.begin()?
+                for _i in 0u32..iters { p.enc_conv_kv(ee, At { buf: b_kx, off: 0 }, At { buf: b_kw, off: 0 }, At { buf: b_kt, off: 0 }, At { buf: b_ks, off: 0 }, At { buf: b_ky, off: 0 }, At { buf: b_vx, off: 0 }, At { buf: b_vw, off: 0 }, At { buf: b_vt, off: 0 }, At { buf: b_vs, off: 0 }, At { buf: b_vy, off: 0 }, rows, c_kv, 0u32)?; ee.barrier()? }
+                ee.submit()?; let se = ee.wait()?; let dte = (se.end_ns - se.start_ns) / iters.to_u64()
+                if rep > 0 && dte < t_conv_kv_swa { t_conv_kv_swa = dte }
+
+                let ef = g.begin()?
+                for _i in 0u32..iters { p.enc_conv_kv(ef, At { buf: b_kx, off: 0 }, At { buf: b_kw, off: 0 }, At { buf: b_kt, off: 0 }, At { buf: b_ks, off: 0 }, At { buf: b_ky, off: 0 }, At { buf: b_vx, off: 0 }, At { buf: b_vw, off: 0 }, At { buf: b_vt, off: 0 }, At { buf: b_vs, off: 0 }, At { buf: b_vy, off: 0 }, rows, c_kv, h_kv)?; ef.barrier()? }
+                ef.submit()?; let sf = ef.wait()?; let dtf = (sf.end_ns - sf.start_ns) / iters.to_u64()
+                if rep > 0 && dtf < t_conv_kv_full { t_conv_kv_full = dtf }
+            }
+
+            std.sys.Stdio.eprintln("INK_BENCH rows=${rows}: norm_store=${ink_fmt_us(t_ns)} mix1=${ink_fmt_us(t_m1)} mix4_msg=${ink_fmt_us(t_m4)} mix_norm1=${ink_fmt_us(t_mn1)} mix_norm_qkv=${ink_fmt_us(t_mn3)}")
+            std.sys.Stdio.eprintln("  ctrl_f32=${ink_fmt_us(t_c32)} ctrl_f16=${ink_fmt_us(t_c16)} ffn_f32=${ink_fmt_us(t_ffn32)} ffn_f16=${ink_fmt_us(t_ffn16)}")
+            std.sys.Stdio.eprintln("  qkv_swa_f16=${ink_fmt_us(t_qkv_swa16)} qkv_full_f16=${ink_fmt_us(t_qkv_full16)} qkv_full_f32=${ink_fmt_us(t_qkv_full32)}")
+            std.sys.Stdio.eprintln("  conv_add=${ink_fmt_us(t_conv_add)} conv_kv_swa=${ink_fmt_us(t_conv_kv_swa)} conv_kv_full=${ink_fmt_us(t_conv_kv_full)}")
+            assert t_ns > 0 && t_m1 > 0 && t_c16 > 0 && t_conv_add > 0
+        }
+    }
+}

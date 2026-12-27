@@ -13,7 +13,14 @@ pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask
     }
     let off = false
     if field(v, "tool_choice") is .Some(c) {
-        if field(c, "type") is .Some(t) { off = t.as_str() is .Some("none") }
+        if c.as_str() is .Some(cs) {
+            if cs == "none" { off = true } else if cs != "auto" { fail bad("tool_choice must be \"none\" or \"auto\", got \"$cs\"") }
+        } else if c.is_object() {
+            let t = need_str(c, "type")?
+            if t == "none" { off = true } else if t != "auto" { fail bad("tool_choice type must be \"none\" or \"auto\", got \"$t\"") }
+        } else {
+            fail bad("tool_choice must be \"none\" or \"auto\"")
+        }
     }
     let tools: Vec<std.json.Value> = []
     let names: Vec<str> = []
@@ -30,10 +37,11 @@ pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask
     }
     let max = opt_count(v, "max_tokens")?
     if max == 0 && !count { fail bad("max_tokens is missing") }
+    let ink_opts = if h.style == bcpp.ChatStyle.Inkling2 { parse_ink_effort(h, v)? } else { bcpp.InkChatOptions {} }
     Ask {
-        prompt: build_prompt(h, msgs, tools, h.no_think)?,
+        prompt: build_prompt_with_opts(h, msgs, tools, h.no_think, ink_opts)?,
         max_tokens: max,
-        sp: sampling(v, clock)?,
+        sp: sampling_for(h, v, clock)?,
         stops: stop_list(v, "stop_sequences")?,
         stream: opt_bool(v, "stream")?,
         usage: false,
@@ -65,6 +73,7 @@ priv fn anthropic_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg
     }
     let .Some(content) = field(m, "content") else { fail bad("content is missing") }
     let text: str = ""
+    let reasoning: str = ""
     let calls: Vec<bcpp.ChatCall> = []
     let had = true
     if content.is_array() {
@@ -80,14 +89,23 @@ priv fn anthropic_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg
                 }
                 "tool_use" => {
                     let .Some(input) = field(p, "input") else { fail bad("tool_use has no input") }
-                    calls.push(bcpp.ChatCall { name: need_str(p, "name")?, args: json_text(input, 0) })
+                    if !input.is_object() { fail bad("tool_use input must be a JSON object") }
+                    let args_str = if h.style == bcpp.ChatStyle.Inkling2 { input.encode() } else { json_text(input, 0) }
+                    calls.push(bcpp.ChatCall { name: need_str(p, "name")?, args: args_str, id: opt_str(p, "id")? })
                 }
                 "tool_result" => {
                     let result: str = ""
                     if field(p, "content") is .Some(c) { result = text_of(c)? }
-                    msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.Tool, text: result })
+                    msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.Tool, text: result, tool_call_id: opt_str(p, "tool_use_id")? })
                 }
-                "thinking" | "redacted_thinking" => {}
+                "thinking" => {
+                    let th = opt_str(p, "thinking")?
+                    if !th.is_empty() {
+                        if !reasoning.is_empty() { reasoning.push("\n") }
+                        reasoning.push(th)
+                    }
+                }
+                "redacted_thinking" => {}
                 _ => fail bad("content of type $kind is not supported, only text, tool_use, and tool_result")
             }
         }
@@ -95,7 +113,9 @@ priv fn anthropic_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg
         text = text_of(content)?
     }
     if who == bcpp.ChatRole.Assistant { text = old_reply(h.style, text) }
-    if had || !calls.is_empty() { msgs.push(bcpp.ChatMsg { role: who, text: text, calls: calls }) }
+    if had || !calls.is_empty() || !reasoning.is_empty() {
+        msgs.push(bcpp.ChatMsg { role: who, text: text, calls: calls, reasoning: reasoning })
+    }
 }
 
 priv fn anthropic_event(mut r: Reply, kind: str, rest: str) {
@@ -124,10 +144,24 @@ priv fn anthropic_close(mut r: Reply) {
     let i = r.blocks - 1
     anthropic_event(mut r, "content_block_stop", ",\"index\":$i")
     r.open = false
+    r.open_thinking = false
+}
+
+priv fn anthropic_thinking(mut r: Reply, s: str) {
+    if !r.open || !r.open_thinking {
+        anthropic_close(mut r)
+        anthropic_open(mut r, "{\"type\":\"thinking\",\"thinking\":\"\"}")
+        r.open_thinking = true
+    }
+    anthropic_delta(mut r, "{\"type\":\"thinking_delta\",\"thinking\":${quote(s)}}")
 }
 
 priv fn anthropic_text(mut r: Reply, s: str) {
-    if !r.open { anthropic_open(mut r, "{\"type\":\"text\",\"text\":\"\"}") }
+    if !r.open || r.open_thinking {
+        anthropic_close(mut r)
+        anthropic_open(mut r, "{\"type\":\"text\",\"text\":\"\"}")
+        r.open_thinking = false
+    }
     anthropic_delta(mut r, "{\"type\":\"text_delta\",\"text\":${quote(s)}}")
 }
 
@@ -136,6 +170,13 @@ priv fn anthropic_call(mut r: Reply, c: Call) {
     anthropic_open(mut r, "{\"type\":\"tool_use\",\"id\":\"${c.id}\",\"name\":${quote(c.name)},\"input\":{}}")
     anthropic_delta(mut r, "{\"type\":\"input_json_delta\",\"partial_json\":${quote(c.args)}}")
     anthropic_close(mut r)
+}
+
+priv fn anthropic_input_json(raw: str) -> str {
+    if (try std.json.Value.parse(raw)) is .Ok(v) && v.is_object() {
+        return raw.clone()
+    }
+    "{\"raw\":${quote(raw)}}"
 }
 
 priv fn anthropic_end(mut r: Reply, why: Finish) {
@@ -153,18 +194,28 @@ priv fn anthropic_end(mut r: Reply, why: Finish) {
             return
         }
     }
+    let timings_part: str = if r.timings is .Some(t) { ",\"timings\":${timings_json(t)}" } else { "" }
+    let cache_part: str = if r.report_cached || r.cached_tokens > 0 {
+        ",\"cache_read_input_tokens\":${r.cached_tokens}"
+    } else {
+        ""
+    }
     if r.stream {
         anthropic_close(mut r)
         let made = r.made
-        anthropic_event(mut r, "message_delta", ",\"delta\":{\"stop_reason\":\"$reason\",\"stop_sequence\":$seq},\"usage\":{\"output_tokens\":$made}")
+        anthropic_event(mut r, "message_delta", ",\"delta\":{\"stop_reason\":\"$reason\",\"stop_sequence\":$seq},\"usage\":{\"output_tokens\":$made$cache_part}$timings_part")
         anthropic_event(mut r, "message_stop", "")
         return
     }
     let blocks: str = ""
-    if !r.text.is_empty() { blocks.push("{\"type\":\"text\",\"text\":${quote(r.text)}}") }
+    if !r.thinking.is_empty() { blocks.push("{\"type\":\"thinking\",\"thinking\":${quote(r.thinking)}}") }
+    if !r.text.is_empty() {
+        if !blocks.is_empty() { blocks.push(",") }
+        blocks.push("{\"type\":\"text\",\"text\":${quote(r.text)}}")
+    }
     for c in r.calls {
         if !blocks.is_empty() { blocks.push(",") }
-        blocks.push("{\"type\":\"tool_use\",\"id\":\"${c.id}\",\"name\":${quote(c.name)},\"input\":${c.args}}")
+        blocks.push("{\"type\":\"tool_use\",\"id\":\"${c.id}\",\"name\":${quote(c.name)},\"input\":${anthropic_input_json(c.args)}}")
     }
-    r.out.push_str("{\"id\":\"msg_${r.tag}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${quote(r.model)},\"content\":[$blocks],\"stop_reason\":\"$reason\",\"stop_sequence\":$seq,\"usage\":{\"input_tokens\":${r.prompt_tokens},\"output_tokens\":${r.made}}}")
+    r.out.push_str("{\"id\":\"msg_${r.tag}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${quote(r.model)},\"content\":[$blocks],\"stop_reason\":\"$reason\",\"stop_sequence\":$seq,\"usage\":{\"input_tokens\":${r.prompt_tokens},\"output_tokens\":${r.made}$cache_part}$timings_part}")
 }

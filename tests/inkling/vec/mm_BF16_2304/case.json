@@ -1,0 +1,31 @@
+{
+ "tensor": "token_embd.weight",
+ "ggml_type": 30,
+ "n_in": 2304,
+ "n_out": 256,
+ "rows": 5,
+ "row_bytes": 4608,
+ "files": {
+  "w": {
+   "file": "w.bin",
+   "shape": [
+    256,
+    4608
+   ]
+  },
+  "x": {
+   "file": "x.f32",
+   "shape": [
+    5,
+    2304
+   ]
+  },
+  "y": {
+   "file": "y.f32",
+   "shape": [
+    5,
+    256
+   ]
+  }
+ }
+}

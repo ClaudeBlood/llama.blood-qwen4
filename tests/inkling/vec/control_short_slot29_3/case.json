@@ -1,0 +1,47 @@
+{
+ "slot": 29,
+ "files": {
+  "x": {
+   "file": "x.f32",
+   "shape": [
+    10,
+    2304
+   ]
+  },
+  "msg": {
+   "file": "msg.f32",
+   "shape": [
+    10,
+    2304
+   ]
+  },
+  "down": {
+   "file": "down.f32",
+   "shape": [
+    64,
+    4608
+   ]
+  },
+  "gain": {
+   "file": "gain.f32",
+   "shape": [
+    2304,
+    64
+   ]
+  },
+  "forget": {
+   "file": "forget.f32",
+   "shape": [
+    2304,
+    64
+   ]
+  },
+  "y": {
+   "file": "y.f32",
+   "shape": [
+    10,
+    2304
+   ]
+  }
+ }
+}

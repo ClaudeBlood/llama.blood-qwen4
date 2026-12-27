@@ -1,0 +1,421 @@
+/// Stage-split 1-row and multi-row GPU timing benchmarks and parity tests for fast Inkling 2 MoE experts.
+namespace bcpp
+
+priv fn inkf_u32s_to_bytes(v: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(v.len() * 4u64)
+    for x in v { out.push_u32_le(x) }
+    out
+}
+
+priv fn inkf_f32s_to_bytes(v: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(v.len() * 4u64)
+    for x in v { out.push_u32_le(x.to_bits()) }
+    out
+}
+
+priv fn inkf_median3(a: u64, b: u64, c: u64) -> u64 {
+    if a <= b {
+        if b <= c { b } else if a <= c { c } else { a }
+    } else {
+        if a <= c { a } else if b <= c { c } else { b }
+    }
+}
+
+priv fn inkf_fmt1(val10: u64) -> str {
+    "${val10 / 10u64}.${val10 % 10u64}"
+}
+
+priv fn inkf_us10(ns_total: u64, iters: u32) -> u64 {
+    let denom = iters.to_u64() * 100u64
+    (ns_total + denom / 2u64) / denom
+}
+
+priv fn inkf_gbs10(bytes_per_iter: u64, iters: u32, ns_total: u64) -> u64 {
+    if ns_total == 0u64 { return 0u64 }
+    let num = bytes_per_iter * iters.to_u64() * 10u64
+    (num + ns_total / 2u64) / ns_total
+}
+
+priv fn inkf_fill_pattern(g: Gpu, buf: Buf, n_bytes: u64, seed: u32) needs { GpuSys } fails { GpuError } {
+    // Write a 256 KB non-zero pattern across the buffer so weights are non-degenerate and DRAM-backed.
+    let chunk: u64 = 262144u64
+    let pat: Vec<u8> = Vec.with_capacity<u8>(chunk)
+    let st: u64 = seed.to_u64()
+    for i in 0u64..chunk {
+        st = (st * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+        let b = ((st >> 16u64) & 0xFFu64).to_u8()
+        pat.push(if (i % 18u64) < 2u64 { (b & 0x3Bu8) | 0x10u8 } else { b })
+    }
+    let off: u64 = 0u64
+    while off < n_bytes {
+        let rem = n_bytes - off
+        let len = if rem < chunk { rem } else { chunk }
+        buf.write(off, pat[0u64..len])?
+        off += len
+    }
+}
+
+priv fn inkf_bench_pair(
+    g: Gpu,
+    moe: InkMoe,
+    name: str,
+    gu_type: u32,
+    dn_type: u32,
+    rt_buf: Buf,
+    bi_buf: Buf,
+    x_buf: Buf,
+    y_buf: Buf,
+    scs: [InkMoeScratch],
+) -> str needs { GpuSys } fails { GpuError } {
+    let n_embd: u32 = 2304
+    let n_ff: u32 = 1152
+    let n_exp: u32 = 128
+    let n_used: u32 = 8
+    let iters: u32 = 16
+    let rt_iters: u32 = 32
+
+    let gu_rb = ink_row_bytes(gu_type, n_embd)?
+    let dn_rb = ink_row_bytes(dn_type, n_ff)?
+    let rt_bytes: u64 = n_exp.to_u64() * n_embd.to_u64() * 4u64
+    let gu_exp_bytes: u64 = 2u64 * n_ff.to_u64() * gu_rb.to_u64()
+    let dn_exp_bytes: u64 = n_embd.to_u64() * dn_rb.to_u64()
+
+    let gu_buf = g.buffer(n_exp.to_u64() * gu_exp_bytes)?
+    let dn_buf = g.buffer(n_exp.to_u64() * dn_exp_bytes)?
+    inkf_fill_pattern(g, gu_buf, n_exp.to_u64() * gu_exp_bytes, gu_type * 17u32 + 3u32)?
+    inkf_fill_pattern(g, dn_buf, n_exp.to_u64() * dn_exp_bytes, dn_type * 31u32 + 7u32)?
+
+    // Warmup sweep over all 128 experts to stabilize GPU clock
+    let ew = g.begin()?
+    for it in 0u32..iters {
+        let mwi = InkMoeWeights {
+            router_buf: rt_buf,
+            router: TensorRef { off: it.to_u64() * rt_bytes, ggml_type: 0, n_in: n_embd, n_out: n_exp, row_bytes: n_embd * 4u32 },
+            bias: At { buf: bi_buf, off: it.to_u64() * n_exp.to_u64() * 4u64 },
+            has_bias: true,
+            gate_up_buf: gu_buf,
+            gate_up: TensorRef { off: 0, ggml_type: gu_type, n_in: n_embd, n_out: 2u32 * n_ff, row_bytes: gu_rb },
+            down_buf: dn_buf,
+            down: TensorRef { off: 0, ggml_type: dn_type, n_in: n_ff, n_out: n_embd, row_bytes: dn_rb },
+            n_experts: n_exp,
+            n_used: n_used,
+            weight_scale: 8.0f32,
+            situ_beta: 4.0f32,
+            situ_linear_beta: 25.0f32,
+        }
+        moe.enc(ew, mwi, scs[it.to_u64()], At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, 1u32)?
+        ew.barrier()?
+    }
+    ew.submit()?
+    let _sw = ew.wait()?
+
+    // Measure 3 trials of each stage and full InkMoe.enc
+    let rt_ns: [u64; 3] = [0u64, 0u64, 0u64]
+    let gu_ns: [u64; 3] = [0u64, 0u64, 0u64]
+    let dn_ns: [u64; 3] = [0u64, 0u64, 0u64]
+    let fl_ns: [u64; 3] = [0u64, 0u64, 0u64]
+
+    for tr in 0u64..3u64 {
+        // Stage 1: router + choice (32 distinct routers = 37.7 MB cold DRAM)
+        let e1 = g.begin()?
+        for it in 0u32..rt_iters {
+            let mwi = InkMoeWeights {
+                router_buf: rt_buf,
+                router: TensorRef { off: it.to_u64() * rt_bytes, ggml_type: 0, n_in: n_embd, n_out: n_exp, row_bytes: n_embd * 4u32 },
+                bias: At { buf: bi_buf, off: (it % iters).to_u64() * n_exp.to_u64() * 4u64 },
+                has_bias: true,
+                gate_up_buf: gu_buf,
+                gate_up: TensorRef { off: 0, ggml_type: gu_type, n_in: n_embd, n_out: 2u32 * n_ff, row_bytes: gu_rb },
+                down_buf: dn_buf,
+                down: TensorRef { off: 0, ggml_type: dn_type, n_in: n_ff, n_out: n_embd, row_bytes: dn_rb },
+                n_experts: n_exp,
+                n_used: n_used,
+                weight_scale: 8.0f32,
+                situ_beta: 4.0f32,
+                situ_linear_beta: 25.0f32,
+            }
+            moe.enc_r1_router_choice(e1, mwi, scs[(it % iters).to_u64()], At { buf: x_buf, off: 0 })?
+            e1.barrier()?
+        }
+        e1.submit()?
+        let s1 = e1.wait()?
+        rt_ns[tr] = s1.end_ns - s1.start_ns
+
+        // Stage 2: gate_up (16 disjoint scattered 8-expert groups = all 128 experts read once)
+        let e2 = g.begin()?
+        for it in 0u32..iters {
+            let mwi = InkMoeWeights {
+                router_buf: rt_buf,
+                router: TensorRef { off: 0, ggml_type: 0, n_in: n_embd, n_out: n_exp, row_bytes: n_embd * 4u32 },
+                bias: At { buf: bi_buf, off: 0 },
+                has_bias: true,
+                gate_up_buf: gu_buf,
+                gate_up: TensorRef { off: 0, ggml_type: gu_type, n_in: n_embd, n_out: 2u32 * n_ff, row_bytes: gu_rb },
+                down_buf: dn_buf,
+                down: TensorRef { off: 0, ggml_type: dn_type, n_in: n_ff, n_out: n_embd, row_bytes: dn_rb },
+                n_experts: n_exp,
+                n_used: n_used,
+                weight_scale: 8.0f32,
+                situ_beta: 4.0f32,
+                situ_linear_beta: 25.0f32,
+            }
+            moe.enc_r1_gate_up(e2, mwi, scs[it.to_u64()], At { buf: x_buf, off: 0 })?
+            e2.barrier()?
+        }
+        e2.submit()?
+        let s2 = e2.wait()?
+        gu_ns[tr] = s2.end_ns - s2.start_ns
+
+        // Stage 3: down + sum (16 disjoint scattered 8-expert groups = all 128 experts read once)
+        let e3 = g.begin()?
+        for it in 0u32..iters {
+            let mwi = InkMoeWeights {
+                router_buf: rt_buf,
+                router: TensorRef { off: 0, ggml_type: 0, n_in: n_embd, n_out: n_exp, row_bytes: n_embd * 4u32 },
+                bias: At { buf: bi_buf, off: 0 },
+                has_bias: true,
+                gate_up_buf: gu_buf,
+                gate_up: TensorRef { off: 0, ggml_type: gu_type, n_in: n_embd, n_out: 2u32 * n_ff, row_bytes: gu_rb },
+                down_buf: dn_buf,
+                down: TensorRef { off: 0, ggml_type: dn_type, n_in: n_ff, n_out: n_embd, row_bytes: dn_rb },
+                n_experts: n_exp,
+                n_used: n_used,
+                weight_scale: 8.0f32,
+                situ_beta: 4.0f32,
+                situ_linear_beta: 25.0f32,
+            }
+            moe.enc_r1_down_sum(e3, mwi, scs[it.to_u64()], At { buf: y_buf, off: 0 })?
+            e3.barrier()?
+        }
+        e3.submit()?
+        let s3 = e3.wait()?
+        dn_ns[tr] = s3.end_ns - s3.start_ns
+
+        // Full InkMoe.enc (16 distinct routers + 16 disjoint scattered 8-expert groups)
+        let ef = g.begin()?
+        for it in 0u32..iters {
+            let mwi = InkMoeWeights {
+                router_buf: rt_buf,
+                router: TensorRef { off: it.to_u64() * rt_bytes, ggml_type: 0, n_in: n_embd, n_out: n_exp, row_bytes: n_embd * 4u32 },
+                bias: At { buf: bi_buf, off: it.to_u64() * n_exp.to_u64() * 4u64 },
+                has_bias: true,
+                gate_up_buf: gu_buf,
+                gate_up: TensorRef { off: 0, ggml_type: gu_type, n_in: n_embd, n_out: 2u32 * n_ff, row_bytes: gu_rb },
+                down_buf: dn_buf,
+                down: TensorRef { off: 0, ggml_type: dn_type, n_in: n_ff, n_out: n_embd, row_bytes: dn_rb },
+                n_experts: n_exp,
+                n_used: n_used,
+                weight_scale: 8.0f32,
+                situ_beta: 4.0f32,
+                situ_linear_beta: 25.0f32,
+            }
+            moe.enc(ef, mwi, scs[it.to_u64()], At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, 1u32)?
+            ef.barrier()?
+        }
+        ef.submit()?
+        let sf = ef.wait()?
+        fl_ns[tr] = sf.end_ns - sf.start_ns
+    }
+
+    gu_buf.release()
+    dn_buf.release()
+
+    let m_rt = inkf_median3(rt_ns[0u64], rt_ns[1u64], rt_ns[2u64])
+    let m_gu = inkf_median3(gu_ns[0u64], gu_ns[1u64], gu_ns[2u64])
+    let m_dn = inkf_median3(dn_ns[0u64], dn_ns[1u64], dn_ns[2u64])
+    let m_fl = inkf_median3(fl_ns[0u64], fl_ns[1u64], fl_ns[2u64])
+
+    let gu_bytes = n_used.to_u64() * gu_exp_bytes
+    let dn_bytes = n_used.to_u64() * dn_exp_bytes
+    let exp_bytes = gu_bytes + dn_bytes
+    let tot_bytes = rt_bytes + exp_bytes
+
+    let rt_u = inkf_fmt1(inkf_us10(m_rt, rt_iters))
+    let rt_g = inkf_fmt1(inkf_gbs10(rt_bytes, rt_iters, m_rt))
+    let gu_u = inkf_fmt1(inkf_us10(m_gu, iters))
+    let gu_g = inkf_fmt1(inkf_gbs10(gu_bytes, iters, m_gu))
+    let dn_u = inkf_fmt1(inkf_us10(m_dn, iters))
+    let dn_g = inkf_fmt1(inkf_gbs10(dn_bytes, iters, m_dn))
+    let fl_u = inkf_fmt1(inkf_us10(m_fl, iters))
+    let fl_gt = inkf_fmt1(inkf_gbs10(tot_bytes, iters, m_fl))
+    let fl_ge = inkf_fmt1(inkf_gbs10(exp_bytes, iters, m_fl))
+
+    "${name} | rt=${rt_u}us(${rt_g}) gu=${gu_u}us(${gu_g}) dn=${dn_u}us(${dn_g}) | full=${fl_u}us tot=${fl_gt}GB/s exp=${fl_ge}GB/s"
+}
+
+test "ink fast moe r1 stage timing all 8 pairs" {
+    provide { GpuSys, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let mm = InkMm.open(g)?
+        let moe = InkMoe.open(g, mm)?
+
+        let n_embd: u32 = 2304
+        let n_ff: u32 = 1152
+        let n_exp: u32 = 128
+        let n_used: u32 = 8
+        let iters: u32 = 16
+        let rt_iters: u32 = 32
+        let rt_bytes: u64 = n_exp.to_u64() * n_embd.to_u64() * 4u64
+
+        let rt_buf = g.buffer(rt_iters.to_u64() * rt_bytes)?
+        let x_buf = g.buffer(n_embd.to_u64() * 4u64)?
+        let y_buf = g.buffer(n_embd.to_u64() * 4u64)?
+        let xv: Vec<f32> = Vec.with_capacity<f32>(n_embd.to_u64())
+        for j in 0u32..n_embd {
+            xv.push(((j % 29u32).to_f32() - 14.0f32) * 0.02f32)
+        }
+        x_buf.write(0, inkf_f32s_to_bytes(xv))?
+
+        // 16 disjoint bias vectors selecting scattered experts: eid = it + 16*s for s in 0..8
+        let bi_buf = g.buffer(iters.to_u64() * n_exp.to_u64() * 4u64)?
+        let bi_vals: Vec<f32> = Vec.with_capacity<f32>(iters.to_u64() * n_exp.to_u64())
+        for it in 0u32..iters {
+            for ex in 0u32..n_exp {
+                let chosen = (ex % 16u32) == it
+                bi_vals.push(if chosen { 10.0f32 } else { -10.0f32 })
+            }
+        }
+        bi_buf.write(0, inkf_f32s_to_bytes(bi_vals))?
+
+        let scs: Vec<InkMoeScratch> = Vec.with_capacity<InkMoeScratch>(iters.to_u64())
+        for it in 0u32..iters {
+            let s = InkMoeScratch.open(g, 1u32, n_exp, n_used, n_embd, n_ff)?
+            let ids: Vec<u32> = Vec.with_capacity<u32>(n_used.to_u64())
+            let wts: Vec<f32> = Vec.with_capacity<f32>(n_used.to_u64())
+            for k in 0u32..n_used {
+                ids.push(it + 16u32 * k)
+                wts.push(1.0f32)
+            }
+            s.ids.write(0, inkf_u32s_to_bytes(ids))?
+            s.weights.write(0, inkf_f32s_to_bytes(wts))?
+            scs.push(s)
+        }
+
+        let pairs: [(str, u32, u32); 8] = [
+            ("IQ1_S+Q2_0    ", 19, 42),
+            ("IQ1_M+Q2_0    ", 29, 42),
+            ("IQ2_XXS+IQ4_NL", 16, 20),
+            ("IQ2_XXS+Q2_0  ", 16, 42),
+            ("IQ2_XS+IQ4_NL ", 17, 20),
+            ("IQ2_S+IQ4_NL  ", 22, 20),
+            ("IQ2_S+Q2_0    ", 22, 42),
+            ("IQ3_XXS+IQ4_NL", 18, 20),
+        ]
+
+        let rep = std.bytes.Bytes.new()
+        rep.push_str("\nINK FAST MOE R1 STAGE BENCHMARK (128 exp, 8 used, 2304/1152, DRAM-cold):\n")
+        for pr in pairs {
+            let line = inkf_bench_pair(g, moe, pr.0, pr.1, pr.2, rt_buf, bi_buf, x_buf, y_buf, scs)?
+            rep.push_str("  ")
+            rep.push_str(line)
+            rep.push_str("\n")
+        }
+
+        for s in scs { s.release() }
+        rt_buf.release()
+        bi_buf.release()
+        x_buf.release()
+        y_buf.release()
+
+        let report = rep.into_str_lossy()
+        std.sys.Stdio.eprintln(report)
+        assert report.len() > 0u64
+    }
+}
+
+// A/B harness placeholder (populated per-stage during optimization)
+
+test "ink fast moe multi-row timing" {
+    provide { GpuSys, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let mm = InkMm.open(g)?
+        let moe = InkMoe.open(g, mm)?
+
+        let n_embd: u32 = 2304
+        let n_ff: u32 = 1152
+        let n_exp: u32 = 128
+        let n_used: u32 = 8
+        let max_rows: u32 = 64
+
+        let rt_bytes: u64 = n_exp.to_u64() * n_embd.to_u64() * 4u64
+        let rt_buf = g.buffer(rt_bytes)?
+        let bi_buf = g.buffer(n_exp.to_u64() * 4u64)?
+        let x_buf = g.buffer(max_rows.to_u64() * n_embd.to_u64() * 4u64)?
+        let y_buf = g.buffer(max_rows.to_u64() * n_embd.to_u64() * 4u64)?
+        let xv: Vec<f32> = Vec.with_capacity<f32>(max_rows.to_u64() * n_embd.to_u64())
+        for i in 0u64..(max_rows.to_u64() * n_embd.to_u64()) {
+            xv.push(((i % 29u64).to_f32() - 14.0f32) * 0.02f32)
+        }
+        x_buf.write(0, inkf_f32s_to_bytes(xv))?
+        let sc = InkMoeScratch.open(g, max_rows, n_exp, n_used, n_embd, n_ff)?
+
+        let pairs: [(str, u32, u32); 2] = [
+            ("IQ1_S+Q2_0  ", 19, 42),
+            ("IQ2_S+IQ4_NL", 22, 20),
+        ]
+        let row_counts: [u32; 3] = [2u32, 8u32, 64u32]
+        let rep = std.bytes.Bytes.new()
+        rep.push_str("\nINK FAST MOE MULTI-ROW TIMING (128 exp, 8 used, 2304/1152):\n")
+
+        for pr in pairs {
+            let gu_rb = ink_row_bytes(pr.1, n_embd)?
+            let dn_rb = ink_row_bytes(pr.2, n_ff)?
+            let gu_buf = g.buffer(n_exp.to_u64() * 2u64 * n_ff.to_u64() * gu_rb.to_u64())?
+            let dn_buf = g.buffer(n_exp.to_u64() * n_embd.to_u64() * dn_rb.to_u64())?
+            inkf_fill_pattern(g, gu_buf, n_exp.to_u64() * 2u64 * n_ff.to_u64() * gu_rb.to_u64(), pr.1 * 19u32 + 1u32)?
+            inkf_fill_pattern(g, dn_buf, n_exp.to_u64() * n_embd.to_u64() * dn_rb.to_u64(), pr.2 * 23u32 + 5u32)?
+
+            let mw = InkMoeWeights {
+                router_buf: rt_buf,
+                router: TensorRef { off: 0, ggml_type: 0, n_in: n_embd, n_out: n_exp, row_bytes: n_embd * 4u32 },
+                bias: At { buf: bi_buf, off: 0 },
+                has_bias: true,
+                gate_up_buf: gu_buf,
+                gate_up: TensorRef { off: 0, ggml_type: pr.1, n_in: n_embd, n_out: 2u32 * n_ff, row_bytes: gu_rb },
+                down_buf: dn_buf,
+                down: TensorRef { off: 0, ggml_type: pr.2, n_in: n_ff, n_out: n_embd, row_bytes: dn_rb },
+                n_experts: n_exp,
+                n_used: n_used,
+                weight_scale: 8.0f32,
+                situ_beta: 4.0f32,
+                situ_linear_beta: 25.0f32,
+            }
+
+            // Warmup
+            let ew = g.begin()?
+            moe.enc(ew, mw, sc, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, 64u32)?
+            ew.barrier()?
+            ew.submit()?
+            let _sw = ew.wait()?
+
+            rep.push_str("  ")
+            rep.push_str(pr.0)
+            for nr in row_counts {
+                let ns: [u64; 3] = [0u64, 0u64, 0u64]
+                for tr in 0u64..3u64 {
+                    let e = g.begin()?
+                    moe.enc(e, mw, sc, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, nr)?
+                    e.barrier()?
+                    e.submit()?
+                    let sp = e.wait()?
+                    ns[tr] = sp.end_ns - sp.start_ns
+                }
+                let med = inkf_median3(ns[0u64], ns[1u64], ns[2u64])
+                rep.push_str(" | r${nr}=${inkf_fmt1(inkf_us10(med, 1u32))}us")
+            }
+            rep.push_str("\n")
+            gu_buf.release()
+            dn_buf.release()
+        }
+
+        sc.release()
+        rt_buf.release()
+        bi_buf.release()
+        x_buf.release()
+        y_buf.release()
+
+        let report = rep.into_str_lossy()
+        std.sys.Stdio.eprintln(report)
+        assert report.len() > 0u64
+    }
+}

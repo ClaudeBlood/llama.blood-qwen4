@@ -1,0 +1,705 @@
+/// End-to-end tests for `InkGraph` (`src/ink_graph.blood`) using both a tiny synthetic
+/// `inkling2_loop` GGUF model and (when present) `models/inkling2-mini.gguf` + `tests/inkling/vec/full/`.
+namespace bcpp
+
+priv fn inkg_put_u64(mut b: Vec<u8>, v: u64) {
+    b.push_u32_le((v & 0xFFFF_FFFFu64).to_u32())
+    b.push_u32_le((v >> 32).to_u32())
+}
+
+priv fn inkg_put_str(mut b: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    inkg_put_u64(mut b, raw.len())
+    for x in raw { b.push(x) }
+}
+
+priv struct InkSynthGg {
+    kv: Vec<u8>
+    n_kv: u64
+    ti: Vec<u8>
+    n_t: u64
+    data: Vec<u8>
+    seed: u64
+}
+
+priv fn InkSynthGg.new(seed: u64) -> InkSynthGg {
+    InkSynthGg { kv: [], n_kv: 0, ti: [], n_t: 0, data: [], seed: seed }
+}
+
+@overflow(wrap)
+priv fn inkg_next_u64(mut s: u64) -> u64 {
+    s = s * 6364136223846793005u64 + 1442695040888963407u64
+    s
+}
+
+priv fn inkg_rand_f32(mut s: u64, scale: f32) -> f32 {
+    let u = (inkg_next_u64(mut s) >> 40).to_f32() / 16777216.0f32
+    (u * 2.0f32 - 1.0f32) * scale
+}
+
+priv fn InkSynthGg.key(mut g: InkSynthGg, k: str, ty: u32) { inkg_put_str(mut g.kv, k); g.kv.push_u32_le(ty); g.n_kv += 1 }
+priv fn InkSynthGg.u32(mut g: InkSynthGg, k: str, v: u32) { g.key(k, 4); g.kv.push_u32_le(v) }
+priv fn InkSynthGg.f32(mut g: InkSynthGg, k: str, v: f32) { g.key(k, 6); g.kv.push_u32_le(v.to_bits()) }
+priv fn InkSynthGg.text(mut g: InkSynthGg, k: str, v: str) { g.key(k, 8); inkg_put_str(mut g.kv, v) }
+priv fn InkSynthGg.bools(mut g: InkSynthGg, k: str, vs: [bool]) {
+    g.key(k, 9); g.kv.push_u32_le(7); inkg_put_u64(mut g.kv, vs.len())
+    for v in vs { g.kv.push(if v { 1u8 } else { 0u8 }) }
+}
+priv fn InkSynthGg.strs(mut g: InkSynthGg, k: str, vs: [str]) {
+    g.key(k, 9); g.kv.push_u32_le(8); inkg_put_u64(mut g.kv, vs.len())
+    for v in vs { inkg_put_str(mut g.kv, v) }
+}
+
+priv fn InkSynthGg.push_meta(mut g: InkSynthGg, name: str, ty: u32, dims: [u64]) {
+    inkg_put_str(mut g.ti, name)
+    g.ti.push_u32_le(dims.len().to_u32())
+    for d in dims { inkg_put_u64(mut g.ti, d) }
+    g.ti.push_u32_le(ty)
+    inkg_put_u64(mut g.ti, g.data.len())
+    g.n_t += 1
+}
+
+priv fn InkSynthGg.pad32(mut g: InkSynthGg) {
+    while g.data.len() % 32 != 0 { g.data.push(0u8) }
+}
+
+priv fn InkSynthGg.add_f32(mut g: InkSynthGg, name: str, dims: [u64], base: f32, jitter: f32) {
+    g.push_meta(name, 0u32, dims)
+    let n: u64 = 1
+    for d in dims { n = n * d }
+    for _ in 0u64..n {
+        let v = base + inkg_rand_f32(mut g.seed, jitter)
+        g.data.push_u32_le(v.to_bits())
+    }
+    g.pad32()
+}
+
+priv fn InkSynthGg.add_bf16(mut g: InkSynthGg, name: str, dims: [u64], scale: f32) {
+    g.push_meta(name, 30u32, dims)
+    let n: u64 = 1
+    for d in dims { n = n * d }
+    for _ in 0u64..n {
+        let bits = inkg_rand_f32(mut g.seed, scale).to_bits()
+        let hi = (bits >> 16).to_u16()
+        g.data.push((hi & 0xFFu16).to_u8())
+        g.data.push((hi >> 8).to_u8())
+    }
+    g.pad32()
+}
+
+/// Q5_K (type 13): 256 vals = 176 bytes (f16 d, f16 dmin, 12B scales, 32B qh, 128B qs).
+priv fn InkSynthGg.add_q5_k(mut g: InkSynthGg, name: str, dims: [u64]) {
+    g.push_meta(name, 13u32, dims)
+    let n: u64 = 1
+    for d in dims { n = n * d }
+    let nb = n / 256u64
+    for _ in 0u64..nb {
+        // d = f16 0x1800 (~0.00195), dmin = f16 0x1400 (~0.000977)
+        g.data.push(0x00u8); g.data.push(0x18u8)
+        g.data.push(0x00u8); g.data.push(0x14u8)
+        for _ in 0u64..172 { g.data.push((inkg_next_u64(mut g.seed) & 0x3Fu64).to_u8()) }
+    }
+    g.pad32()
+}
+
+/// IQ3_XXS (type 18): 256 vals = 98 bytes (f16 d + 96 bytes grid/scales/signs).
+priv fn InkSynthGg.add_iq3_xxs(mut g: InkSynthGg, name: str, dims: [u64]) {
+    g.push_meta(name, 18u32, dims)
+    let n: u64 = 1
+    for d in dims { n = n * d }
+    let nb = n / 256u64
+    for _ in 0u64..nb {
+        g.data.push(0x00u8); g.data.push(0x18u8)
+        for _ in 0u64..96 { g.data.push((inkg_next_u64(mut g.seed) & 0xFFu64).to_u8()) }
+    }
+    g.pad32()
+}
+
+/// Q2_0 (type 42): 64 vals = 18 bytes (f16 d + 16 bytes 2-bit quants).
+priv fn InkSynthGg.add_q2_0(mut g: InkSynthGg, name: str, dims: [u64]) {
+    g.push_meta(name, 42u32, dims)
+    let n: u64 = 1
+    for d in dims { n = n * d }
+    let nb = n / 64u64
+    for _ in 0u64..nb {
+        g.data.push(0x00u8); g.data.push(0x20u8)
+        for _ in 0u64..16 { g.data.push((inkg_next_u64(mut g.seed) & 0xFFu64).to_u8()) }
+    }
+    g.pad32()
+}
+
+priv fn InkSynthGg.build(g: InkSynthGg) -> Vec<u8> {
+    let b: Vec<u8> = [71u8, 71, 85, 70]
+    b.push_u32_le(3)
+    inkg_put_u64(mut b, g.n_t)
+    inkg_put_u64(mut b, g.n_kv)
+    for x in g.kv { b.push(x) }
+    for x in g.ti { b.push(x) }
+    while b.len() % 32 != 0 { b.push(0u8) }
+    for x in g.data { b.push(x) }
+    b
+}
+
+/// Builds a tiny valid 8-layer (`inkling2_loop`, core [2, 6), 3 passes -> 16 state slots) model:
+/// SWA layers: 0, 2, 4, 6; Full layers: 1, 3, 5, 7.
+/// `n_embd = 256, heads = 4, kv_heads = 2, head_dim = 128, n_rel = 16, n_swa = 8, n_rel_ext = 16,
+///  log_scale_floor = 12, vocab_padded = 32, vocab_unpadded = 27 (Q5_K head), experts = 4, used = 2, n_ff = 64`.
+priv fn build_tiny_ink_model() -> Vec<u8> {
+    let g = InkSynthGg.new(0x5A17_9C31_F042_8813u64)
+    g.text("general.architecture", "inkling2_loop")
+    g.u32("inkling2_loop.block_count", 8)
+    g.u32("inkling2_loop.context_length", 64)
+    g.u32("inkling2_loop.embedding_length", 256)
+    g.u32("inkling2_loop.attention.head_count", 4)
+    g.u32("inkling2_loop.attention.head_count_kv", 2)
+    g.u32("inkling2_loop.attention.key_length", 128)
+    g.u32("inkling2_loop.attention.value_length", 128)
+    g.f32("inkling2_loop.attention.layer_norm_rms_epsilon", 0.000001f32)
+    g.f32("inkling2_loop.attention.qk_clip", 22.627417f32)
+    g.u32("inkling2_loop.attn_res.block_size", 2)
+    g.u32("inkling2_loop.shortconv.l_cache", 4)
+    g.u32("inkling2_loop.attention.relative_length", 16)
+    g.u32("inkling2_loop.attention.relative_extent", 16)
+    g.f32("inkling2_loop.attention.relative_clip", 8.0f32)
+    g.u32("inkling2_loop.attention.log_scale_floor", 12)
+    g.f32("inkling2_loop.attention.log_scale_alpha", 0.1f32)
+    g.u32("inkling2_loop.vocab_size", 32)
+    g.u32("inkling2_loop.vocab_size_unpadded", 27)
+    g.u32("inkling2_loop.expert_count", 4)
+    g.u32("inkling2_loop.expert_used_count", 2)
+    g.u32("inkling2_loop.expert_feed_forward_length", 64)
+    g.f32("inkling2_loop.activation.situ_beta", 4.0f32)
+    g.f32("inkling2_loop.activation.situ_linear_beta", 25.0f32)
+    g.f32("inkling2_loop.expert_weights_scale", 2.0f32)
+    g.f32("inkling2_loop.final_logit_softcapping", 30.0f32)
+    g.u32("inkling2_loop.attention.sliding_window", 8)
+    let is_swa: [bool; 8] = [true, false, true, false, true, false, true, false]
+    g.bools("inkling2_loop.attention.sliding_window_pattern", is_swa)
+    g.u32("inkling2_loop.loop.start", 2)
+    g.u32("inkling2_loop.loop.end", 6)
+    g.u32("inkling2_loop.loop.count", 3)
+    g.u32("inkling2_loop.loop.gate_rank", 16)
+
+    let toks: Vec<str> = []
+    for t in 0u32..27u32 { toks.push("t$t") }
+    g.strs("tokenizer.ggml.tokens", toks)
+    g.u32("tokenizer.ggml.eos_token_id", 0)
+    g.u32("tokenizer.ggml.bos_token_id", 1)
+
+    g.add_bf16("token_embd.weight", [256u64, 32u64], 0.5f32)
+    g.add_f32("token_embd_norm.weight", [256u64], 1.0f32, 0.1f32)
+    g.add_q5_k("output.weight", [256u64, 32u64])
+    g.add_f32("output_norm.weight", [256u64], 1.0f32, 0.1f32)
+    g.add_f32("output_res_query.weight", [256u64], 0.0f32, 0.25f32)
+
+    for l in 0u32..8u32 {
+        let p = "blk.$l."
+        let swa = is_swa[l.to_u64()]
+        let ext: u64 = if swa { 8u64 } else { 16u64 }
+        g.add_f32("${p}attn_q.weight", [256u64, 512u64], 0.0f32, 0.06f32)
+        g.add_f32("${p}attn_k.weight", [256u64, 256u64], 0.0f32, 0.06f32)
+        g.add_f32("${p}attn_v.weight", [256u64, 256u64], 0.0f32, 0.06f32)
+        g.add_f32("${p}attn_output.weight", [512u64, 256u64], 0.0f32, 0.05f32)
+        g.add_f32("${p}attn_gate.weight", [256u64, 512u64], 0.0f32, 0.06f32)
+        g.add_f32("${p}attn_q_clip.weight", [128u64, 4u64], 1.0f32, 0.15f32)
+        g.add_f32("${p}attn_sink_proj.weight", [256u64, 4u64], 0.0f32, 0.06f32)
+        g.add_f32("${p}attn_rel.weight", [256u64, 64u64], 0.0f32, 0.06f32)
+        g.add_f32("${p}attn_rel_bias.weight", [16u64, ext], 0.0f32, 0.1f32)
+        g.add_f32("${p}attn_rel_clip.weight", [16u64, 4u64], 1.0f32, 0.15f32)
+        g.add_f32("${p}attn_k_conv.weight", [4u64, 256u64], 0.0f32, 0.2f32)
+        g.add_f32("${p}attn_v_conv.weight", [4u64, 256u64], 0.0f32, 0.2f32)
+        g.add_f32("${p}attn_post_conv.weight", [4u64, 256u64], 0.0f32, 0.2f32)
+        g.add_f32("${p}ffn_post_conv.weight", [4u64, 256u64], 0.0f32, 0.2f32)
+        if swa {
+            g.add_f32("${p}attn_norm.weight", [256u64], 1.0f32, 0.1f32)
+        } else {
+            g.add_f32("${p}attn_q_inp_norm.weight", [256u64], 1.0f32, 0.1f32)
+            g.add_f32("${p}attn_k_inp_norm.weight", [256u64], 1.0f32, 0.1f32)
+            g.add_f32("${p}attn_v_inp_norm.weight", [256u64], 1.0f32, 0.1f32)
+            g.add_f32("${p}attn_k_conv_proj.weight", [256u64, 8u64], 0.0f32, 0.1f32)
+            g.add_f32("${p}attn_v_conv_proj.weight", [256u64, 8u64], 0.0f32, 0.1f32)
+        }
+        if l > 0u32 {
+            if swa {
+                g.add_f32("${p}attn_res_query.weight", [256u64], 0.0f32, 0.25f32)
+            } else {
+                g.add_f32("${p}attn_res_query.weight", [256u64, 3u64], 0.0f32, 0.25f32)
+            }
+        }
+        g.add_f32("${p}ffn_res_query.weight", [256u64], 0.0f32, 0.25f32)
+        g.add_f32("${p}ffn_norm.weight", [256u64], 1.0f32, 0.1f32)
+        g.add_f32("${p}ffn_gate_inp.weight", [256u64, 4u64], 0.0f32, 0.15f32)
+        g.add_f32("${p}exp_probs_b.bias", [4u64], 0.0f32, 0.1f32)
+        g.add_iq3_xxs("${p}ffn_gate_up_exps.weight", [256u64, 128u64, 4u64])
+        g.add_q2_0("${p}ffn_down_exps.weight", [64u64, 256u64, 4u64])
+        if l >= 2u32 && l < 6u32 {
+            g.add_f32("${p}loop_msg_query.weight", [256u64, 4u64], 0.0f32, 0.25f32)
+            for ch in ["q", "k", "v", "ffn"] {
+                g.add_f32("${p}loop_${ch}_ctrl_down.weight", [512u64, 16u64], 0.0f32, 0.05f32)
+                g.add_f32("${p}loop_${ch}_ctrl_gain.weight", [16u64, 256u64], 0.0f32, 0.05f32)
+                g.add_f32("${p}loop_${ch}_ctrl_forget.weight", [16u64, 256u64], 0.0f32, 0.05f32)
+            }
+        }
+    }
+    g.build()
+}
+
+priv fn inkg_rel_err(a: [f32], b: [f32]) -> f64 {
+    assert a.len() == b.len()
+    let d2: f64 = 0.0
+    let r2: f64 = 0.0
+    for i in 0u64..a.len() {
+        let d = a[i].to_f64() - b[i].to_f64()
+        let v = b[i].to_f64()
+        d2 += d * d
+        r2 += v * v
+    }
+    if r2 == 0.0 { std.f64.sqrt(d2) } else { std.f64.sqrt(d2 / r2) }
+}
+
+priv fn inkg_argmax_f32(v: [f32]) -> u32 {
+    let bi: u32 = 0u32
+    let bv = f32.from_bits(0xFF80_0000u32)
+    for i in 0u64..v.len() {
+        if v[i] > bv { bv = v[i]; bi = i.to_u32() }
+    }
+    bi
+}
+
+test "ink_graph synthetic chunked, single-step, dump, reset, rollback, ctx end, damaged files" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            let tmp_dir = "tests/inkling/tmp_inkgraph_test"
+            let path = "$tmp_dir/tiny_ink.gguf"
+            let bad_path = "$tmp_dir/bad_ink.gguf"
+            try { std.sys.Fs.make_dir_all(tmp_dir)? } catch { std.sys.IoError { .. } => fail GpuError { message: "mkdir failed" } }
+            let raw = build_tiny_ink_model()
+            try { std.sys.Fs.write_atomic(path, raw)? } catch { std.sys.IoError { .. } => fail GpuError { message: "write tiny model failed" } }
+
+            let g = Gpu.open()?
+            let m = InkModel.open(g, path)?
+            let run_res = try {
+                let gr = InkGraph.open(g, m, 32u32)?
+                let inner = try {
+                    // 20 tokens -> wraps SWA window (8), exceeds rel_extent (16), crosses log_scale_floor (12)
+                    let toks: Vec<u32> = [2u32, 5, 9, 13, 17, 21, 25, 3, 7, 11, 15, 19, 23, 26, 4, 8, 12, 16, 20, 24]
+
+                    // 1. Whole prompt in one chunk
+                    let _ = gr.forward_chunked(toks, 32u32, true, true)?
+                    let whole_lg = gr.logits_row()?
+                    let whole_am = gr.read_argmax()?
+                    assert whole_lg.len() == 27u64
+                    assert whole_am < 27u32
+                    assert whole_am == inkg_argmax_f32(whole_lg)
+
+                    // 2. Reset + chunked (7 + 7 + 6)
+                    gr.reset()?
+                    let _ = gr.forward_chunked(toks, 7u32, true, true)?
+                    let chunk_lg = gr.logits_row()?
+                    let chunk_am = gr.read_argmax()?
+                    let err_chunk = inkg_rel_err(chunk_lg, whole_lg)
+                    assert err_chunk < 1e-4
+                    assert chunk_am == whole_am
+
+                    // 3. Reset + one token at a time (20 x 1)
+                    gr.reset()?
+                    for k in 0u64..19u64 {
+                        let _ = gr.step_greedy(toks[k], false)?
+                    }
+                    let step_am = gr.step_logits(toks[19])?
+                    let step_lg = gr.logits_row()?
+                    let err_step = inkg_rel_err(step_lg, whole_lg)
+                    assert err_step < 1e-4
+                    assert step_am == whole_am
+
+                    // 4. Greedy Q5_K fast head matches full logits argmax
+                    gr.reset()?
+                    let _ = gr.forward_chunked(toks, 32u32, true, false)?
+                    let greedy_am = gr.read_argmax()?
+                    assert greedy_am == whole_am
+
+                    // 5. forward_dump matches whole logits and populates all 16 slots
+                    let d = gr.forward_dump(toks, 4u32)?
+                    assert d.slot_l.len() == 16u64
+                    assert d.slot_attn.len() == 16u64
+                    assert d.slot_ids.len() == 16u64
+                    assert d.n_logit_rows == 4u32
+                    assert d.logits.len() == 4u64 * 27u64
+                    let dump_last = d.logits[3u64 * 27u64..4u64 * 27u64]
+                    assert inkg_rel_err(dump_last, whole_lg) < 1e-4
+
+                    // 6. Rollback via prefill_prompt: turn 1 (10 toks) + 5 decode steps -> turn 2 (10 + 4 toks)
+                    gr.reset()?
+                    let p1 = toks[0..10]
+                    let (r1, c1, am1) = gr.prefill_prompt(p1, true, false)?
+                    assert r1 == 0u32 && c1 == 10u32
+                    let cur_t = am1
+                    for _ in 0u32..5u32 { cur_t = gr.step_greedy(cur_t, false)? }
+                    assert gr.pos == 15u32
+
+                    let p2 = toks[0..14]
+                    let (r2, c2, am2) = gr.prefill_prompt(p2, true, false)?
+                    assert r2 == 10u32 && c2 == 4u32 && gr.pos == 14u32
+                    let rb_lg = gr.logits_row()?
+
+                    // Compare against fresh run of p2
+                    gr.reset()?
+                    let _ = gr.forward_chunked(p2, 32u32, true, true)?
+                    let ref_p2 = gr.logits_row()?
+                    assert inkg_rel_err(rb_lg, ref_p2) < 1e-4
+                    assert am2 == gr.read_argmax()?
+
+                    // Different prefix -> starts over (reused == 0)
+                    let p3: Vec<u32> = [6u32, 7, 8, 9, 10]
+                    let (r3, c3, _) = gr.prefill_prompt(p3, true, false)?
+                    assert r3 == 0u32 && c3 == 5u32 && gr.pos == 5u32
+
+                    // 7. Context limit cleanly refused (no trap)
+                    gr.reset()?
+                    let _ = gr.forward_chunked(toks, 32u32, false, false)?
+                    let extra: Vec<u32> = Vec.filled(13u64, 2u32)
+                    let overflow_res = try gr.forward_chunked(extra, 32u32, false, false)
+                    assert overflow_res is .Err(_)
+
+                    // Out-of-unpadded-vocab token ID cleanly refused (padded ID 27..31 must fail)
+                    let bad_tok_res = try gr.step_greedy(27u32, false)
+                    assert bad_tok_res is .Err(_)
+
+                    // 8. profile_step runs and advances pos
+                    gr.reset()?
+                    let (pam, pb) = gr.profile_step(2u32)?
+                    assert pam < 27u32
+                    assert gr.pos == 1u32
+                    assert pb.moe_ns > 0u64 && pb.head_ns > 0u64
+                }
+                gr.release()
+                inner?
+            }
+            m.release()
+
+            // 9. Damaged files refused cleanly without trapping
+            let trunc = raw[0..raw.len() / 2]
+            try { std.sys.Fs.write_atomic(bad_path, trunc)? } catch { std.sys.IoError { .. } => {} }
+            let trunc_res = try InkModel.open(g, bad_path)
+            assert trunc_res is .Err(_)
+
+            let bad_magic: Vec<u8> = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            try { std.sys.Fs.write_atomic(bad_path, bad_magic)? } catch { std.sys.IoError { .. } => {} }
+            let magic_res = try InkModel.open(g, bad_path)
+            assert magic_res is .Err(_)
+
+            try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
+            try { std.sys.Fs.remove(bad_path)? } catch { std.sys.IoError { .. } => {} }
+            try { std.sys.Fs.remove(tmp_dir)? } catch { std.sys.IoError { .. } => {} }
+            run_res?
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("ink_graph synthetic test failed: $message")
+                assert false
+            }
+        }
+    }
+}
+
+priv fn inkg_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn inkg_load_u32_vec(path: str) -> Vec<u32> needs { std.sys.Fs } fails { GpuError } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read $path" }
+    }
+    if raw.len() % 4u64 != 0u64 { fail GpuError { message: "$path length not multiple of 4" } }
+    let n = raw.len() / 4u64
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { out.push(std.bytes.load_u32_le(raw, i * 4u64)) }
+    out
+}
+
+priv fn inkg_load_f32_vec(path: str) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read $path" }
+    }
+    if raw.len() % 4u64 != 0u64 { fail GpuError { message: "$path length not multiple of 4" } }
+    let n = raw.len() / 4u64
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { out.push(f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64))) }
+    out
+}
+
+priv fn inkg_top5(v: [f32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0u64..5u64 {
+        let bi: u32 = 0u32
+        let bv = f32.from_bits(0xFF80_0000u32)
+        for i in 0u64..v.len() {
+            let id = i.to_u32()
+            if out.contains(id) { continue }
+            if v[i] > bv { bv = v[i]; bi = id }
+        }
+        out.push(bi)
+    }
+    out
+}
+
+priv fn inkg_has_u32(xs: [u32], x: u32) -> bool {
+    for v in xs { if v == x { return true } }
+    false
+}
+
+priv fn inkg_same_top5(a: [u32], b: [u32]) -> bool {
+    if a.len() != 5u64 || b.len() != 5u64 { return false }
+    for x in a {
+        if !inkg_has_u32(b, x) { return false }
+    }
+    true
+}
+
+test "ink_real_model full answer sheets short code chat long and 700MB budget" {
+    provide { GpuSys, std.sys.Host } {
+        let model_path = "models/inkling2-mini.gguf"
+        if !inkg_file_exists(model_path) {
+            std.sys.Stdio.eprintln("SKIP ink_real_model: $model_path not found")
+            return
+        }
+        try {
+            let g = Gpu.open()?
+            let m = InkModel.open(g, model_path)?
+            let run_res = try {
+                let gr = InkGraph.open(g, m, 8192u32)?
+                let inner = try {
+                    std.sys.Stdio.eprintln("ink_real_model: ${gr.mem.summary()}")
+                    assert gr.mem.total_bytes < 700_000_000u64
+
+                    let nv = gr.config.n_vocab_unpadded.to_u64()
+                    let visits = ink_visits_for(gr.config)
+                    let suites: [str; 3] = ["short", "code", "chat"]
+                    for name in suites {
+                        let dir = "tests/inkling/vec/full/$name"
+                        let toks = inkg_load_u32_vec("$dir/tokens.u32")?
+                        let d = gr.forward_dump(toks, 4u32)?
+
+                        let worst_l: f64 = 0.0
+                        let worst_l_slot: u32 = 0u32
+                        let worst_attn: f64 = 0.0
+                        let worst_attn_slot: u32 = 0u32
+                        let first_bad_l: i32 = -1
+                        let ids_exact: u32 = 0u32
+
+                        for vi in 0u64..visits.len() {
+                            let (pass, p) = visits[vi]
+                            let slot = ink_slot_for(gr.config, pass, p)?
+                            let ref_l = inkg_load_f32_vec("$dir/l$slot.f32")?
+                            let ref_a = inkg_load_f32_vec("$dir/attn$slot.f32")?
+                            let ref_ids = inkg_load_u32_vec("$dir/ids$slot.u32")?
+                            let el = inkg_rel_err(d.slot_l[slot.to_u64()], ref_l)
+                            let ea = inkg_rel_err(d.slot_attn[slot.to_u64()], ref_a)
+                            if el > worst_l { worst_l = el; worst_l_slot = slot }
+                            if ea > worst_attn { worst_attn = ea; worst_attn_slot = slot }
+                            if el >= 2e-2 && first_bad_l < 0 {
+                                first_bad_l = slot.to_i32()
+                                std.sys.Stdio.eprintln("  [$name] FIRST BAD visit=$vi slot=$slot (pass=$pass layer=$p): l_err=$el attn_err=$ea")
+                            }
+                            let got_ids = d.slot_ids[slot.to_u64()]
+                            let same_set = got_ids.len() == ref_ids.len()
+                            if same_set {
+                                for rid in ref_ids { if !got_ids.contains(rid) { same_set = false; break } }
+                            }
+                            if same_set { ids_exact += 1u32 }
+                        }
+
+                        let ref_lg = inkg_load_f32_vec("$dir/logits.f32")?
+                        let lg_err = inkg_rel_err(d.logits, ref_lg)
+                        let ref_last = ref_lg[ref_lg.len() - nv..ref_lg.len()]
+                        let got_last = d.logits[d.logits.len() - nv..d.logits.len()]
+                        let last_err = inkg_rel_err(got_last, ref_last)
+                        let ref_top5 = inkg_top5(ref_last)
+                        let got_top5 = inkg_top5(got_last)
+                        std.sys.Stdio.eprintln("  [$name] n=${toks.len()} worst_l=$worst_l (slot $worst_l_slot) worst_attn=$worst_attn (slot $worst_attn_slot) ids_exact=$ids_exact/48 logits_err=$lg_err last_err=$last_err top5_got=[${got_top5[0]},${got_top5[1]},${got_top5[2]},${got_top5[3]},${got_top5[4]}] top5_ref=[${ref_top5[0]},${ref_top5[1]},${ref_top5[2]},${ref_top5[3]},${ref_top5[4]}]")
+                        assert worst_l < 2e-2
+                        assert got_top5[0] == ref_top5[0]
+                        assert inkg_same_top5(got_top5, ref_top5)
+
+                        // Verify fast chunked + greedy Q5_K head matches best token too
+                        gr.reset()?
+                        let _ = gr.forward_chunked(toks, 512u32, true, false)?
+                        let greedy_am = gr.read_argmax()?
+                        assert greedy_am == ref_top5[0]
+                    }
+
+                    // Long prompt (1,100 tokens, windowed attention wraps across 3 chunks: 512 + 512 + 76)
+                    let long_dir = "tests/inkling/vec/full/long"
+                    let long_toks = inkg_load_u32_vec("$long_dir/tokens.u32")?
+                    gr.reset()?
+                    let _ = gr.forward_chunked(long_toks, 512u32, true, true)?
+                    let long_got = gr.logits_row()?
+                    let long_ref_all = inkg_load_f32_vec("$long_dir/logits.f32")?
+                    let long_ref = long_ref_all[long_ref_all.len() - nv..long_ref_all.len()]
+                    let long_err = inkg_rel_err(long_got, long_ref)
+                    let long_got5 = inkg_top5(long_got)
+                    let long_ref5 = inkg_top5(long_ref)
+                    std.sys.Stdio.eprintln("  [long] n=${long_toks.len()} last_err=$long_err top5_got=[${long_got5[0]},${long_got5[1]},${long_got5[2]},${long_got5[3]},${long_got5[4]}] top5_ref=[${long_ref5[0]},${long_ref5[1]},${long_ref5[2]},${long_ref5[3]},${long_ref5[4]}]")
+                    assert long_got5[0] == long_ref5[0]
+                }
+                gr.release()
+                inner?
+            }
+            m.release()
+            run_res?
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("ink_real_model failed: $message")
+                assert false
+            }
+        }
+    }
+}
+
+test "ink_graph synthetic sampling, ignore_eos, ring rollback fallback, single_cb parity, and validation" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            let tmp_dir = "tests/inkling/tmp_inkgraph_test2"
+            let path = "$tmp_dir/tiny_ink2.gguf"
+            try { std.sys.Fs.make_dir_all(tmp_dir)? } catch { std.sys.IoError { .. } => fail GpuError { message: "mkdir failed" } }
+            let raw = build_tiny_ink_model()
+            try { std.sys.Fs.write_atomic(path, raw)? } catch { std.sys.IoError { .. } => fail GpuError { message: "write failed" } }
+
+            let g = Gpu.open()?
+            let m = InkModel.open(g, path)?
+            let run_res = try {
+                // Invalid ctx_len values refused cleanly
+                let bad_ctx_big = try InkGraph.open(g, m, INK_MAX_CTX + 1u32)
+                assert bad_ctx_big is .Err(_)
+                let bad_ctx_over = try InkGraph.open(g, m, 65u32)
+                assert bad_ctx_over is .Err(_)
+
+                // Small ctx = 16 -> max_chunk = 16, windowed ring cap = 8 + 16 = 24
+                let gr = InkGraph.open(g, m, 32u32)?
+                let inner = try {
+                    // 1. Single-CB decode matches split-CB decode bit-for-bit on argmax and closely on logits
+                    let p: Vec<u32> = [3u32, 8, 13, 18, 23]
+                    let _ = gr.forward_chunked(p, 5u32, true, true)?
+                    let a_split = gr.step_greedy(4u32, false)?
+                    let _ = gr.step_logits(5u32)?
+                    let lg_split = gr.logits_row()?
+
+                    gr.reset()?
+                    let _ = gr.forward_chunked(p, 5u32, true, true)?
+                    let a_single = gr.step_greedy_single_cb(4u32, false)?
+                    let _ = gr.step_logits(5u32)?
+                    let lg_single = gr.logits_row()?
+                    assert a_split == a_single
+                    assert inkg_rel_err(lg_split, lg_single) < 1e-6
+
+                    // 2. ignore_eos skips banned argmax on greedy Q5_K head (both step_greedy and prefill_prompt)
+                    gr.reset()?
+                    let _ = gr.forward_chunked(p, 5u32, true, false)?
+                    let top0 = gr.read_argmax()?
+                    gr.set_eog([0u32, top0])?
+                    assert gr.is_eog(top0)
+
+                    // prefill_prompt with same prefix and ignore_eos = true must NOT return top0
+                    gr.reset()?
+                    let (_, _, p_no_eog) = gr.prefill_prompt(p, false, true)?
+                    assert p_no_eog != top0 && p_no_eog != 0u32 && p_no_eog < 27u32
+
+                    // Re-call prefill_prompt with exact same tokens, ignore_eos = false -> reuses checkpoint!
+                    let (reused0, comp0, _) = gr.prefill_prompt(p, false, false)?
+                    assert reused0 == 5u32 && comp0 == 0u32
+
+                    // step_greedy with ignore_eos = true must never return banned EOG
+                    gr.reset()?
+                    let _ = gr.forward_chunked(p, 5u32, true, false)?
+                    let raw_next = gr.step_greedy(4u32, false)?
+                    gr.set_eog([0u32, raw_next])?
+                    gr.reset()?
+                    let _ = gr.forward_chunked(p, 5u32, true, false)?
+                    let non_eog = gr.step_greedy(4u32, true)?
+                    assert non_eog != raw_next && non_eog != 0u32 && non_eog < 27u32
+
+                    // 3. Sampling with file defaults (temp=1, top_k=50, top_p=1, min_p=0) is reproducible with fixed seed
+                    let sp = SampleParams {
+                        temperature: 1.0f32, top_k: 50u32, top_p: 1.0f32, min_p: 0.0f32,
+                        repeat_penalty: 1.0f32, repeat_last_n: 64u32, seed: 42u64,
+                    }
+                    let s1 = Sampler.new(sp)
+                    let s2 = Sampler.new(sp)
+                    gr.reset()?
+                    let _ = gr.forward_chunked(p, 5u32, true, true)?
+                    let r1 = gr.logits_row()?
+                    let r2 = r1.clone()
+                    let draw1 = s1.sample(mut r1)?
+                    let draw2 = s2.sample(mut r2)?
+                    assert draw1 == draw2 && draw1 < 27u32
+
+                    // 4. Effort parser and file sample defaults helper
+                    assert ink_parse_effort_flag("off")? == InkEffort.Off
+                    assert ink_parse_effort_flag("none")? == InkEffort.Off
+                    assert ink_parse_effort_flag("low")? == InkEffort.Low
+                    assert ink_parse_effort_flag("medium")? == InkEffort.Medium
+                    assert ink_parse_effort_flag("high")? == InkEffort.High
+                    let bad_eff = try ink_parse_effort_flag("bogus")
+                    assert bad_eff is .Err(_)
+                    let fdef = ink_file_sample_defaults(m.head)
+                    assert fdef.top_k == 50u32 && fdef.top_p == 1.0f32 && fdef.temperature == 1.0f32
+                }
+                gr.release()
+                inner?
+            }
+            m.release()
+            try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
+            try { std.sys.Fs.remove(tmp_dir)? } catch { std.sys.IoError { .. } => {} }
+            run_res?
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("ink_graph extra synthetic test failed: $message")
+                assert false
+            }
+        }
+    }
+}
+
+test "ink_graph synthetic dump, verify, and model detection" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            let tmp_dir = "tests/inkling/tmp_inkgraph_test3"
+            let dump_dir = "$tmp_dir/dump"
+            let path = "$tmp_dir/tiny_ink3.gguf"
+            let out_lg = "$tmp_dir/last.f32"
+            try { std.sys.Fs.make_dir_all(tmp_dir)? } catch { std.sys.IoError { .. } => fail GpuError { message: "mkdir failed" } }
+            let raw = build_tiny_ink_model()
+            try { std.sys.Fs.write_atomic(path, raw)? } catch { std.sys.IoError { .. } => fail GpuError { message: "write failed" } }
+
+            assert is_inkling2_model_file(path)?
+            assert !is_qwen4_model_file(path)?
+
+            // Dump all 16 slots + 4 logit rows + last logits file via ink_logits_cmd
+            ink_logits_cmd(["ink-logits", "--model", path.clone(), "--tokens", "2,5,9,13,17,21", "--top", "5", "--dump", dump_dir.clone(), "--out", out_lg.clone()])?
+            // Verify the dumped directory against itself (must match with 0 error)
+            ink_logits_cmd(["ink-logits", "--model", path.clone(), "--tokens", "2,5,9,13,17,21", "--top", "5", "--verify", dump_dir.clone()])?
+            // Run ink-bench with --profile and --single-cb on synthetic model
+            ink_bench_cmd(["ink-bench", "--model", path.clone(), "--prompt-tokens", "12", "--n", "4", "--ctx", "32", "--profile"])?
+            ink_bench_cmd(["ink-bench", "--model", path.clone(), "--prompt-tokens", "12", "--n", "4", "--ctx", "32", "--single-cb"])?
+
+            // Cleanup
+            for slot in 0u32..16u32 {
+                try { std.sys.Fs.remove("$dump_dir/l$slot.f32")? } catch { std.sys.IoError { .. } => {} }
+                try { std.sys.Fs.remove("$dump_dir/attn$slot.f32")? } catch { std.sys.IoError { .. } => {} }
+                try { std.sys.Fs.remove("$dump_dir/ids$slot.u32")? } catch { std.sys.IoError { .. } => {} }
+            }
+            try { std.sys.Fs.remove("$dump_dir/logits.f32")? } catch { std.sys.IoError { .. } => {} }
+            try { std.sys.Fs.remove(dump_dir)? } catch { std.sys.IoError { .. } => {} }
+            try { std.sys.Fs.remove(out_lg)? } catch { std.sys.IoError { .. } => {} }
+            try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
+            try { std.sys.Fs.remove(tmp_dir)? } catch { std.sys.IoError { .. } => {} }
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("ink_graph cli synthetic test failed: $message")
+                assert false
+            }
+        }
+    }
+}

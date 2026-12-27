@@ -10,6 +10,65 @@ pub enum ChatStyle {
     ChatMl
     Gemma
     Qwen4
+    Inkling2
+}
+
+/// Thinking effort levels accepted by Inkling 2's chat template (`tests/inkling/ref/chat_template.jinja`).
+@derive(Copy, Eq)
+pub enum InkEffort {
+    Off
+    Minimal
+    Low
+    Medium
+    High
+    XHigh
+    Max
+}
+
+pub fn InkEffort.as_str(e: InkEffort) -> str {
+    match e {
+        .Off => "none",
+        .Minimal => "minimal",
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+        .XHigh => "xhigh",
+        .Max => "max",
+    }
+}
+
+pub fn InkEffort.level_str(e: InkEffort) -> str {
+    match e {
+        .Off => "0",
+        .Minimal => "0.1",
+        .Low => "0.2",
+        .Medium => "0.7",
+        .High => "0.9",
+        .XHigh => "0.99",
+        .Max => "0.99",
+    }
+}
+
+pub fn InkEffort.parse(name: str) -> InkEffort fails { GpuError } {
+    let k = name.trim()
+    if k == "none" { return InkEffort.Off }
+    if k == "minimal" { return InkEffort.Minimal }
+    if k == "low" { return InkEffort.Low }
+    if k == "medium" { return InkEffort.Medium }
+    if k == "high" { return InkEffort.High }
+    if k == "xhigh" { return InkEffort.XHigh }
+    if k == "max" { return InkEffort.Max }
+    fail GpuError { message: "Unknown reasoning_effort: $name" }
+}
+
+/// Options for `chat_encode_inkling2`, matching `tests/inkling/ref/chat_template.jinja`.
+@derive(Copy, Eq)
+pub struct InkChatOptions {
+    pub effort: InkEffort = InkEffort.High
+    /// Optional numeric effort in `[0.0, 0.99]`; when `.Some(v)`, overrides `effort`.
+    pub effort_value: Option<f32> = .None
+    /// When true, appends `<|message_model|>` at the end of the prompt.
+    pub add_generation_prompt: bool = false
 }
 
 /// Reasoning effort levels accepted by Qwen4's chat template.
@@ -30,7 +89,7 @@ pub fn Q4Effort.as_str(e: Q4Effort) -> str {
     }
 }
 
-/// Options for `chat_encode_qwen4`, matching `tests/qwen4/ref/chat_template.jinja`.
+/// Options for `chat_encode_qwen4`, matching `tests/inkling/ref/chat_template.jinja`.
 @derive(Copy, Eq)
 pub struct Q4ChatOptions {
     pub enable_thinking: Option<bool> = .None
@@ -61,13 +120,17 @@ pub struct ChatMsg {
     pub calls: Vec<ChatCall> = []
     pub reasoning: str = ""
     pub tool_call_id: str = ""
+    pub name: str = ""
 }
 
 /// What `--chat-template` accepts.
-pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma|qwen4"
+pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma|qwen4|inkling2"
 
 /// Picks a style from the text of `tokenizer.chat_template`.
 pub fn chat_style(template: str) -> Option<ChatStyle> {
+    if template.contains("<|message_model|>") || template.contains("<|content_model_end_sampling|>") {
+        return .Some(ChatStyle.Inkling2)
+    }
     if template.contains("<|start_header_id|>") { return .Some(ChatStyle.Llama3) }
     if template.contains("Reasoning effort is set to") || (template.contains("<|im_start|>") && template.contains("<function=")) {
         return .Some(ChatStyle.Qwen4)
@@ -83,6 +146,7 @@ pub fn chat_style_named(name: str) -> Option<ChatStyle> {
     if name == "chatml" { return .Some(ChatStyle.ChatMl) }
     if name == "gemma" { return .Some(ChatStyle.Gemma) }
     if name == "qwen4" { return .Some(ChatStyle.Qwen4) }
+    if name == "inkling2" { return .Some(ChatStyle.Inkling2) }
     .None
 }
 
@@ -132,6 +196,17 @@ priv fn ChatBuf.text(mut b: ChatBuf, s: str) { b.plain.push(s) }
 /// or closes `<think>` for Qwen4 (prefer `chat_encode_qwen4` with `enable_thinking: .Some(false)`
 /// to also set `Reasoning effort is set to off.` in the system header). Goes after `chat_encode`.
 pub fn chat_no_think(tok: Tokenizer, style: ChatStyle, mut ids: Vec<u32>) fails { GpuError } {
+    if style == ChatStyle.Inkling2 {
+        let .Some(mm) = tok.special_id("<|message_model|>") else {
+            fail GpuError { message: "this vocabulary has no special token <|message_model|>" }
+        }
+        let .Some(ct) = tok.special_id("<|content_text|>") else {
+            fail GpuError { message: "this vocabulary has no special token <|content_text|>" }
+        }
+        if ids.is_empty() || ids[ids.len() - 1] != mm { ids.push(mm) }
+        ids.push(ct)
+        return
+    }
     if style == ChatStyle.Qwen4 {
         let .Some(close) = tok.special_id("</think>") else {
             fail GpuError { message: "this vocabulary has no special token </think>" }
@@ -316,6 +391,9 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
         .Qwen4 => {
             return chat_encode_qwen4(tok, msgs, tools, Q4ChatOptions {})?
         }
+        .Inkling2 => {
+            return chat_encode_inkling2(tok, msgs, tools, InkChatOptions {})?
+        }
     }
     b.flush(tok)
     b.ids
@@ -342,7 +420,7 @@ priv fn q4_resolve_effort(opts: Q4ChatOptions) -> Q4Effort fails { GpuError } {
 }
 
 /// Reorders consecutive tool-result runs to match the preceding assistant's `calls[k].id` order
-/// when every `tool_call_id` in the run resolves (ported from `tests/qwen4/ref/chat_template.jinja` and qwen4-blood-spark, Apache-2.0).
+/// when every `tool_call_id` in the run resolves (ported from `tests/inkling/ref/chat_template.jinja` and `qwen4-blood-spark`, Apache-2.0).
 priv fn q4_reorder_msgs(msgs: [ChatMsg]) -> Vec<u64> {
     let n = msgs.len()
     let order: Vec<u64> = Vec.with_capacity<u64>(n)
@@ -439,7 +517,7 @@ priv fn q4_push_tool_call(mut b: ChatBuf, tok: Tokenizer, c: ChatCall) fails { G
     b.mark(tok, "</tool_call>")?
 }
 
-/// Encodes a Qwen4 conversation per `tests/qwen4/ref/chat_template.jinja` with thinking on/off, reasoning effort,
+/// Encodes a Qwen4 conversation per `tests/inkling/ref/chat_template.jinja` with thinking on/off, reasoning effort,
 /// and XML `<function=...><parameter=...>` tool calls. Payload text is encoded with `encode_text` (anti-injection).
 pub fn chat_encode_qwen4(tok: Tokenizer, msgs: [ChatMsg], tools: [str], opts: Q4ChatOptions) -> Vec<u32> fails { GpuError } {
     let effort = q4_resolve_effort(opts)?
@@ -523,6 +601,255 @@ pub fn chat_encode_qwen4(tok: Tokenizer, msgs: [ChatMsg], tools: [str], opts: Q4
         if effort == Q4Effort.Off {
             b.mark(tok, "</think>")?
         }
+    }
+    b.flush(tok)
+    b.ids
+}
+
+priv fn ink_json_push(v: std.json.Value, sort_keys: bool, mut out: str) {
+    match v {
+        .List { items } => {
+            out.push("[")
+            for i in 0u64..items.len() {
+                if i > 0 { out.push(",") }
+                ink_json_push(items[i], sort_keys, mut out)
+            }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            let n = keys.len()
+            let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+            for i in 0u64..n { idx.push(i) }
+            if sort_keys {
+                for a in 1u64..n {
+                    let ki = idx[a]
+                    let b = a
+                    while b > 0 && std.text.cmp(keys[idx[b - 1]], keys[ki]) == Ordering.Greater {
+                        idx[b] = idx[b - 1]
+                        b -= 1
+                    }
+                    idx[b] = ki
+                }
+            }
+            out.push("{")
+            for pos in 0u64..n {
+                if pos > 0 { out.push(",") }
+                let k = idx[pos]
+                out.push(json_quote(keys[k]))
+                out.push(":")
+                ink_json_push(values[k], sort_keys, mut out)
+            }
+            out.push("}")
+        }
+        _ => out.push(v.encode()),
+    }
+}
+
+priv fn ink_resolve_effort(opts: InkChatOptions) -> str fails { GpuError } {
+    if opts.effort_value is .Some(v) {
+        if !std.f32.is_finite(v) || v < 0.0f32 || v > 0.99f32 {
+            fail GpuError { message: "reasoning_effort must be in [0.0, 0.99]" }
+        }
+        if v == 0.0f32 { return "0" }
+        let s: str = ""
+        std.text.push_f32_shortest(mut s, v)
+        return s
+    }
+    opts.effort.level_str()
+}
+
+priv fn ink_emit_effort(mut b: ChatBuf, tok: Tokenizer, level: str) fails { GpuError } {
+    b.mark(tok, "<|message_system|>")?
+    b.mark(tok, "<|content_text|>")?
+    b.text("Thinking effort level: ")
+    b.text(level)
+    b.mark(tok, "<|end_message|>")?
+}
+
+priv fn ink_emit_tools(mut b: ChatBuf, tok: Tokenizer, tools: [str]) fails { GpuError } {
+    let rendered: str = "["
+    for i in 0u64..tools.len() {
+        if i > 0 { rendered.push(",") }
+        let v = std.json.Value.parse(tools[i]) catch {
+            std.json.Bad { .. } => fail GpuError { message: "invalid JSON in tool declaration $i" }
+        }
+        if !v.is_object() { fail GpuError { message: "tool declaration $i must be a JSON object" } }
+        let tool_type: str = "function"
+        if v.get_view("type") is .Some(tv) {
+            if tv.as_str() is .Some(ts) {
+                if !ts.is_empty() { tool_type = ts }
+            }
+        }
+        let fn_val = try { v.get("function")? } catch { _ => v }
+        if !fn_val.is_object() { fail GpuError { message: "tool declaration $i function must be a JSON object" } }
+        let nv = fn_val.get("name") catch {
+            NotFound { .. } => fail GpuError { message: "tool declaration $i missing name" }
+        }
+        let .Some(name) = nv.as_str() else { fail GpuError { message: "tool declaration $i missing string name" } }
+        let desc: str = ""
+        if fn_val.get_view("description") is .Some(dv) {
+            if dv.as_str() is .Some(ds) { desc = ds }
+        }
+        let has_params = false
+        let params_json: str = "{}"
+        if fn_val.get_view("parameters") is .Some(pv) {
+            if !pv.is_null() {
+                has_params = true
+                let pval = try { fn_val.get("parameters")? } catch { _ => std.json.Value.Null }
+                let tmp: str = ""
+                ink_json_push(pval, true, mut tmp)
+                params_json = tmp
+            }
+        }
+        let _ = has_params
+        rendered.push("{\"description\":")
+        rendered.push(json_quote(desc))
+        rendered.push(",\"name\":")
+        rendered.push(json_quote(name))
+        rendered.push(",\"parameters\":")
+        rendered.push(params_json)
+        rendered.push(",\"type\":")
+        rendered.push(json_quote(tool_type))
+        rendered.push("}")
+    }
+    rendered.push("]")
+    b.mark(tok, "<|message_system|>")?
+    b.text("tool_declare")
+    b.mark(tok, "<|content_xml|>")?
+    b.text(rendered)
+    b.mark(tok, "<|end_message|>")?
+}
+
+priv fn ink_role_token(r: ChatRole) -> str {
+    match r {
+        .System => "<|message_system|>",
+        .User => "<|message_user|>",
+        .Assistant => "<|message_model|>",
+        .Tool => "<|message_tool|>",
+    }
+}
+
+priv fn ink_header_name(msgs: [ChatMsg], m: ChatMsg) -> str {
+    if m.role == ChatRole.Tool {
+        if !m.name.is_empty() { return m.name.clone() }
+        if !m.tool_call_id.is_empty() {
+            let out: str = ""
+            for prev in msgs {
+                if prev.role == ChatRole.Assistant {
+                    for tc in prev.calls {
+                        if !tc.id.is_empty() && tc.id == m.tool_call_id {
+                            out.push(tc.name)
+                        }
+                    }
+                }
+            }
+            return out
+        }
+        return ""
+    }
+    if m.role == ChatRole.Assistant && !m.name.is_empty() { return m.name.clone() }
+    ""
+}
+
+priv fn ink_emit_tool_call(mut b: ChatBuf, tok: Tokenizer, msg_name: str, tc: ChatCall) fails { GpuError } {
+    if !msg_name.is_empty() && msg_name != tc.name {
+        fail GpuError { message: "assistant name $msg_name does not match its tool call ${tc.name}" }
+    }
+    let args_json: str = "{}"
+    let raw = tc.args.trim()
+    if !raw.is_empty() {
+        let v = std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => fail GpuError { message: "invalid JSON in tool call arguments for ${tc.name}" }
+        }
+        match v {
+            .Object { keys, values } => {
+                let n = keys.len()
+                let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+                for i in 0u64..n { idx.push(i) }
+                for a in 1u64..n {
+                    let ki = idx[a]
+                    let k = a
+                    while k > 0 && std.text.cmp(keys[idx[k - 1]], keys[ki]) == Ordering.Greater {
+                        idx[k] = idx[k - 1]
+                        k -= 1
+                    }
+                    idx[k] = ki
+                }
+                let s: str = "{"
+                for pos in 0u64..n {
+                    if pos > 0 { s.push(",") }
+                    let j = idx[pos]
+                    s.push(json_quote(keys[j]))
+                    s.push(":")
+                    ink_json_push(values[j], false, mut s)
+                }
+                s.push("}")
+                args_json = s
+            }
+            _ => fail GpuError { message: "tool call arguments for ${tc.name} must be an object" }
+        }
+    }
+    b.mark(tok, "<|message_model|>")?
+    b.text(tc.name)
+    b.mark(tok, "<|content_invoke_tool_json|>")?
+    b.text("{\"name\":")
+    b.text(json_quote(tc.name))
+    b.text(",\"args\":")
+    b.text(args_json)
+    b.text("}")
+    b.mark(tok, "<|end_message|>")?
+}
+
+/// Encodes an Inkling 2 conversation per `tests/inkling/ref/chat_template.jinja` with thinking effort,
+/// `tool_declare` declarations, tool calls, tool results, and full anti-injection via `encode_text`.
+pub fn chat_encode_inkling2(tok: Tokenizer, msgs: [ChatMsg], tools: [str], opts: InkChatOptions) -> Vec<u32> fails { GpuError } {
+    let effort_str = ink_resolve_effort(opts)?
+    let b = ChatBuf { ids: [], plain: "" }
+    if !tools.is_empty() {
+        ink_emit_tools(mut b, tok, tools)?
+    }
+    let effort_emitted = false
+    for i in 0u64..msgs.len() {
+        let m = msgs[i]
+        if !effort_emitted && m.role != ChatRole.System {
+            ink_emit_effort(mut b, tok, effort_str)?
+            effort_emitted = true
+        }
+        let rtok = ink_role_token(m.role)
+        let hname = ink_header_name(msgs, m)
+
+        if m.role == ChatRole.Assistant && !m.reasoning.is_empty() {
+            b.mark(tok, rtok)?
+            if !hname.is_empty() { b.text(hname) }
+            b.mark(tok, "<|content_thinking|>")?
+            b.text(m.reasoning)
+            b.mark(tok, "<|end_message|>")?
+        }
+
+        let skip_empty = m.role == ChatRole.Assistant && (!m.calls.is_empty() || !m.reasoning.is_empty())
+        if !m.text.is_empty() || !skip_empty {
+            b.mark(tok, rtok)?
+            if !hname.is_empty() { b.text(hname) }
+            b.mark(tok, "<|content_text|>")?
+            b.text(m.text)
+            b.mark(tok, "<|end_message|>")?
+        }
+
+        if m.role == ChatRole.Assistant && !m.calls.is_empty() {
+            for tc in m.calls {
+                ink_emit_tool_call(mut b, tok, m.name, tc)?
+            }
+        }
+
+        if m.role == ChatRole.Assistant {
+            b.mark(tok, "<|content_model_end_sampling|>")?
+        }
+    }
+    if !effort_emitted {
+        ink_emit_effort(mut b, tok, effort_str)?
+    }
+    if opts.add_generation_prompt {
+        b.mark(tok, "<|message_model|>")?
     }
     b.flush(tok)
     b.ids

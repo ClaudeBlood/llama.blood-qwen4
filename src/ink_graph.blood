@@ -1,0 +1,1924 @@
+/// Full Inkling 2 Mini (`inkling2_loop`) forward graph: depth-mix residuals, looped core passes
+/// with f16 loop controllers, short causal convolutions (static + dynamic per-head taps),
+/// windowed ring + full-context attention with learned relative bias and zero-value sink,
+/// routed MoE with SiTU, logit softcapping, and prompt-end rollback.
+/// Graph ported from `llama.cpp/src/models/inkling2.cpp`, `llama.cpp/src/models/inkling2-loop.cpp` (llama.cpp, MIT)
+/// and verified against `tests/inkling/ref.py`.
+namespace bcpp
+
+/// Maximum tokens per prefill chunk (matches `InkMm`, `InkMoe`, and `InkAttnScratch` limits).
+pub const INK_PREFILL_CHUNK: u32 = 512u32
+
+/// Default and maximum context lengths for `InkGraph`.
+pub const INK_DEFAULT_CTX: u32 = 8192u32
+pub const INK_MAX_CTX: u32 = 32768u32
+
+/// Timing breakdown from one forward step or chunk.
+@derive(Copy)
+pub struct InkStepStats {
+    pub gpu_ns: u64
+    pub embed_ns: u64
+    pub cpu_ns: u64
+    pub total_ns: u64
+}
+
+/// Per-category GPU timings from `InkGraph.profile_step`.
+@derive(Copy)
+pub struct InkProfileBreakdown {
+    pub emb_norm_ns: u64
+    pub mix_ctrl_ns: u64
+    pub attn_mm_ns: u64
+    pub conv_kv_ns: u64
+    pub attn_kern_ns: u64
+    pub attn_out_ns: u64
+    pub conv_post_ns: u64
+    pub moe_ns: u64
+    pub head_ns: u64
+    pub embed_ns: u64
+    pub cpu_ns: u64
+}
+
+/// Memory breakdown (bytes) of all non-weight GPU allocations owned by `InkGraph`.
+@derive(Copy)
+pub struct InkMemStats {
+    pub kv_win_bytes: u64
+    pub kv_full_bytes: u64
+    pub ctrl_f16_bytes: u64
+    pub conv_state_bytes: u64
+    pub conv_snap_bytes: u64
+    pub attn_scratch_bytes: u64
+    pub moe_scratch_bytes: u64
+    pub graph_scratch_bytes: u64
+    pub total_bytes: u64
+}
+
+/// Per-slot dump output produced by `InkGraph.forward_dump` for visit-by-visit verification.
+pub struct InkDumpResult {
+    /// Last token hidden state `[D]` after each visit `0..n_slots`, indexed by slot.
+    pub slot_l: Vec<Vec<f32>>
+    /// Last token attention post-conv output `[D]` for each slot.
+    pub slot_attn: Vec<Vec<f32>>
+    /// Last token chosen expert IDs `[n_used]` for each slot.
+    pub slot_ids: Vec<Vec<u32>>
+    /// Last `n_logit_rows` (`min(4, n_tokens)`) logit rows `[n_logit_rows * vocab_unpadded]` after softcap.
+    pub logits: Vec<f32>
+    pub n_logit_rows: u32
+}
+
+priv fn ink_at(b: Buf, off: u64) -> At { At { buf: b, off: off } }
+
+priv fn ink_to_tref(r: InkTensorRef) -> TensorRef {
+    TensorRef { off: r.off, ggml_type: r.ggml_type, n_in: r.n_in, n_out: r.n_out, row_bytes: r.row_bytes }
+}
+
+priv fn ink_max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+priv fn ink_align16(v: u64) -> u64 { (v + 15u64) & 0xFFFFFFFFFFFFFFF0u64 }
+
+priv fn ink_mb_dec(bytes: u64) -> str {
+    let tenths = (bytes * 10u64) / 1_000_000u64
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+pub fn ink_mib(bytes: u64) -> str {
+    let tenths = (bytes * 10u64) / 1_048_576u64
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+pub fn InkMemStats.summary(m: InkMemStats) -> str {
+    let kv = m.kv_win_bytes + m.kv_full_bytes
+    let sc = m.attn_scratch_bytes + m.moe_scratch_bytes + m.graph_scratch_bytes
+    "state ${ink_mib(m.total_bytes)} MiB (${ink_mb_dec(m.total_bytes)} MB: kv ${ink_mib(kv)} [win ${ink_mib(m.kv_win_bytes)}, full ${ink_mib(m.kv_full_bytes)}], ctrl_f16 ${ink_mib(m.ctrl_f16_bytes)}, conv ${ink_mib(m.conv_state_bytes)}+${ink_mib(m.conv_snap_bytes)} snap, scratch ${ink_mib(sc)})"
+}
+
+priv fn ink_zero_buf(b: Buf, len: u64, zeros: [u8]) needs { GpuSys } fails { GpuError } {
+    let off: u64 = 0u64
+    let zlen = zeros.len()
+    while off < len {
+        let step = if len - off < zlen { len - off } else { zlen }
+        b.write(off, zeros[0..step])?
+        off += step
+    }
+}
+
+priv fn ink_norm_threads_g(n_embd: u32) -> u32 {
+    let n4 = n_embd / 4u32
+    if n4 >= 256u32 { 256u32 } else if n4 >= 128u32 { 128u32 } else if n4 >= 64u32 { 64u32 } else { 32u32 }
+}
+
+/// Complete single-conversation inference state for an Inkling 2 (`inkling2_loop`) model.
+pub struct InkGraph {
+    pub config: InkConfig
+    pub ctx_len: u32
+    pub max_chunk: u32
+    pub pos: u32
+    pub mem: InkMemStats
+    pub last_stats: InkStepStats
+    pub history_tokens: Vec<u32>
+    pub snap_len: u32
+    pub snap_valid: bool
+    priv g: Gpu
+    priv model_path: str
+    priv token_embd: InkTensorRef
+    priv windows: Vec<InkWindow>
+    priv weights: InkWeights
+    priv attn_cfg_swa: InkAttnConfig
+    priv attn_cfg_full: InkAttnConfig
+    priv mm: InkMm
+    priv moe: InkMoe
+    priv mixer: InkMixerPipes
+    priv attn_pipes: InkAttnPipes
+    priv rms_norm_w_pipe: Pipe
+    priv copy_f32_pipe: Pipe
+    priv visits: Vec<(u32, u32)>
+    priv pre_blocks: u32
+    priv core_blocks: u32
+    priv bank_slot_start: u32
+    /// Pre-converted f16 loop controllers: `[core_len * 4]` (indexed by `(p - core_start) * 4 + ctrl_idx`).
+    priv ctrl_f16_buf: Buf
+    priv ctrl_f16: Vec<InkCtrlWeights>
+    /// Per-slot KV caches (length `n_slots`: 40 windowed + 8 full for Inkling 2 Mini).
+    priv attn_caches: Vec<InkAttnCache>
+    /// Per-slot shortconv states `[n_slots]` packed as `(k[3, kv_dim], v[3, kv_dim], attn_post[3, D], ffn_post[3, D])`.
+    priv conv_state: Buf
+    priv conv_state_bytes: u64
+    priv conv_slot_bytes: u64
+    priv conv_kv_bytes: u64
+    priv conv_d_bytes: u64
+    /// Prompt-end rollback snapshot of conv states + last logits.
+    priv snap_conv_state: Buf
+    priv snap_logits: Buf
+    priv snap_tokens: Vec<u32>
+    priv snap_argmax: u32
+    priv snap_has_logits: bool
+    /// Shared cross-layer scratch buffers.
+    priv attn_scratch: InkAttnScratch
+    priv moe_scratch: InkMoeScratch
+    priv cur: Buf
+    priv prelude: Buf
+    priv blocks_pool: Buf
+    priv ffn_in: Buf
+    priv msgs_buf: Buf
+    priv msgs_owned: bool
+    priv attn_work_buf: Buf
+    priv attn_work_owned: bool
+    priv logits: Buf
+    priv head_part_vals: Buf
+    priv head_part_ids: Buf
+    priv argmax_buf: Buf
+    priv dummy_buf: Buf
+    /// Reused host staging buffer and 1 MiB zero buffer.
+    priv host_io: Vec<u8>
+    priv zeros: Vec<u8>
+    /// Cached EOG token IDs (defaults to `[config.eos]`; caller updates with `set_eog`).
+    priv eog: Vec<u32>
+    priv rset: Option<Residency>
+    priv released: bool
+}
+
+priv fn ink_clone_config(c: InkConfig) -> InkConfig {
+    InkConfig {
+        n_layer: c.n_layer,
+        n_slots: c.n_slots,
+        context_length: c.context_length,
+        n_embd: c.n_embd,
+        heads: c.heads,
+        kv_heads: c.kv_heads,
+        key_dim: c.key_dim,
+        val_dim: c.val_dim,
+        key_dim_swa: c.key_dim_swa,
+        val_dim_swa: c.val_dim_swa,
+        n_head_arr: c.n_head_arr.clone(),
+        n_head_kv_arr: c.n_head_kv_arr.clone(),
+        n_vocab_padded: c.n_vocab_padded,
+        n_vocab_unpadded: c.n_vocab_unpadded,
+        bos: c.bos,
+        eos: c.eos,
+        norm_eps: c.norm_eps,
+        qk_clip: c.qk_clip,
+        attn_res_block_size: c.attn_res_block_size,
+        shortconv_l_cache: c.shortconv_l_cache,
+        n_sconv_channels: c.n_sconv_channels,
+        n_relative: c.n_relative,
+        n_relative_extent: c.n_relative_extent,
+        relative_clip: c.relative_clip,
+        log_scale_floor: c.log_scale_floor,
+        log_scale_alpha: c.log_scale_alpha,
+        n_swa: c.n_swa,
+        is_swa: c.is_swa.clone(),
+        n_expert: c.n_expert,
+        n_expert_used: c.n_expert_used,
+        n_expert_used_arr: c.n_expert_used_arr.clone(),
+        n_ff_exp: c.n_ff_exp,
+        n_ff_exp_arr: c.n_ff_exp_arr.clone(),
+        situ_beta: c.situ_beta,
+        situ_linear_beta: c.situ_linear_beta,
+        expert_weights_scale: c.expert_weights_scale,
+        final_logit_softcapping: c.final_logit_softcapping,
+        core_start: c.core_start,
+        core_end: c.core_end,
+        n_passes: c.n_passes,
+        gate_rank: c.gate_rank,
+        loop_varying: c.loop_varying,
+        data_offset: c.data_offset,
+    }
+}
+
+priv fn ink_clone_weights(w: InkWeights) -> InkWeights {
+    InkWeights {
+        token_embd: w.token_embd,
+        token_embd_norm: w.token_embd_norm,
+        output: w.output,
+        output_norm: w.output_norm,
+        output_res_query: w.output_res_query,
+        layers: w.layers.clone(),
+    }
+}
+
+priv fn ink_make_attn_cfg(c: InkConfig, is_swa: bool) -> InkAttnConfig {
+    InkAttnConfig {
+        heads: c.heads,
+        kv_heads: c.kv_heads,
+        head_dim: c.key_dim,
+        rel_dim: c.n_relative,
+        rel_extent: if is_swa { c.n_swa } else { c.n_relative_extent },
+        window: c.n_swa,
+        eps: c.norm_eps,
+        qk_clip: c.qk_clip,
+        rel_clip: c.relative_clip,
+        log_scale_floor: c.log_scale_floor,
+        log_scale_alpha: c.log_scale_alpha,
+    }
+}
+
+priv fn ink_validate_graph_config(c: InkConfig, ctx_len: u32) -> (u32, u32, u32, u32) fails { GpuError } {
+    let eff_ctx = if ctx_len == 0u32 {
+        if c.context_length > 0u32 && c.context_length < INK_DEFAULT_CTX { c.context_length } else { INK_DEFAULT_CTX }
+    } else {
+        ctx_len
+    }
+    if eff_ctx == 0u32 || eff_ctx > INK_MAX_CTX {
+        fail GpuError { message: "ink_graph: ctx_len ($eff_ctx) must be in 1..$INK_MAX_CTX" }
+    }
+    if c.context_length > 0u32 && eff_ctx > c.context_length {
+        fail GpuError { message: "ink_graph: ctx_len ($eff_ctx) exceeds model context_length (${c.context_length})" }
+    }
+    if c.n_embd == 0u32 || c.n_embd % 256u32 != 0u32 {
+        fail GpuError { message: "ink_graph: n_embd (${c.n_embd}) must be a positive multiple of 256" }
+    }
+    if c.shortconv_l_cache != 4u32 {
+        fail GpuError { message: "ink_graph: unsupported shortconv_l_cache=${c.shortconv_l_cache} (want 4)" }
+    }
+    if c.n_ff_exp == 0u32 || c.n_ff_exp % 64u32 != 0u32 {
+        fail GpuError { message: "ink_graph: n_ff_exp (${c.n_ff_exp}) must be a positive multiple of 64" }
+    }
+    if c.gate_rank == 0u32 || c.gate_rank % 8u32 != 0u32 {
+        fail GpuError { message: "ink_graph: gate_rank (${c.gate_rank}) must be a positive multiple of 8" }
+    }
+    if c.n_vocab_unpadded == 0u32 || c.n_vocab_unpadded > c.n_vocab_padded {
+        fail GpuError { message: "ink_graph: invalid vocab sizes unpadded=${c.n_vocab_unpadded} padded=${c.n_vocab_padded}" }
+    }
+    if c.key_dim != c.val_dim || c.key_dim_swa != c.key_dim || c.val_dim_swa != c.key_dim {
+        fail GpuError { message: "ink_graph: mismatched head dims (${c.key_dim}, ${c.val_dim}, ${c.key_dim_swa}, ${c.val_dim_swa})" }
+    }
+    for i in 0u64..c.n_layer.to_u64() {
+        if c.n_head_arr[i] != c.heads || c.n_head_kv_arr[i] != c.kv_heads {
+            fail GpuError { message: "ink_graph: non-uniform head counts at layer $i" }
+        }
+        if c.n_ff_exp_arr[i] != c.n_ff_exp || c.n_expert_used_arr[i] != c.n_expert_used {
+            fail GpuError { message: "ink_graph: non-uniform MoE dims at layer $i" }
+        }
+    }
+    let bsz = c.attn_res_block_size
+    if bsz == 0u32 || c.core_start == 0u32 || c.core_start >= c.core_end || c.core_end > c.n_layer
+        || c.core_start % bsz != 0u32 || c.core_end % bsz != 0u32 {
+        fail GpuError { message: "ink_graph: invalid loop core [${c.core_start}, ${c.core_end}) for block_size $bsz" }
+    }
+    let pre_blocks = c.core_start / bsz
+    let core_blocks = (c.core_end - c.core_start) / bsz
+    let epi_blocks = (c.n_layer - c.core_end + bsz - 1u32) / bsz
+    if pre_blocks + core_blocks + epi_blocks + 1u32 > INK_MAX_STATES {
+        fail GpuError { message: "ink_graph: total depth-mix states exceeds INK_MAX_STATES ($INK_MAX_STATES)" }
+    }
+    if core_blocks == 0u32 || core_blocks > INK_MAX_STATES {
+        fail GpuError { message: "ink_graph: bank states ($core_blocks) out of range 1..$INK_MAX_STATES" }
+    }
+    (eff_ctx, pre_blocks, core_blocks, epi_blocks)
+}
+
+priv fn ink_need_attn_work_bytes(mc: u64, c: InkConfig) -> u64 {
+    let e = c.n_embd.to_u64()
+    let q_dim = c.heads.to_u64() * c.key_dim.to_u64()
+    let kv_dim = c.kv_heads.to_u64() * c.key_dim.to_u64()
+    let r_dim = c.heads.to_u64() * c.n_relative.to_u64()
+    let taps_dim = c.kv_heads.to_u64() * 4u64
+    let qkv_in_b = ink_align16(3u64 * mc * e * 4u64)
+    let mix_sc_b = ink_align16(ink_mix_ctrl_qkv_scratch_bytes(mc.to_u32(), c.n_embd, c.gate_rank, false))
+    let proj_b = ink_align16(mc * q_dim * 4u64)
+        + ink_align16(mc * kv_dim * 4u64)
+        + ink_align16(mc * kv_dim * 4u64)
+        + ink_align16(mc * r_dim * 4u64)
+        + ink_align16(mc * c.heads.to_u64() * 4u64)
+        + ink_align16(mc * q_dim * 4u64)
+        + ink_align16(mc * taps_dim * 4u64)
+        + ink_align16(mc * taps_dim * 4u64)
+    let tail = ink_max_u64(mix_sc_b, proj_b)
+    let attn_out_b = ink_align16(mc * q_dim * 4u64)
+    let attn_out_plus_tmp = attn_out_b + ink_align16(mc * e * 4u64)
+    ink_max_u64(ink_max_u64(qkv_in_b, attn_out_b) + tail, attn_out_plus_tmp)
+}
+
+priv fn ink_build_ctrl_f16(
+    g: Gpu,
+    mixer: InkMixerPipes,
+    m: InkModel,
+) -> (Buf, Vec<InkCtrlWeights>, u64) needs { GpuSys } fails { GpuError } {
+    let c = m.config
+    let core_len = (c.core_end - c.core_start).to_u64()
+    let per_ctrl = ink_ctrl_f16_bytes(c.n_embd, c.gate_rank)
+    let total_bytes = core_len * 4u64 * per_ctrl
+    let buf = g.buffer(ink_max_u64(64u64, total_bytes))?
+    let ctrls: Vec<InkCtrlWeights> = Vec.with_capacity<InkCtrlWeights>(core_len * 4u64)
+    let res = try {
+        let e = g.begin()?
+        let off: u64 = 0u64
+        for p in c.core_start..c.core_end {
+            let ly = m.weights.layers[p.to_u64()]
+            for ci in 0u32..4u32 {
+                let lc = ly.loop_ctrl(ci)?
+                if lc.down.ggml_type != 0u32 || lc.gain.ggml_type != 0u32 || lc.forget.ggml_type != 0u32 {
+                    fail GpuError { message: "ink_graph: loop ctrl weights at layer $p ctrl $ci must be F32" }
+                }
+                let src = InkCtrlWeights {
+                    down: lc.down.at(m.windows)?,
+                    gain: lc.gain.at(m.windows)?,
+                    forget: lc.forget.at(m.windows)?,
+                    is_f16: false,
+                }
+                let dst = mixer.enc_ctrl_to_f16(e, src, buf, off, c.n_embd, c.gate_rank)?
+                ctrls.push(dst)
+                off += per_ctrl
+            }
+        }
+        e.submit()?
+        let _ = e.wait()?
+    }
+    if res is .Err(err) {
+        buf.release()
+        fail err
+    }
+    (buf, ctrls, total_bytes)
+}
+
+/// Opens every Inkling 2 Metal pipeline once, converts loop control weights to f16,
+/// and allocates all KV, conv, snapshot, and scratch buffers for `ctx_len` (0 -> default 8,192; max 32,768).
+pub fn InkGraph.open(g: Gpu, m: InkModel, ctx_len: u32) -> InkGraph needs { GpuSys } fails { GpuError } {
+    let c = m.config
+    let (eff_ctx, pre_blocks, core_blocks, epi_blocks) = ink_validate_graph_config(c, ctx_len)?
+    let max_chunk = if eff_ctx < INK_PREFILL_CHUNK { eff_ctx } else { INK_PREFILL_CHUNK }
+
+    let attn_cfg_swa = ink_make_attn_cfg(c, true)
+    let attn_cfg_full = ink_make_attn_cfg(c, false)
+    attn_cfg_swa.validate()?
+    attn_cfg_full.validate()?
+    let attn_cfg_sc = InkAttnConfig {
+        heads: c.heads,
+        kv_heads: c.kv_heads,
+        head_dim: c.key_dim,
+        rel_dim: c.n_relative,
+        rel_extent: if c.n_swa > c.n_relative_extent { c.n_swa } else { c.n_relative_extent },
+        window: c.n_swa,
+        eps: c.norm_eps,
+        qk_clip: c.qk_clip,
+        rel_clip: c.relative_clip,
+        log_scale_floor: c.log_scale_floor,
+        log_scale_alpha: c.log_scale_alpha,
+    }
+
+    // Open every compute pipeline once.
+    let mm = InkMm.open(g)?
+    let moe = InkMoe.open(g, mm)?
+    let mixer = InkMixerPipes.open(g)?
+    let attn_pipes = InkAttnPipes.open(g, attn_cfg_full)?
+    let empty0: [u32; 0] = []
+    let empty1: [u32; 1] = [0u32]
+    let rms_norm_w_pipe = g.pipeline("ink_rms_norm_w", empty0)?
+    let copy_f32_pipe = g.pipeline("q4_copy_f32", empty1)?
+
+    // Convert loop controllers once to f16 on GPU.
+    let (ctrl_f16_buf, ctrl_f16, ctrl_f16_bytes) = ink_build_ctrl_f16(g, mixer, m)?
+
+    // Allocate per-slot KV caches (40 windowed ring + 8 full linear on Inkling 2 Mini).
+    let n_slots = c.n_slots
+    let attn_caches: Vec<InkAttnCache> = Vec.with_capacity<InkAttnCache>(n_slots.to_u64())
+    let kv_win_bytes: u64 = 0u64
+    let kv_full_bytes: u64 = 0u64
+    for slot in 0u32..n_slots {
+        let p = if slot < c.n_layer {
+            slot
+        } else {
+            c.core_start + (slot - c.n_layer) % (c.core_end - c.core_start)
+        }
+        let is_swa = c.is_swa[p.to_u64()]
+        if is_swa {
+            let ac = InkAttnCache.alloc_windowed(g, attn_cfg_swa, max_chunk)?
+            kv_win_bytes += 2u64 * c.kv_heads.to_u64() * ac.cap.to_u64() * c.key_dim.to_u64() * 2u64
+            attn_caches.push(ac)
+        } else {
+            let ac = InkAttnCache.alloc(g, attn_cfg_full, true, eff_ctx)?
+            kv_full_bytes += 2u64 * c.kv_heads.to_u64() * ac.cap.to_u64() * c.key_dim.to_u64() * 2u64
+            attn_caches.push(ac)
+        }
+    }
+
+    // Per-slot shortconv states + prompt-end rollback snapshot.
+    let e = c.n_embd.to_u64()
+    let kv_dim = c.kv_heads.to_u64() * c.key_dim.to_u64()
+    let conv_kv_bytes = 3u64 * kv_dim * 4u64
+    let conv_d_bytes = 3u64 * e * 4u64
+    let conv_slot_bytes = conv_kv_bytes * 2u64 + conv_d_bytes * 2u64
+    let conv_state_bytes = n_slots.to_u64() * conv_slot_bytes
+    let conv_state = g.buffer(conv_state_bytes)?
+    let snap_conv_state = g.buffer(conv_state_bytes)?
+
+    // Attention & MoE shared scratch.
+    let attn_scratch = InkAttnScratch.alloc(g, attn_cfg_sc, max_chunk)?
+    let moe_scratch = InkMoeScratch.open(g, max_chunk, c.n_expert, c.n_expert_used, c.n_embd, c.n_ff_exp)?
+
+    let mc = max_chunk.to_u64()
+    let attn_scratch_bytes = mc * c.heads.to_u64() * c.key_dim.to_u64() * 4u64
+        + mc * c.heads.to_u64() * c.n_relative.to_u64() * 4u64
+        + c.heads.to_u64() * attn_cfg_sc.rel_extent.to_u64() * 4u64
+        + INK_MAX_PARTS.to_u64() * c.heads.to_u64() * c.key_dim.to_u64() * 4u64
+        + INK_MAX_PARTS.to_u64() * c.heads.to_u64() * 8u64
+
+    let total_ent = mc * c.n_expert_used.to_u64()
+    let two_ff = 2u64 * c.n_ff_exp.to_u64()
+    let wide = ink_max_u64(two_ff, e)
+    let moe_mid_bytes = total_ent * c.n_ff_exp.to_u64() * 4u64
+    let moe_gu_down_bytes = total_ent * wide * 4u64
+    let moe_scratch_bytes = mc * c.n_expert.to_u64() * 4u64
+        + total_ent * 12u64
+        + (1u64 + 3u64 * moe_scratch.max_tiles.to_u64()) * 4u64
+        + moe_mid_bytes
+        + moe_gu_down_bytes
+
+    // Shared blocks + bank pool: max(pre + 2*core, pre + core + epi) slots.
+    let bank_slot_start = pre_blocks + core_blocks
+    let pool_slots_a = pre_blocks + 2u32 * core_blocks
+    let pool_slots_b = pre_blocks + core_blocks + epi_blocks
+    let pool_slots = if pool_slots_a > pool_slots_b { pool_slots_a } else { pool_slots_b }
+
+    let cur_bytes = mc * e * 4u64
+    let prelude_bytes = mc * e * 4u64
+    let blocks_pool_bytes = pool_slots.to_u64() * mc * e * 4u64
+    let ffn_in_bytes = mc * e * 4u64
+    let need_msgs = 4u64 * mc * e * 4u64
+    let msgs_owned = moe_mid_bytes < need_msgs
+    let msgs_buf = if msgs_owned { g.buffer(need_msgs)? } else { moe_scratch.mid }
+    let need_attn_work = ink_need_attn_work_bytes(mc, c)
+    let attn_work_owned = moe_gu_down_bytes < need_attn_work
+    let attn_work_buf = if attn_work_owned { g.buffer(need_attn_work)? } else { moe_scratch.gu_down }
+
+    let vocab_bytes = c.n_vocab_unpadded.to_u64() * 4u64
+    let head_parts = ink_head_greedy_parts(c.n_vocab_unpadded).to_u64()
+    let head_part_bytes = ink_max_u64(64u64, head_parts * 4u64)
+    let argmax_bytes = 64u64
+    let dummy_bytes = 64u64
+
+    let cur_buf = g.buffer(cur_bytes)?
+    let prelude_buf = g.buffer(prelude_bytes)?
+    let blocks_pool_buf = g.buffer(blocks_pool_bytes)?
+    let ffn_in_buf = g.buffer(ffn_in_bytes)?
+    let logits_buf = g.buffer(vocab_bytes)?
+    let snap_logits_buf = g.buffer(vocab_bytes)?
+    let head_part_vals_buf = g.buffer(head_part_bytes)?
+    let head_part_ids_buf = g.buffer(head_part_bytes)?
+    let argmax_buf = g.buffer(argmax_bytes)?
+    let dummy_buf = g.buffer(dummy_bytes)?
+
+    let graph_scratch_bytes = cur_bytes + prelude_bytes + blocks_pool_bytes + ffn_in_bytes
+        + (if msgs_owned { need_msgs } else { 0u64 })
+        + (if attn_work_owned { need_attn_work } else { 0u64 })
+        + vocab_bytes * 2u64 + head_part_bytes * 2u64 + argmax_bytes + dummy_bytes
+    let total_bytes = kv_win_bytes + kv_full_bytes + ctrl_f16_bytes
+        + conv_state_bytes * 2u64 + attn_scratch_bytes + moe_scratch_bytes + graph_scratch_bytes
+
+    let zeros: Vec<u8> = Vec.filled(1_048_576u64, 0u8)
+    ink_zero_buf(conv_state, conv_state_bytes, zeros)?
+
+    // Pin active state and scratch buffers in a residency set (never wire the 8.26 GiB mmap weights).
+    let res_bufs: Vec<Buf> = []
+    res_bufs.push(ctrl_f16_buf)
+    res_bufs.push(conv_state)
+    res_bufs.push(cur_buf)
+    res_bufs.push(prelude_buf)
+    res_bufs.push(blocks_pool_buf)
+    res_bufs.push(ffn_in_buf)
+    if msgs_owned { res_bufs.push(msgs_buf) }
+    if attn_work_owned { res_bufs.push(attn_work_buf) }
+    res_bufs.push(logits_buf)
+    res_bufs.push(head_part_vals_buf)
+    res_bufs.push(head_part_ids_buf)
+    res_bufs.push(argmax_buf)
+    res_bufs.push(dummy_buf)
+    res_bufs.push(attn_scratch.q_ready)
+    res_bufs.push(attn_scratch.r_ready)
+    res_bufs.push(attn_scratch.bias_tab)
+    res_bufs.push(attn_scratch.part_o)
+    res_bufs.push(attn_scratch.part_ms)
+    res_bufs.push(moe_scratch.logits)
+    res_bufs.push(moe_scratch.ids)
+    res_bufs.push(moe_scratch.weights)
+    res_bufs.push(moe_scratch.tiles)
+    res_bufs.push(moe_scratch.entries)
+    res_bufs.push(moe_scratch.mid)
+    res_bufs.push(moe_scratch.gu_down)
+    for ac in attn_caches {
+        res_bufs.push(ac.k_cache)
+        res_bufs.push(ac.v_cache)
+    }
+    let rset: Option<Residency> = match try g.residency_open(res_bufs) {
+        .Ok(rs) => .Some(rs)
+        .Err(_) => .None
+    }
+
+    InkGraph {
+        config: ink_clone_config(c),
+        ctx_len: eff_ctx,
+        max_chunk: max_chunk,
+        pos: 0u32,
+        mem: InkMemStats {
+            kv_win_bytes: kv_win_bytes,
+            kv_full_bytes: kv_full_bytes,
+            ctrl_f16_bytes: ctrl_f16_bytes,
+            conv_state_bytes: conv_state_bytes,
+            conv_snap_bytes: conv_state_bytes,
+            attn_scratch_bytes: attn_scratch_bytes,
+            moe_scratch_bytes: moe_scratch_bytes,
+            graph_scratch_bytes: graph_scratch_bytes,
+            total_bytes: total_bytes,
+        },
+        last_stats: InkStepStats { gpu_ns: 0, embed_ns: 0, cpu_ns: 0, total_ns: 0 },
+        history_tokens: [],
+        snap_len: 0u32,
+        snap_valid: false,
+        g: g,
+        model_path: m.path.clone(),
+        token_embd: m.weights.token_embd,
+        windows: m.windows.clone(),
+        weights: ink_clone_weights(m.weights),
+        attn_cfg_swa: attn_cfg_swa,
+        attn_cfg_full: attn_cfg_full,
+        mm: mm,
+        moe: moe,
+        mixer: mixer,
+        attn_pipes: attn_pipes,
+        rms_norm_w_pipe: rms_norm_w_pipe,
+        copy_f32_pipe: copy_f32_pipe,
+        visits: ink_visits_for(c),
+        pre_blocks: pre_blocks,
+        core_blocks: core_blocks,
+        bank_slot_start: bank_slot_start,
+        ctrl_f16_buf: ctrl_f16_buf,
+        ctrl_f16: ctrl_f16,
+        attn_caches: attn_caches,
+        conv_state: conv_state,
+        conv_state_bytes: conv_state_bytes,
+        conv_slot_bytes: conv_slot_bytes,
+        conv_kv_bytes: conv_kv_bytes,
+        conv_d_bytes: conv_d_bytes,
+        snap_conv_state: snap_conv_state,
+        snap_logits: snap_logits_buf,
+        snap_tokens: [],
+        snap_argmax: 0u32,
+        snap_has_logits: false,
+        attn_scratch: attn_scratch,
+        moe_scratch: moe_scratch,
+        cur: cur_buf,
+        prelude: prelude_buf,
+        blocks_pool: blocks_pool_buf,
+        ffn_in: ffn_in_buf,
+        msgs_buf: msgs_buf,
+        msgs_owned: msgs_owned,
+        attn_work_buf: attn_work_buf,
+        attn_work_owned: attn_work_owned,
+        logits: logits_buf,
+        head_part_vals: head_part_vals_buf,
+        head_part_ids: head_part_ids_buf,
+        argmax_buf: argmax_buf,
+        dummy_buf: dummy_buf,
+        host_io: [],
+        zeros: zeros,
+        eog: [c.eos],
+        rset: rset,
+        released: false,
+    }
+}
+
+/// Releases all GPU buffers owned by `gr` (does not release `InkModel.windows`).
+pub fn InkGraph.release(mut gr: InkGraph) needs { GpuSys } {
+    if gr.released { return }
+    gr.released = true
+    if gr.rset is .Some(rs) {
+        rs.release(gr.g)
+        gr.rset = .None
+    }
+    gr.ctrl_f16_buf.release()
+    for ac in gr.attn_caches { ac.release() }
+    gr.conv_state.release()
+    gr.snap_conv_state.release()
+    gr.snap_logits.release()
+    gr.attn_scratch.release()
+    gr.moe_scratch.release()
+    gr.cur.release()
+    gr.prelude.release()
+    gr.blocks_pool.release()
+    gr.ffn_in.release()
+    if gr.msgs_owned { gr.msgs_buf.release() }
+    if gr.attn_work_owned { gr.attn_work_buf.release() }
+    gr.logits.release()
+    gr.head_part_vals.release()
+    gr.head_part_ids.release()
+    gr.argmax_buf.release()
+    gr.dummy_buf.release()
+}
+
+pub fn InkGraph.set_eog(mut gr: InkGraph, ids: [u32]) fails { GpuError } {
+    let nv = gr.config.n_vocab_unpadded
+    for id in ids {
+        if id >= nv { fail GpuError { message: "ink_graph: EOG token $id outside unpadded vocab $nv" } }
+    }
+    gr.eog = []
+    for id in ids {
+        if !gr.eog.contains(id) { gr.eog.push(id) }
+    }
+}
+
+pub fn InkGraph.is_eog(gr: InkGraph, id: u32) -> bool {
+    gr.eog.contains(id)
+}
+
+/// Resets live sequence state to position 0 (zeros all 48 shortconv states, clears all 48 KV caches).
+pub fn InkGraph.reset(mut gr: InkGraph) needs { GpuSys } fails { GpuError } {
+    gr.pos = 0u32
+    gr.history_tokens.clear()
+    for i in 0u64..gr.attn_caches.len() {
+        gr.attn_caches[i].clear()
+    }
+    ink_zero_buf(gr.conv_state, gr.conv_state_bytes, gr.zeros)?
+}
+
+pub fn InkGraph.clear_checkpoint(mut gr: InkGraph) {
+    gr.snap_valid = false
+    gr.snap_len = 0u32
+    gr.snap_tokens.clear()
+    gr.snap_has_logits = false
+}
+
+/// Saves a copy of all 48 shortconv states (and optionally last-row logits) at the end of the current prompt.
+pub fn InkGraph.save_checkpoint(mut gr: InkGraph, has_logits: bool, last_argmax: u32) needs { GpuSys } fails { GpuError } {
+    gr.snap_conv_state.copy_from(0, gr.conv_state, 0, gr.conv_state_bytes)?
+    if has_logits {
+        gr.snap_logits.copy_from(0, gr.logits, 0, gr.config.n_vocab_unpadded.to_u64() * 4u64)?
+    }
+    gr.snap_tokens = gr.history_tokens.clone()
+    gr.snap_len = gr.pos
+    gr.snap_argmax = last_argmax
+    gr.snap_has_logits = has_logits
+    gr.snap_valid = true
+}
+
+/// Returns true if the saved prompt checkpoint is valid and every KV cache slot can still roll back to `snap_len`.
+pub fn InkGraph.can_rollback_to_checkpoint(gr: InkGraph) -> bool {
+    if !gr.snap_valid || gr.pos < gr.snap_len { return false }
+    let new_len = gr.snap_len
+    for ac in gr.attn_caches {
+        if new_len > ac.len { return false }
+        if new_len > 0u32 && !ac.full {
+            let need_oldest = if new_len.to_u64() + 1u64 > ac.window.to_u64() {
+                (new_len.to_u64() + 1u64 - ac.window.to_u64()).to_u32()
+            } else {
+                0u32
+            }
+            if need_oldest < ac.oldest_valid { return false }
+        }
+    }
+    true
+}
+
+/// Atomically restores all 48 conv states from the saved prompt checkpoint and truncates all 48 KV caches to `snap_len`.
+pub fn InkGraph.rollback_to_checkpoint(mut gr: InkGraph) needs { GpuSys } fails { GpuError } {
+    if !gr.snap_valid {
+        fail GpuError { message: "ink_graph: no prompt checkpoint saved to roll back to" }
+    }
+    if gr.pos < gr.snap_len {
+        fail GpuError { message: "ink_graph: cannot roll back forward from pos ${gr.pos} to ${gr.snap_len}" }
+    }
+    if !gr.can_rollback_to_checkpoint() {
+        fail GpuError { message: "ink_graph: cannot roll back from pos ${gr.pos} to ${gr.snap_len} (windowed KV cells overwritten)" }
+    }
+    for i in 0u64..gr.attn_caches.len() {
+        gr.attn_caches[i].truncate(gr.snap_len)?
+    }
+    gr.conv_state.copy_from(0, gr.snap_conv_state, 0, gr.conv_state_bytes)?
+    if gr.snap_has_logits {
+        gr.logits.copy_from(0, gr.snap_logits, 0, gr.config.n_vocab_unpadded.to_u64() * 4u64)?
+    }
+    let ab: [u8; 4] = [
+        (gr.snap_argmax & 0xFFu32).to_u8(),
+        ((gr.snap_argmax >> 8) & 0xFFu32).to_u8(),
+        ((gr.snap_argmax >> 16) & 0xFFu32).to_u8(),
+        ((gr.snap_argmax >> 24) & 0xFFu32).to_u8(),
+    ]
+    gr.argmax_buf.write(0, ab)?
+    gr.history_tokens.truncate(gr.snap_len.to_u64())
+    gr.pos = gr.snap_len
+}
+
+/// Reads the current `[n_vocab_unpadded]` logits row from the GPU.
+pub fn InkGraph.logits_row(gr: InkGraph) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let nv = gr.config.n_vocab_unpadded.to_u64()
+    let raw: Vec<u8> = Vec.filled(nv * 4u64, 0u8)
+    gr.logits.read(0, mut raw)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(nv)
+    for i in 0u64..nv {
+        out.push(f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64)))
+    }
+    out
+}
+
+/// Reads the GPU argmax token ID computed for the last logits row.
+pub fn InkGraph.read_argmax(gr: InkGraph) -> u32 needs { GpuSys } fails { GpuError } {
+    let raw: [u8; 4] = [0u8; 4]
+    gr.argmax_buf.read(0, mut raw)?
+    std.bytes.load_u32_le(raw, 0)
+}
+
+priv fn ink_read_embed_rows_fd(fd: std.os.Fd, te: InkTensorRef, nv: u64, tokens: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+    let dim = te.n_in.to_u64()
+    let rb = te.row_bytes.to_u64()
+    let out: Vec<f32> = Vec.filled(tokens.len() * dim, 0.0f32)
+    if tokens.is_empty() { return out }
+    let raw = std.bytes.Bytes.with_capacity(rb)
+    for i in 0u64..tokens.len() {
+        let tid = tokens[i].to_u64()
+        if tid >= nv || tid >= te.n_out.to_u64() {
+            fail GpuError { message: "ink_graph: token id $tid outside unpadded vocab $nv" }
+        }
+        raw.clear()
+        let off = te.file_off + tid * rb
+        let got: u64 = 0u64
+        while got < rb {
+            let n = try { std.sys.Fs.read_at(fd, off + got, rb - got, mut raw)? } catch {
+                std.sys.IoError { .. } => fail GpuError { message: "ink_graph: pread failed for token_embd row $tid" }
+            }
+            if n == 0u64 { fail GpuError { message: "ink_graph: unexpected EOF reading token_embd row $tid" } }
+            got += n
+        }
+        let base = i * dim
+        let bytes = raw.view_of()
+        if te.ggml_type == 30u32 {
+            for j in 0u64..dim {
+                let b16 = bytes[j * 2].to_u32() | (bytes[j * 2 + 1].to_u32() << 8)
+                out[base + j] = f32.from_bits(b16 << 16)
+            }
+        } else if te.ggml_type == 0u32 {
+            for j in 0u64..dim { out[base + j] = f32.from_bits(std.bytes.load_u32_le(bytes, j * 4u64)) }
+        } else if te.ggml_type == 1u32 {
+            for j in 0u64..dim {
+                let h = bytes[j * 2].to_u16() | (bytes[j * 2 + 1].to_u16() << 8)
+                out[base + j] = q4_f16_to_f32(h)
+            }
+        } else if te.ggml_type == 20u32 {
+            q4_dequant_iq4_nl(bytes, mut out.items.slice_mut(base, base + dim))?
+        } else {
+            fail GpuError { message: "ink_graph: unsupported token_embd type ${te.ggml_type}" }
+        }
+    }
+    out
+}
+
+priv fn InkGraph.read_embed(gr: InkGraph, tokens: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+    if tokens.is_empty() { return [] }
+    let fd = try { std.sys.Fs.open(gr.model_path, .Read)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "ink_graph: cannot open ${gr.model_path} for token_embd" }
+    }
+    let res = try ink_read_embed_rows_fd(fd, gr.token_embd, gr.config.n_vocab_unpadded.to_u64(), tokens)
+    std.sys.Fs.close_quiet(move fd)
+    res?
+}
+
+priv fn InkGraph.upload_cur(mut gr: InkGraph, emb: [f32]) needs { GpuSys } fails { GpuError } {
+    let need = emb.len() * 4u64
+    gr.host_io.clear()
+    if gr.host_io.cap() < need {
+        gr.host_io = Vec.with_capacity<u8>(need)
+    }
+    for v in emb { gr.host_io.push_u32_le(v.to_bits()) }
+    gr.cur.write(0, gr.host_io)?
+}
+
+priv fn InkGraph.mat(gr: InkGraph, e: Enc, r: InkTensorRef, x: At, y: At, n: u32) needs { GpuSys } fails { GpuError } {
+    if r.win == INK_WIN_CPU || r.win.to_u64() >= gr.windows.len() {
+        fail GpuError { message: "ink_graph: tensor not mapped in GPU window (win=${r.win})" }
+    }
+    gr.mm.enc(e, gr.windows[r.win.to_u64()].buf, ink_to_tref(r), x, y, n)?
+}
+
+priv fn InkGraph.enc_rms_norm_w(
+    gr: InkGraph, e: Enc, x: At, g0: At, g1: At, g2: At, out: At, n_rows: u32, n_streams: u32, eps: f32,
+) needs { GpuSys } fails { GpuError } {
+    let ne = gr.config.n_embd
+    e.pipe(gr.rms_norm_w_pipe)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, g0.buf, g0.off)?
+    e.buf(2, g1.buf, g1.off)?
+    e.buf(3, g2.buf, g2.off)?
+    e.buf(4, out.buf, out.off)?
+    e.params(5, [n_rows, ne, n_streams, eps.to_bits()])?
+    e.dispatch([n_rows, n_streams, 1u32], [ink_norm_threads_g(ne), 1u32, 1u32])?
+}
+
+priv fn InkGraph.enc_copy_f32(gr: InkGraph, e: Enc, src: At, dst: At, n_f32: u32) needs { GpuSys } fails { GpuError } {
+    if n_f32 == 0u32 { return }
+    let n_f4 = n_f32 / 4u32
+    e.pipe(gr.copy_f32_pipe)?
+    e.buf(0, src.buf, src.off)?
+    e.buf(1, dst.buf, dst.off)?
+    e.params(2, [n_f4])?
+    e.dispatch([(n_f4 + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+priv fn InkGraph.check_tokens(gr: InkGraph, tokens: [u32]) fails { GpuError } {
+    let nv = gr.config.n_vocab_unpadded
+    for t in tokens {
+        if t >= nv { fail GpuError { message: "ink_graph: token id $t outside unpadded vocab $nv" } }
+    }
+    if gr.pos.to_u64() + tokens.len() > gr.ctx_len.to_u64() {
+        fail GpuError { message: "ink_graph: context limit reached (${gr.pos} + ${tokens.len()} > ${gr.ctx_len})" }
+    }
+}
+
+priv fn InkGraph.enc_pass_transition_norm(gr: InkGraph, e: Enc, n: u32) needs { GpuSys } fails { GpuError } {
+    let ne = gr.config.n_embd
+    let stream_bytes = n.to_u64() * ne.to_u64() * 4u64
+    let n_copy_blocks = gr.core_blocks - 1u32
+    let bo_off = (gr.bank_slot_start + n_copy_blocks).to_u64() * stream_bytes
+    gr.mixer.enc_norm_store(e, ink_at(gr.cur, 0), ink_at(gr.blocks_pool, bo_off), n, ne, INK_MIX_EPS)?
+    e.barrier()?
+}
+
+priv fn InkGraph.enc_pass_transition(gr: InkGraph, e: Enc, n: u32) needs { GpuSys } fails { GpuError } {
+    let ne = gr.config.n_embd
+    let stream_f32 = n * ne
+    let stream_bytes = stream_f32.to_u64() * 4u64
+    let n_copy_blocks = gr.core_blocks - 1u32
+    if n_copy_blocks > 0u32 {
+        let src_off = (gr.pre_blocks + 1u32).to_u64() * stream_bytes
+        let dst_off = gr.bank_slot_start.to_u64() * stream_bytes
+        gr.enc_copy_f32(e, ink_at(gr.blocks_pool, src_off), ink_at(gr.blocks_pool, dst_off), n_copy_blocks * stream_f32)?
+    }
+    gr.enc_pass_transition_norm(e, n)?
+}
+
+/// Encodes one full visit `(pass, p)` into `e`, updating `n_blocks`, KV cache, and conv states.
+/// When `msgs_ready` is true, Stage 0 (`enc_mix` for 4 messages) was already overlapped with the prior visit's Stage 8.
+/// Overlaps `enc_conv_kv` with `q/r/sink/gate` projections and overlaps Stage 8 with the next visit's Stage 0 (or bank copy).
+priv fn InkGraph.enc_visit(
+    mut gr: InkGraph, e: Enc, pass: u32, p: u32, n: u32, mut n_blocks: u32, msgs_ready: bool,
+) -> bool needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let slot = ink_slot_for(c, pass, p)?
+    let ly = gr.weights.layers[p.to_u64()]
+    let is_swa = ly.is_swa
+    let has_msg = pass > 0u32
+    let push_block = (p % c.attn_res_block_size) == 0u32
+    // `blocks_pool[pre_blocks]` already holds `norm(gr.prelude)` from pass 0 during passes 1..
+    let need_norm_store = push_block && !(has_msg && p == c.core_start)
+    let ne = c.n_embd
+    let eps = c.norm_eps
+    let n64 = n.to_u64()
+    let stream_bytes = n64 * ne.to_u64() * 4u64
+    let cur_in = if p == c.core_start { ink_at(gr.prelude, 0) } else { ink_at(gr.cur, 0) }
+    let dummy = ink_at(gr.dummy_buf, 0)
+
+    let q_dim = c.heads * c.key_dim
+    let kv_dim = c.kv_heads * c.key_dim
+    let r_dim = c.heads * c.n_relative
+    let taps_dim = c.kv_heads * 4u32
+    let qkv_end = ink_align16(3u64 * stream_bytes)
+    let attn_out_b = ink_align16(n64 * q_dim.to_u64() * 4u64)
+    let proj_base = ink_max_u64(qkv_end, attn_out_b)
+
+    let qkv_in_at = ink_at(gr.attn_work_buf, 0)
+    let mix_sc_at = ink_at(gr.attn_work_buf, proj_base)
+    let q_off = proj_base
+    let k_off = q_off + attn_out_b
+    let v_off = k_off + ink_align16(n64 * kv_dim.to_u64() * 4u64)
+    let r_off = v_off + ink_align16(n64 * kv_dim.to_u64() * 4u64)
+    let sink_off = r_off + ink_align16(n64 * r_dim.to_u64() * 4u64)
+    let gate_off = sink_off + ink_align16(n64 * c.heads.to_u64() * 4u64)
+    let ktaps_off = gate_off + attn_out_b
+    let vtaps_off = ktaps_off + ink_align16(n64 * taps_dim.to_u64() * 4u64)
+
+    let cbase = slot.to_u64() * gr.conv_slot_bytes
+    let k_st = ink_at(gr.conv_state, cbase)
+    let v_st = ink_at(gr.conv_state, cbase + gr.conv_kv_bytes)
+    let ap_st = ink_at(gr.conv_state, cbase + gr.conv_kv_bytes * 2u64)
+    let fp_st = ink_at(gr.conv_state, cbase + gr.conv_kv_bytes * 2u64 + gr.conv_d_bytes)
+
+    // Stage 0 (loop passes 1..): compute 4 messages if not already overlapped with previous Stage 8.
+    if has_msg && !msgs_ready {
+        let bank_off = gr.bank_slot_start.to_u64() * stream_bytes
+        let bank_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, bank_off), gr.core_blocks, n, ne)?
+        gr.mixer.enc_mix(e, bank_blks, dummy, false, ly.loop_msg_query.at(gr.windows)?, ink_at(gr.msgs_buf, 0), n, ne, 4u32)?
+        if need_norm_store {
+            let dst_blk = ink_at(gr.blocks_pool, n_blocks.to_u64() * stream_bytes)
+            gr.mixer.enc_norm_store(e, cur_in, dst_blk, n, ne, INK_MIX_EPS)?
+        }
+        e.barrier()?
+    } else if need_norm_store {
+        // Runs concurrently with Stage 1's first dispatch (reads blocks[0..n_blocks-1] + cur_in, writes blocks[n_blocks]).
+        let dst_blk = ink_at(gr.blocks_pool, n_blocks.to_u64() * stream_bytes)
+        gr.mixer.enc_norm_store(e, cur_in, dst_blk, n, ne, INK_MIX_EPS)?
+    }
+
+    // Stage 1: Attention input mix + loop control + weighted RMSNorm.
+    let cur_blks = if n_blocks > 0u32 {
+        InkMixBlocks.block_major(ink_at(gr.blocks_pool, 0), n_blocks, n, ne)?
+    } else {
+        InkMixBlocks.empty(dummy)
+    }
+    let q_in = qkv_in_at
+    let k_in = qkv_in_at
+    let v_in = qkv_in_at
+    if p == 0u32 {
+        if is_swa {
+            let g0 = ly.attn_norm.at(gr.windows)?
+            gr.enc_rms_norm_w(e, cur_in, g0, g0, g0, qkv_in_at, n, 1u32, eps)?
+        } else {
+            let gq = ly.attn_q_inp_norm.at(gr.windows)?
+            let gk = ly.attn_k_inp_norm.at(gr.windows)?
+            let gv = ly.attn_v_inp_norm.at(gr.windows)?
+            k_in = ink_at(gr.attn_work_buf, stream_bytes)
+            v_in = ink_at(gr.attn_work_buf, stream_bytes * 2u64)
+            gr.enc_rms_norm_w(e, cur_in, gq, gq, gq, q_in, n, 1u32, eps)?
+            gr.enc_rms_norm_w(e, cur_in, gk, gk, gk, k_in, n, 1u32, eps)?
+            gr.enc_rms_norm_w(e, cur_in, gv, gv, gv, v_in, n, 1u32, eps)?
+        }
+    } else if !has_msg {
+        if is_swa {
+            gr.mixer.enc_mix_norm(
+                e, cur_blks, cur_in, true, ly.attn_res_query.at(gr.windows)?,
+                ly.attn_norm.at(gr.windows)?, 1u32, qkv_in_at, n, ne, 1u32, eps,
+            )?
+        } else {
+            gr.mixer.enc_mix_norm_qkv(
+                e, cur_blks, cur_in, true, ly.attn_res_query.at(gr.windows)?,
+                ly.attn_q_inp_norm.at(gr.windows)?, ly.attn_k_inp_norm.at(gr.windows)?, ly.attn_v_inp_norm.at(gr.windows)?,
+                qkv_in_at, n, ne, eps,
+            )?
+            k_in = ink_at(gr.attn_work_buf, stream_bytes)
+            v_in = ink_at(gr.attn_work_buf, stream_bytes * 2u64)
+        }
+    } else {
+        let cb = (p - c.core_start).to_u64() * 4u64
+        let gq = if is_swa { ly.attn_norm.at(gr.windows)? } else { ly.attn_q_inp_norm.at(gr.windows)? }
+        let gk = if is_swa { gq } else { ly.attn_k_inp_norm.at(gr.windows)? }
+        let gv = if is_swa { gq } else { ly.attn_v_inp_norm.at(gr.windows)? }
+        gr.mixer.enc_mix_ctrl_norm_qkv(
+            e, cur_blks, cur_in, true, is_swa, ly.attn_res_query.at(gr.windows)?,
+            ink_at(gr.msgs_buf, 0),
+            gr.ctrl_f16[cb], gr.ctrl_f16[cb + 1u64], gr.ctrl_f16[cb + 2u64],
+            gq, gk, gv, mix_sc_at, qkv_in_at, n, ne, c.gate_rank, eps,
+        )?
+        k_in = ink_at(gr.attn_work_buf, stream_bytes)
+        v_in = ink_at(gr.attn_work_buf, stream_bytes * 2u64)
+    }
+    e.barrier()?
+
+    // Stage 2+3 (overlapped): Wave 1 computes K/V (+ dynamic taps), then Wave 2 overlaps K/V short conv with Q/R/sink/gate.
+    let q_at = ink_at(gr.attn_work_buf, q_off)
+    let k_at = ink_at(gr.attn_work_buf, k_off)
+    let v_at = ink_at(gr.attn_work_buf, v_off)
+    let r_at = ink_at(gr.attn_work_buf, r_off)
+    let sink_at = ink_at(gr.attn_work_buf, sink_off)
+    let gate_at = ink_at(gr.attn_work_buf, gate_off)
+    let ktaps_at = ink_at(gr.attn_work_buf, ktaps_off)
+    let vtaps_at = ink_at(gr.attn_work_buf, vtaps_off)
+    gr.mat(e, ly.attn_k, k_in, k_at, n)?
+    gr.mat(e, ly.attn_v, v_in, v_at, n)?
+    if !is_swa {
+        gr.mat(e, ly.attn_k_conv_proj, k_in, ktaps_at, n)?
+        gr.mat(e, ly.attn_v_conv_proj, v_in, vtaps_at, n)?
+    }
+    e.barrier()?
+
+    gr.mixer.enc_conv_kv(
+        e,
+        k_at, ly.attn_k_conv.at(gr.windows)?, ktaps_at, k_st, k_at,
+        v_at, ly.attn_v_conv.at(gr.windows)?, vtaps_at, v_st, v_at,
+        n, kv_dim, if is_swa { 0u32 } else { c.kv_heads },
+    )?
+    gr.mat(e, ly.attn_q, q_in, q_at, n)?
+    gr.mat(e, ly.attn_rel, q_in, r_at, n)?
+    gr.mat(e, ly.attn_sink_proj, q_in, sink_at, n)?
+    gr.mat(e, ly.attn_gate, q_in, gate_at, n)?
+    e.barrier()?
+
+    // Stage 4: Attention (prep KV/QR + causal attention with rel bias + sink + sigmoid gate).
+    let acfg = if is_swa { gr.attn_cfg_swa } else { gr.attn_cfg_full }
+    let ainp = InkAttnInputs { q: q_at, k: k_at, v: v_at, r: r_at, sink: sink_at, gate: gate_at }
+    let aw = InkAttnWeights {
+        q_clip: ly.attn_q_clip.at(gr.windows)?,
+        rel_clip: ly.attn_rel_clip.at(gr.windows)?,
+        rel_bias: ly.attn_rel_bias.at(gr.windows)?,
+    }
+    let attn_out_at = ink_at(gr.attn_work_buf, 0)
+    let cache = gr.attn_caches[slot.to_u64()]
+    gr.attn_pipes.enc_forward(e, acfg, mut cache, gr.attn_scratch, ainp, aw, attn_out_at, n)?
+    gr.attn_caches[slot.to_u64()] = cache
+    e.barrier()?
+
+    // Stage 5: attn_output matmul + attention post-conv (+ residual add if p % bsz != 0).
+    let tmp_d_at = ink_at(gr.attn_work_buf, attn_out_b)
+    gr.mat(e, ly.attn_output, attn_out_at, tmp_d_at, n)?
+    e.barrier()?
+    if push_block {
+        gr.mixer.enc_conv(e, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, dummy, ap_st, ink_at(gr.cur, 0), n, ne, 0u32)?
+        n_blocks += 1u32
+    } else {
+        gr.mixer.enc_conv_add(e, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, ap_st, cur_in, ink_at(gr.cur, 0), n, ne)?
+    }
+    e.barrier()?
+
+    // Stage 6: FFN input mix + loop control + weighted RMSNorm -> gr.ffn_in.
+    let ffn_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, 0), n_blocks, n, ne)?
+    if !has_msg {
+        gr.mixer.enc_mix_norm(
+            e, ffn_blks, ink_at(gr.cur, 0), true, ly.ffn_res_query.at(gr.windows)?,
+            ly.ffn_norm.at(gr.windows)?, 1u32, ink_at(gr.ffn_in, 0), n, ne, 1u32, eps,
+        )?
+    } else {
+        let cb = (p - c.core_start).to_u64() * 4u64
+        let msg_ffn = ink_at(gr.msgs_buf, 3u64 * stream_bytes)
+        gr.mixer.enc_mix_ctrl_norm_ffn(
+            e, ffn_blks, ink_at(gr.cur, 0), true, ly.ffn_res_query.at(gr.windows)?,
+            msg_ffn, gr.ctrl_f16[cb + 3u64], ly.ffn_norm.at(gr.windows)?,
+            ink_at(gr.attn_work_buf, 0), ink_at(gr.ffn_in, 0), n, ne, c.gate_rank, eps,
+        )?
+    }
+    e.barrier()?
+
+    // Stage 7: Routed MoE (reads gr.ffn_in, writes reduced output back to gr.ffn_in).
+    let has_bias = ly.exp_probs_b.is_present()
+    let bias_at = if has_bias { ly.exp_probs_b.at(gr.windows)? } else { dummy }
+    let mw = InkMoeWeights {
+        router_buf: gr.windows[ly.ffn_gate_inp.win.to_u64()].buf,
+        router: ink_to_tref(ly.ffn_gate_inp),
+        bias: bias_at,
+        has_bias: has_bias,
+        gate_up_buf: gr.windows[ly.ffn_gate_up_exps.win.to_u64()].buf,
+        gate_up: ink_to_tref(ly.ffn_gate_up_exps),
+        down_buf: gr.windows[ly.ffn_down_exps.win.to_u64()].buf,
+        down: ink_to_tref(ly.ffn_down_exps),
+        n_experts: c.n_expert,
+        n_used: c.n_expert_used,
+        weight_scale: c.expert_weights_scale,
+        situ_beta: c.situ_beta,
+        situ_linear_beta: c.situ_linear_beta,
+    }
+    gr.moe.enc(e, mw, gr.moe_scratch, ink_at(gr.ffn_in, 0), ink_at(gr.ffn_in, 0), n)?
+    e.barrier()?
+
+    // Stage 8: FFN post-conv + residual add (overlapped with next visit's loop msg mix or pass-end bank copy).
+    let dst_cur = if pass == 0u32 && p + 1u32 == c.core_start { ink_at(gr.prelude, 0) } else { ink_at(gr.cur, 0) }
+    gr.mixer.enc_conv_add(e, ink_at(gr.ffn_in, 0), ly.ffn_post_conv.at(gr.windows)?, fp_st, ink_at(gr.cur, 0), dst_cur, n, ne)?
+
+    let next_msgs_ready = false
+    if has_msg && p + 1u32 < c.core_end {
+        let next_ly = gr.weights.layers[(p + 1u32).to_u64()]
+        let bank_off = gr.bank_slot_start.to_u64() * stream_bytes
+        let bank_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, bank_off), gr.core_blocks, n, ne)?
+        gr.mixer.enc_mix(e, bank_blks, dummy, false, next_ly.loop_msg_query.at(gr.windows)?, ink_at(gr.msgs_buf, 0), n, ne, 4u32)?
+        next_msgs_ready = true
+    } else if p + 1u32 == c.core_end && pass + 1u32 < c.n_passes && gr.core_blocks > 1u32 {
+        let n_copy_blocks = gr.core_blocks - 1u32
+        let src_off = (gr.pre_blocks + 1u32).to_u64() * stream_bytes
+        let dst_off = gr.bank_slot_start.to_u64() * stream_bytes
+        gr.enc_copy_f32(e, ink_at(gr.blocks_pool, src_off), ink_at(gr.blocks_pool, dst_off), n_copy_blocks * n * ne)?
+    }
+    e.barrier()?
+    next_msgs_ready
+}
+
+/// Encodes final depth mix + output_norm on the last `out_rows` rows of `[n, D]`,
+/// leaving normalized final hidden states in `gr.ffn_in[0..out_rows]`, then runs `output.weight` + argmax.
+priv fn InkGraph.enc_head_rows(
+    gr: InkGraph, e: Enc, n: u32, n_blocks: u32, out_rows: u32, need_logits: bool, logits_dst: At,
+) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let w = gr.weights
+    let ne = c.n_embd
+    let start_row = n - out_rows
+    let row_off = start_row.to_u64() * ne.to_u64() * 4u64
+    let tail_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, row_off), n_blocks, n, ne)?
+    let cur_tail = ink_at(gr.cur, row_off)
+    gr.mixer.enc_mix_norm(
+        e, tail_blks, cur_tail, true, w.output_res_query.at(gr.windows)?,
+        w.output_norm.at(gr.windows)?, 1u32, ink_at(gr.ffn_in, 0), out_rows, ne, 1u32, c.norm_eps,
+    )?
+    e.barrier()?
+
+    let ow = w.output
+    let out_buf = gr.windows[ow.win.to_u64()].buf
+    let out_tref = ink_to_tref(ow)
+    let vocab = c.n_vocab_unpadded
+    if out_rows == 1u32 && !need_logits && ow.ggml_type == 13u32 {
+        gr.mm.enc_head_greedy_r1(
+            e, out_buf, out_tref, ink_at(gr.ffn_in, 0),
+            ink_at(gr.head_part_vals, 0), ink_at(gr.head_part_ids, 0), ink_at(gr.argmax_buf, 0), vocab,
+        )?
+    } else {
+        let cap = if need_logits { c.final_logit_softcapping } else { 0.0f32 }
+        gr.mm.enc_head_argmax(
+            e, out_buf, out_tref, ink_at(gr.ffn_in, 0), logits_dst, ink_at(gr.argmax_buf, 0), out_rows, vocab, cap,
+        )?
+    }
+}
+
+/// Encodes visits `from..to` (plus initial `token_embd_norm` when `from == 0`, and optional head when `to == visits.len()`).
+priv fn InkGraph.enc_forward_range(
+    mut gr: InkGraph, e: Enc, n: u32, from: u64, to: u64, mut n_blocks: u32, need_head: bool, need_logits: bool,
+) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    if from == 0u64 {
+        let tn = gr.weights.token_embd_norm.at(gr.windows)?
+        gr.enc_rms_norm_w(e, ink_at(gr.cur, 0), tn, tn, tn, ink_at(gr.cur, 0), n, 1u32, c.norm_eps)?
+        e.barrier()?
+    }
+    let msgs_ready = false
+    for vi in from..to {
+        let (pass, p) = gr.visits[vi]
+        if pass > 0u32 && p == c.core_start {
+            // Bank block copy was already overlapped with Stage 8 of layer core_end - 1; norm bank_out now.
+            gr.enc_pass_transition_norm(e, n)?
+            n_blocks = gr.pre_blocks
+            msgs_ready = false
+        }
+        msgs_ready = gr.enc_visit(e, pass, p, n, mut n_blocks, msgs_ready)?
+    }
+    if to == gr.visits.len() && need_head {
+        gr.enc_head_rows(e, n, n_blocks, 1u32, need_logits, ink_at(gr.logits, 0))?
+    }
+}
+
+/// Encodes initial `token_embd_norm`, all `n_slots` visits (with pass transitions), and optional final head.
+priv fn InkGraph.enc_forward_all(
+    mut gr: InkGraph, e: Enc, n: u32, need_head: bool, need_logits: bool,
+) needs { GpuSys } fails { GpuError } {
+    let n_blocks: u32 = 0u32
+    gr.enc_forward_range(e, n, 0u64, gr.visits.len(), mut n_blocks, need_head, need_logits)?
+}
+
+/// Computes softcapped logits for the already-normalized final hidden row in `gr.ffn_in[0]` and returns best non-EOG.
+priv fn InkGraph.best_non_eog_from_final(gr: InkGraph, has_logits: bool) -> u32 needs { GpuSys } fails { GpuError } {
+    if !has_logits {
+        let c = gr.config
+        let ow = gr.weights.output
+        let e = gr.g.begin()?
+        gr.mm.enc_head(
+            e, gr.windows[ow.win.to_u64()].buf, ink_to_tref(ow),
+            ink_at(gr.ffn_in, 0), ink_at(gr.logits, 0), 1u32, c.n_vocab_unpadded, 0.0f32,
+        )?
+        e.submit()?
+        let _ = e.wait()?
+    }
+    let row = gr.logits_row()?
+    let best: u32 = 0u32
+    let best_v = f32.from_bits(0xFF80_0000u32)
+    for t in 0u64..row.len() {
+        let id = t.to_u32()
+        if !gr.eog.contains(id) && row[t] > best_v {
+            best = id
+            best_v = row[t]
+        }
+    }
+    best
+}
+
+/// Runs `tokens` through the graph in chunks of `chunk_size` (0 -> `gr.max_chunk`, up to 512),
+/// overlapping the next chunk's CPU embedding reads with the current chunk's GPU execution.
+/// Only the final chunk runs the output head (on its last row).
+/// When `need_logits` is true, writes softcapped `[n_vocab_unpadded]` logits to `gr.logits`;
+/// when false, uses the fused greedy Q5_K head without materializing logits.
+pub fn InkGraph.forward_chunked(
+    mut gr: InkGraph, tokens: [u32], chunk_size: u32, need_head: bool, need_logits: bool,
+) -> InkStepStats needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if tokens.is_empty() {
+        fail GpuError { message: "ink_graph: forward_chunked requires at least 1 token" }
+    }
+    gr.check_tokens(tokens)?
+    let cs = if chunk_size == 0u32 || chunk_size > gr.max_chunk { gr.max_chunk } else { chunk_size }
+    let t_start = std.perf.now_ns()
+    let total = tokens.len()
+    let gpu_ns: u64 = 0u64
+    let embed_ns: u64 = 0u64
+
+    let end0 = if cs.to_u64() < total { cs.to_u64() } else { total }
+    let te0 = std.perf.now_ns()
+    let cur_emb = gr.read_embed(tokens[0..end0])?
+    let te1 = std.perf.now_ns()
+    embed_ns += te1 - te0
+
+    let off: u64 = 0u64
+    while off < total {
+        let end = if off + cs.to_u64() < total { off + cs.to_u64() } else { total }
+        let n = (end - off).to_u32()
+        let is_last = end == total
+
+        gr.upload_cur(cur_emb)?
+        let split_cb = (n == 1u32) && (gr.visits.len() > gr.config.core_start.to_u64()) && is_last
+        if split_cb {
+            // Submit prelude (visits 0..core_start) immediately so GPU starts running while CPU encodes core + epilogue + head.
+            let split = gr.config.core_start.to_u64()
+            let n_blocks: u32 = 0u32
+            let e0 = gr.g.begin()?
+            gr.enc_forward_range(e0, 1u32, 0u64, split, mut n_blocks, false, false)?
+            e0.submit()?
+
+            let e1_opt: Option<Enc> = .None
+            let mid_res = try {
+                let e1 = gr.g.begin()?
+                gr.enc_forward_range(e1, 1u32, split, gr.visits.len(), mut n_blocks, need_head, need_logits)?
+                e1.submit()?
+                e1_opt = .Some(e1)
+            }
+            let sp0 = e0.wait()?
+            if mid_res is .Err(err) {
+                if e1_opt is .Some(e1) { let _ = try e1.wait() }
+                fail err
+            }
+            let .Some(e1) = e1_opt else { fail GpuError { message: "ink_graph: missing second decode command buffer" } }
+            let sp1 = e1.wait()?
+            gpu_ns += (sp0.end_ns - sp0.start_ns) + (sp1.end_ns - sp1.start_ns)
+
+            gr.pos += 1u32
+            gr.history_tokens.push(tokens[off])
+            off = end
+            continue
+        }
+
+        let e = gr.g.begin()?
+        gr.enc_forward_all(e, n, is_last && need_head, is_last && need_logits)?
+        e.submit()?
+
+        let next_emb: Vec<f32> = []
+        let prep_res: std.Result<(), GpuError> = .Ok(())
+        if !is_last {
+            let n_end = if end + cs.to_u64() < total { end + cs.to_u64() } else { total }
+            prep_res = try {
+                let p0 = std.perf.now_ns()
+                next_emb = gr.read_embed(tokens[end..n_end])?
+                let p1 = std.perf.now_ns()
+                embed_ns += p1 - p0
+            }
+        }
+
+        let span = e.wait()?
+        gpu_ns += span.end_ns - span.start_ns
+        prep_res?
+
+        gr.pos += n
+        for k in off..end { gr.history_tokens.push(tokens[k]) }
+        cur_emb = move next_emb
+        off = end
+    }
+
+    let t_end = std.perf.now_ns()
+    let tot_ns = t_end - t_start
+    let cpu_ns = if tot_ns > gpu_ns { tot_ns - gpu_ns } else { 0u64 }
+    let st = InkStepStats { gpu_ns: gpu_ns, embed_ns: embed_ns, cpu_ns: cpu_ns, total_ns: tot_ns }
+    gr.last_stats = st
+    st
+}
+
+priv fn ink_prefix_matches(tokens: [u32], prefix: [u32]) -> bool {
+    if prefix.is_empty() || tokens.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if tokens[i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// Processes a turn's prompt tokens, reusing the saved prompt-end checkpoint whenever `tokens`
+/// shares the exact saved prefix (and windowed caches haven't overwritten needed cells), or starting over otherwise.
+/// Saves a fresh checkpoint at the end of `tokens` and returns `(reused_tokens, computed_tokens, argmax)`.
+pub fn InkGraph.prefill_prompt(
+    mut gr: InkGraph, tokens: [u32], need_logits: bool, ignore_eos: bool,
+) -> (u32, u32, u32) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if tokens.is_empty() { fail GpuError { message: "ink_graph: prompt cannot be empty" } }
+    if tokens.len() > gr.ctx_len.to_u64() {
+        fail GpuError { message: "ink_graph: prompt length (${tokens.len()}) exceeds context limit (${gr.ctx_len})" }
+    }
+    let reused: u32 = 0u32
+    if gr.snap_valid && ink_prefix_matches(tokens, gr.snap_tokens) && gr.can_rollback_to_checkpoint() {
+        gr.rollback_to_checkpoint()?
+        reused = gr.snap_len
+    } else {
+        gr.reset()?
+    }
+    let rem = tokens.len() - reused.to_u64()
+    if rem == 0u64 {
+        let need_recompute = (need_logits && !gr.snap_has_logits)
+            || (ignore_eos && gr.eog.contains(gr.snap_argmax) && !gr.snap_has_logits)
+        if need_recompute {
+            gr.reset()?
+            let _ = gr.forward_chunked(tokens, gr.max_chunk, true, true)?
+            let am = gr.read_argmax()?
+            gr.save_checkpoint(true, am)?
+            let out_tok = if ignore_eos && gr.eog.contains(am) { gr.best_non_eog_from_final(true)? } else { am }
+            return (0u32, tokens.len().to_u32(), out_tok)
+        }
+        let am = gr.snap_argmax
+        let out_tok = if ignore_eos && gr.eog.contains(am) { gr.best_non_eog_from_final(true)? } else { am }
+        return (reused, 0u32, out_tok)
+    }
+    let _ = gr.forward_chunked(tokens[reused.to_u64()..tokens.len()], gr.max_chunk, true, need_logits)?
+    let am = gr.read_argmax()?
+    let have_logits = need_logits || gr.weights.output.ggml_type != 13u32
+    gr.save_checkpoint(have_logits, am)?
+    let out_tok = if ignore_eos && gr.eog.contains(am) { gr.best_non_eog_from_final(have_logits)? } else { am }
+    (reused, rem.to_u32(), out_tok)
+}
+
+/// Single-token greedy decode step (uses fast fused Q5_K greedy head without materializing logits).
+pub fn InkGraph.step_greedy(mut gr: InkGraph, token: u32, ignore_eos: bool) -> u32 needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let _ = gr.forward_chunked([token], 1u32, true, false)?
+    let am = gr.read_argmax()?
+    if ignore_eos && gr.eog.contains(am) {
+        let have_logits = gr.weights.output.ggml_type != 13u32
+        return gr.best_non_eog_from_final(have_logits)?
+    }
+    am
+}
+
+/// Single-token greedy decode step in a single command buffer (for A/B comparison with split-CB `step_greedy`).
+pub fn InkGraph.step_greedy_single_cb(mut gr: InkGraph, token: u32, ignore_eos: bool) -> u32 needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    gr.check_tokens([token])?
+    let t0 = std.perf.now_ns()
+    let emb = gr.read_embed([token])?
+    let t1 = std.perf.now_ns()
+    gr.upload_cur(emb)?
+    let e = gr.g.begin()?
+    gr.enc_forward_all(e, 1u32, true, false)?
+    e.submit()?
+    let sp = e.wait()?
+    let t2 = std.perf.now_ns()
+    let gpu_ns = sp.end_ns - sp.start_ns
+    let tot_ns = t2 - t0
+    gr.last_stats = InkStepStats {
+        gpu_ns: gpu_ns,
+        embed_ns: t1 - t0,
+        cpu_ns: if tot_ns > gpu_ns { tot_ns - gpu_ns } else { 0u64 },
+        total_ns: tot_ns,
+    }
+    gr.pos += 1u32
+    gr.history_tokens.push(token)
+    let am = gr.read_argmax()?
+    if ignore_eos && gr.eog.contains(am) {
+        let have_logits = gr.weights.output.ggml_type != 13u32
+        return gr.best_non_eog_from_final(have_logits)?
+    }
+    am
+}
+
+/// Single-token decode step computing full softcapped logits into `gr.logits` (for sampling).
+pub fn InkGraph.step_logits(mut gr: InkGraph, token: u32) -> u32 needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let _ = gr.forward_chunked([token], 1u32, true, true)?
+    gr.read_argmax()?
+}
+
+priv fn ink_read_f32_slice(b: Buf, off: u64, count: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.filled(count * 4u64, 0u8)
+    b.read(off, mut raw)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    for i in 0u64..count {
+        out.push(f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64)))
+    }
+    out
+}
+
+priv fn ink_read_u32_slice(b: Buf, off: u64, count: u64) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.filled(count * 4u64, 0u8)
+    b.read(off, mut raw)?
+    let out: Vec<u32> = Vec.with_capacity<u32>(count)
+    for i in 0u64..count {
+        out.push(std.bytes.load_u32_le(raw, i * 4u64))
+    }
+    out
+}
+
+/// Runs `tokens` (resetting state first) and dumps per-slot last-token `l<slot>`, `attn<slot>`, `ids<slot>`,
+/// and the last `min(max_logit_rows, final_chunk_len)` softcapped logit rows for visit-by-visit verification.
+pub fn InkGraph.forward_dump(
+    mut gr: InkGraph, tokens: [u32], max_logit_rows: u32,
+) -> InkDumpResult needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if tokens.is_empty() {
+        fail GpuError { message: "ink_graph: forward_dump requires at least 1 token" }
+    }
+    gr.reset()?
+    gr.check_tokens(tokens)?
+
+    let total = tokens.len()
+    let cs = gr.max_chunk.to_u64()
+    let last_start: u64 = if total <= cs { 0u64 } else { ((total - 1u64) / cs) * cs }
+    if last_start > 0u64 {
+        let _ = gr.forward_chunked(tokens[0..last_start], gr.max_chunk, false, false)?
+    }
+
+    let tail_toks = tokens[last_start..total]
+    let n = tail_toks.len().to_u32()
+    let n64 = n.to_u64()
+    let c = gr.config
+    let ne = c.n_embd
+    let ne64 = ne.to_u64()
+    let eps = c.norm_eps
+    let last_row = n64 - 1u64
+    let last_row_off = last_row * ne64 * 4u64
+    let stream_bytes = n64 * ne64 * 4u64
+    let q_dim = c.heads * c.key_dim
+    let kv_dim = c.kv_heads * c.key_dim
+    let r_dim = c.heads * c.n_relative
+    let taps_dim = c.kv_heads * 4u32
+    let qkv_end = ink_align16(3u64 * stream_bytes)
+    let attn_out_b = ink_align16(n64 * q_dim.to_u64() * 4u64)
+    let proj_base = ink_max_u64(qkv_end, attn_out_b)
+    let dummy = ink_at(gr.dummy_buf, 0)
+
+    let emb = gr.read_embed(tail_toks)?
+    gr.upload_cur(emb)?
+    let e0 = gr.g.begin()?
+    let tn = gr.weights.token_embd_norm.at(gr.windows)?
+    gr.enc_rms_norm_w(e0, ink_at(gr.cur, 0), tn, tn, tn, ink_at(gr.cur, 0), n, 1u32, eps)?
+    e0.submit()?
+    let _ = e0.wait()?
+
+    let n_slots = c.n_slots.to_u64()
+    let slot_l: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_slots)
+    let slot_attn: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_slots)
+    let slot_ids: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n_slots)
+    for _ in 0u64..n_slots {
+        slot_l.push([])
+        slot_attn.push([])
+        slot_ids.push([])
+    }
+
+    let n_blocks: u32 = 0u32
+    for vi in 0u64..gr.visits.len() {
+        let (pass, p) = gr.visits[vi]
+        let slot = ink_slot_for(c, pass, p)?
+        let ly = gr.weights.layers[p.to_u64()]
+        let is_swa = ly.is_swa
+        let has_msg = pass > 0u32
+        let push_block = (p % c.attn_res_block_size) == 0u32
+        let cur_in = if p == c.core_start { ink_at(gr.prelude, 0) } else { ink_at(gr.cur, 0) }
+        let cbase = slot.to_u64() * gr.conv_slot_bytes
+        let k_st = ink_at(gr.conv_state, cbase)
+        let v_st = ink_at(gr.conv_state, cbase + gr.conv_kv_bytes)
+        let ap_st = ink_at(gr.conv_state, cbase + gr.conv_kv_bytes * 2u64)
+        let fp_st = ink_at(gr.conv_state, cbase + gr.conv_kv_bytes * 2u64 + gr.conv_d_bytes)
+
+        // Part A: pass transition + stages 0..5 up through attention post-conv (without residual add).
+        let ea = gr.g.begin()?
+        if has_msg && p == c.core_start {
+            gr.enc_pass_transition(ea, n)?
+            n_blocks = gr.pre_blocks
+        }
+        if has_msg {
+            let bank_off = gr.bank_slot_start.to_u64() * stream_bytes
+            let bank_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, bank_off), gr.core_blocks, n, ne)?
+            gr.mixer.enc_mix(ea, bank_blks, dummy, false, ly.loop_msg_query.at(gr.windows)?, ink_at(gr.msgs_buf, 0), n, ne, 4u32)?
+            if push_block {
+                gr.mixer.enc_norm_store(ea, cur_in, ink_at(gr.blocks_pool, n_blocks.to_u64() * stream_bytes), n, ne, INK_MIX_EPS)?
+            }
+            ea.barrier()?
+        } else if push_block {
+            gr.mixer.enc_norm_store(ea, cur_in, ink_at(gr.blocks_pool, n_blocks.to_u64() * stream_bytes), n, ne, INK_MIX_EPS)?
+        }
+
+        let cur_blks = if n_blocks > 0u32 {
+            InkMixBlocks.block_major(ink_at(gr.blocks_pool, 0), n_blocks, n, ne)?
+        } else {
+            InkMixBlocks.empty(dummy)
+        }
+        let qkv_in_at = ink_at(gr.attn_work_buf, 0)
+        let mix_sc_at = ink_at(gr.attn_work_buf, proj_base)
+        let q_in = qkv_in_at
+        let k_in = qkv_in_at
+        let v_in = qkv_in_at
+        if p == 0u32 {
+            if is_swa {
+                let g0 = ly.attn_norm.at(gr.windows)?
+                gr.enc_rms_norm_w(ea, cur_in, g0, g0, g0, qkv_in_at, n, 1u32, eps)?
+            } else {
+                let gq = ly.attn_q_inp_norm.at(gr.windows)?
+                let gk = ly.attn_k_inp_norm.at(gr.windows)?
+                let gv = ly.attn_v_inp_norm.at(gr.windows)?
+                k_in = ink_at(gr.attn_work_buf, stream_bytes)
+                v_in = ink_at(gr.attn_work_buf, stream_bytes * 2u64)
+                gr.enc_rms_norm_w(ea, cur_in, gq, gq, gq, q_in, n, 1u32, eps)?
+                gr.enc_rms_norm_w(ea, cur_in, gk, gk, gk, k_in, n, 1u32, eps)?
+                gr.enc_rms_norm_w(ea, cur_in, gv, gv, gv, v_in, n, 1u32, eps)?
+            }
+        } else if !has_msg {
+            if is_swa {
+                gr.mixer.enc_mix_norm(ea, cur_blks, cur_in, true, ly.attn_res_query.at(gr.windows)?, ly.attn_norm.at(gr.windows)?, 1u32, qkv_in_at, n, ne, 1u32, eps)?
+            } else {
+                gr.mixer.enc_mix_norm_qkv(ea, cur_blks, cur_in, true, ly.attn_res_query.at(gr.windows)?, ly.attn_q_inp_norm.at(gr.windows)?, ly.attn_k_inp_norm.at(gr.windows)?, ly.attn_v_inp_norm.at(gr.windows)?, qkv_in_at, n, ne, eps)?
+                k_in = ink_at(gr.attn_work_buf, stream_bytes)
+                v_in = ink_at(gr.attn_work_buf, stream_bytes * 2u64)
+            }
+        } else {
+            let cb = (p - c.core_start).to_u64() * 4u64
+            let gq = if is_swa { ly.attn_norm.at(gr.windows)? } else { ly.attn_q_inp_norm.at(gr.windows)? }
+            let gk = if is_swa { gq } else { ly.attn_k_inp_norm.at(gr.windows)? }
+            let gv = if is_swa { gq } else { ly.attn_v_inp_norm.at(gr.windows)? }
+            gr.mixer.enc_mix_ctrl_norm_qkv(ea, cur_blks, cur_in, true, is_swa, ly.attn_res_query.at(gr.windows)?, ink_at(gr.msgs_buf, 0), gr.ctrl_f16[cb], gr.ctrl_f16[cb + 1u64], gr.ctrl_f16[cb + 2u64], gq, gk, gv, mix_sc_at, qkv_in_at, n, ne, c.gate_rank, eps)?
+            k_in = ink_at(gr.attn_work_buf, stream_bytes)
+            v_in = ink_at(gr.attn_work_buf, stream_bytes * 2u64)
+        }
+        ea.barrier()?
+
+        let q_off = proj_base
+        let k_off = q_off + attn_out_b
+        let v_off = k_off + ink_align16(n64 * kv_dim.to_u64() * 4u64)
+        let r_off = v_off + ink_align16(n64 * kv_dim.to_u64() * 4u64)
+        let sink_off = r_off + ink_align16(n64 * r_dim.to_u64() * 4u64)
+        let gate_off = sink_off + ink_align16(n64 * c.heads.to_u64() * 4u64)
+        let ktaps_off = gate_off + attn_out_b
+        let vtaps_off = ktaps_off + ink_align16(n64 * taps_dim.to_u64() * 4u64)
+        let q_at = ink_at(gr.attn_work_buf, q_off)
+        let k_at = ink_at(gr.attn_work_buf, k_off)
+        let v_at = ink_at(gr.attn_work_buf, v_off)
+        let r_at = ink_at(gr.attn_work_buf, r_off)
+        let sink_at = ink_at(gr.attn_work_buf, sink_off)
+        let gate_at = ink_at(gr.attn_work_buf, gate_off)
+        let ktaps_at = ink_at(gr.attn_work_buf, ktaps_off)
+        let vtaps_at = ink_at(gr.attn_work_buf, vtaps_off)
+        gr.mat(ea, ly.attn_q, q_in, q_at, n)?
+        gr.mat(ea, ly.attn_k, k_in, k_at, n)?
+        gr.mat(ea, ly.attn_v, v_in, v_at, n)?
+        gr.mat(ea, ly.attn_rel, q_in, r_at, n)?
+        gr.mat(ea, ly.attn_sink_proj, q_in, sink_at, n)?
+        gr.mat(ea, ly.attn_gate, q_in, gate_at, n)?
+        if !is_swa {
+            gr.mat(ea, ly.attn_k_conv_proj, k_in, ktaps_at, n)?
+            gr.mat(ea, ly.attn_v_conv_proj, v_in, vtaps_at, n)?
+        }
+        ea.barrier()?
+
+        gr.mixer.enc_conv_kv(ea, k_at, ly.attn_k_conv.at(gr.windows)?, ktaps_at, k_st, k_at, v_at, ly.attn_v_conv.at(gr.windows)?, vtaps_at, v_st, v_at, n, kv_dim, if is_swa { 0u32 } else { c.kv_heads })?
+        ea.barrier()?
+
+        let acfg = if is_swa { gr.attn_cfg_swa } else { gr.attn_cfg_full }
+        let ainp = InkAttnInputs { q: q_at, k: k_at, v: v_at, r: r_at, sink: sink_at, gate: gate_at }
+        let aw = InkAttnWeights { q_clip: ly.attn_q_clip.at(gr.windows)?, rel_clip: ly.attn_rel_clip.at(gr.windows)?, rel_bias: ly.attn_rel_bias.at(gr.windows)? }
+        let attn_out_at = ink_at(gr.attn_work_buf, 0)
+        let cache = gr.attn_caches[slot.to_u64()]
+        gr.attn_pipes.enc_forward(ea, acfg, mut cache, gr.attn_scratch, ainp, aw, attn_out_at, n)?
+        gr.attn_caches[slot.to_u64()] = cache
+        ea.barrier()?
+
+        let tmp_d_at = ink_at(gr.attn_work_buf, attn_out_b)
+        gr.mat(ea, ly.attn_output, attn_out_at, tmp_d_at, n)?
+        ea.barrier()?
+        gr.mixer.enc_conv(ea, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, dummy, ap_st, tmp_d_at, n, ne, 0u32)?
+        ea.submit()?
+        let _ = ea.wait()?
+
+        // Capture attn<slot> (last row after attn_post_conv, before residual add).
+        slot_attn[slot.to_u64()] = ink_read_f32_slice(gr.attn_work_buf, attn_out_b + last_row_off, ne64)?
+
+        if push_block {
+            gr.cur.copy_from(0, gr.attn_work_buf, attn_out_b, stream_bytes)?
+            n_blocks += 1u32
+        } else {
+            let a_all = ink_read_f32_slice(gr.attn_work_buf, attn_out_b, n64 * ne64)?
+            let c_all = ink_read_f32_slice(cur_in.buf, cur_in.off, n64 * ne64)?
+            for i in 0u64..(n64 * ne64) { c_all[i] = c_all[i] + a_all[i] }
+            gr.upload_cur(c_all)?
+        }
+
+        // Part B: FFN + MoE + FFN post-conv + residual add.
+        let eb = gr.g.begin()?
+        let ffn_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, 0), n_blocks, n, ne)?
+        if !has_msg {
+            gr.mixer.enc_mix_norm(eb, ffn_blks, ink_at(gr.cur, 0), true, ly.ffn_res_query.at(gr.windows)?, ly.ffn_norm.at(gr.windows)?, 1u32, ink_at(gr.ffn_in, 0), n, ne, 1u32, eps)?
+        } else {
+            let cb = (p - c.core_start).to_u64() * 4u64
+            let msg_ffn = ink_at(gr.msgs_buf, 3u64 * stream_bytes)
+            gr.mixer.enc_mix_ctrl_norm_ffn(eb, ffn_blks, ink_at(gr.cur, 0), true, ly.ffn_res_query.at(gr.windows)?, msg_ffn, gr.ctrl_f16[cb + 3u64], ly.ffn_norm.at(gr.windows)?, ink_at(gr.attn_work_buf, 0), ink_at(gr.ffn_in, 0), n, ne, c.gate_rank, eps)?
+        }
+        eb.barrier()?
+
+        let has_bias = ly.exp_probs_b.is_present()
+        let bias_at = if has_bias { ly.exp_probs_b.at(gr.windows)? } else { dummy }
+        let mw = InkMoeWeights {
+            router_buf: gr.windows[ly.ffn_gate_inp.win.to_u64()].buf,
+            router: ink_to_tref(ly.ffn_gate_inp),
+            bias: bias_at,
+            has_bias: has_bias,
+            gate_up_buf: gr.windows[ly.ffn_gate_up_exps.win.to_u64()].buf,
+            gate_up: ink_to_tref(ly.ffn_gate_up_exps),
+            down_buf: gr.windows[ly.ffn_down_exps.win.to_u64()].buf,
+            down: ink_to_tref(ly.ffn_down_exps),
+            n_experts: c.n_expert,
+            n_used: c.n_expert_used,
+            weight_scale: c.expert_weights_scale,
+            situ_beta: c.situ_beta,
+            situ_linear_beta: c.situ_linear_beta,
+        }
+        gr.moe.enc(eb, mw, gr.moe_scratch, ink_at(gr.ffn_in, 0), ink_at(gr.ffn_in, 0), n)?
+        eb.barrier()?
+        let dst_cur = if pass == 0u32 && p + 1u32 == c.core_start { ink_at(gr.prelude, 0) } else { ink_at(gr.cur, 0) }
+        gr.mixer.enc_conv_add(eb, ink_at(gr.ffn_in, 0), ly.ffn_post_conv.at(gr.windows)?, fp_st, ink_at(gr.cur, 0), dst_cur, n, ne)?
+        eb.submit()?
+        let _ = eb.wait()?
+
+        slot_ids[slot.to_u64()] = ink_read_u32_slice(gr.moe_scratch.ids, last_row * c.n_expert_used.to_u64() * 4u64, c.n_expert_used.to_u64())?
+        slot_l[slot.to_u64()] = ink_read_f32_slice(dst_cur.buf, dst_cur.off + last_row_off, ne64)?
+    }
+
+    // Final output mix + norm + softcapped head on the last `out_rows` rows.
+    let want_rows = if max_logit_rows == 0u32 { 1u32 } else { max_logit_rows }
+    let out_rows = if want_rows < n { want_rows } else { n }
+    let nv = c.n_vocab_unpadded.to_u64()
+    let logits_tmp = gr.g.buffer(out_rows.to_u64() * nv * 4u64)?
+    let head_res = try {
+        let eh = gr.g.begin()?
+        gr.enc_head_rows(eh, n, n_blocks, out_rows, true, ink_at(logits_tmp, 0))?
+        eh.submit()?
+        let _ = eh.wait()?
+        let lg = ink_read_f32_slice(logits_tmp, 0, out_rows.to_u64() * nv)?
+        gr.logits.copy_from(0, logits_tmp, (out_rows - 1u32).to_u64() * nv * 4u64, nv * 4u64)?
+        lg
+    }
+    logits_tmp.release()
+    let logits = head_res?
+
+    gr.pos += n
+    for k in last_start..total { gr.history_tokens.push(tokens[k]) }
+    InkDumpResult {
+        slot_l: slot_l,
+        slot_attn: slot_attn,
+        slot_ids: slot_ids,
+        logits: logits,
+        n_logit_rows: out_rows,
+    }
+}
+
+priv fn ink_submit_ns(e: Enc) -> u64 needs { GpuSys } fails { GpuError } {
+    e.submit()?
+    let sp = e.wait()?
+    sp.end_ns - sp.start_ns
+}
+
+/// Runs a single decode step (`n = 1`) with per-stage command buffers to measure GPU time per kernel category,
+/// plus CPU embedding and host overhead. Advances graph state identically to `InkGraph.step_greedy`.
+pub fn InkGraph.profile_step(mut gr: InkGraph, token: u32) -> (u32, InkProfileBreakdown) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    gr.check_tokens([token])?
+    let t0 = std.perf.now_ns()
+    let emb = gr.read_embed([token])?
+    let t1 = std.perf.now_ns()
+    gr.upload_cur(emb)?
+    let t2 = std.perf.now_ns()
+
+    let pb = InkProfileBreakdown {
+        emb_norm_ns: 0, mix_ctrl_ns: 0, attn_mm_ns: 0, conv_kv_ns: 0,
+        attn_kern_ns: 0, attn_out_ns: 0, conv_post_ns: 0, moe_ns: 0,
+        head_ns: 0, embed_ns: t1 - t0, cpu_ns: t2 - t1,
+    }
+    let c = gr.config
+    let ne = c.n_embd
+    let eps = c.norm_eps
+    let stream_bytes = ne.to_u64() * 4u64
+    let q_dim = c.heads * c.key_dim
+    let kv_dim = c.kv_heads * c.key_dim
+    let r_dim = c.heads * c.n_relative
+    let taps_dim = c.kv_heads * 4u32
+    let qkv_end = ink_align16(3u64 * stream_bytes)
+    let attn_out_b = ink_align16(q_dim.to_u64() * 4u64)
+    let proj_base = ink_max_u64(qkv_end, attn_out_b)
+    let dummy = ink_at(gr.dummy_buf, 0)
+
+    let en0 = gr.g.begin()?
+    let tn = gr.weights.token_embd_norm.at(gr.windows)?
+    gr.enc_rms_norm_w(en0, ink_at(gr.cur, 0), tn, tn, tn, ink_at(gr.cur, 0), 1u32, 1u32, eps)?
+    pb.emb_norm_ns += ink_submit_ns(en0)?
+
+    let n_blocks: u32 = 0u32
+    for vi in 0u64..gr.visits.len() {
+        let (pass, p) = gr.visits[vi]
+        let slot = ink_slot_for(c, pass, p)?
+        let ly = gr.weights.layers[p.to_u64()]
+        let is_swa = ly.is_swa
+        let has_msg = pass > 0u32
+        let push_block = (p % c.attn_res_block_size) == 0u32
+        let cur_in = if p == c.core_start { ink_at(gr.prelude, 0) } else { ink_at(gr.cur, 0) }
+        let cbase = slot.to_u64() * gr.conv_slot_bytes
+        let k_st = ink_at(gr.conv_state, cbase)
+        let v_st = ink_at(gr.conv_state, cbase + gr.conv_kv_bytes)
+        let ap_st = ink_at(gr.conv_state, cbase + gr.conv_kv_bytes * 2u64)
+        let fp_st = ink_at(gr.conv_state, cbase + gr.conv_kv_bytes * 2u64 + gr.conv_d_bytes)
+
+        // Mix + Control + Norm (attn)
+        let emix = gr.g.begin()?
+        if has_msg && p == c.core_start {
+            gr.enc_pass_transition(emix, 1u32)?
+            n_blocks = gr.pre_blocks
+        }
+        if has_msg {
+            let bank_off = gr.bank_slot_start.to_u64() * stream_bytes
+            let bank_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, bank_off), gr.core_blocks, 1u32, ne)?
+            gr.mixer.enc_mix(emix, bank_blks, dummy, false, ly.loop_msg_query.at(gr.windows)?, ink_at(gr.msgs_buf, 0), 1u32, ne, 4u32)?
+            if push_block {
+                gr.mixer.enc_norm_store(emix, cur_in, ink_at(gr.blocks_pool, n_blocks.to_u64() * stream_bytes), 1u32, ne, INK_MIX_EPS)?
+            }
+            emix.barrier()?
+        } else if push_block {
+            gr.mixer.enc_norm_store(emix, cur_in, ink_at(gr.blocks_pool, n_blocks.to_u64() * stream_bytes), 1u32, ne, INK_MIX_EPS)?
+        }
+
+        let cur_blks = if n_blocks > 0u32 {
+            InkMixBlocks.block_major(ink_at(gr.blocks_pool, 0), n_blocks, 1u32, ne)?
+        } else {
+            InkMixBlocks.empty(dummy)
+        }
+        let qkv_in_at = ink_at(gr.attn_work_buf, 0)
+        let mix_sc_at = ink_at(gr.attn_work_buf, proj_base)
+        let q_in = qkv_in_at
+        let k_in = qkv_in_at
+        let v_in = qkv_in_at
+        if p == 0u32 {
+            if is_swa {
+                let g0 = ly.attn_norm.at(gr.windows)?
+                gr.enc_rms_norm_w(emix, cur_in, g0, g0, g0, qkv_in_at, 1u32, 1u32, eps)?
+            } else {
+                let gq = ly.attn_q_inp_norm.at(gr.windows)?
+                let gk = ly.attn_k_inp_norm.at(gr.windows)?
+                let gv = ly.attn_v_inp_norm.at(gr.windows)?
+                k_in = ink_at(gr.attn_work_buf, stream_bytes)
+                v_in = ink_at(gr.attn_work_buf, stream_bytes * 2u64)
+                gr.enc_rms_norm_w(emix, cur_in, gq, gq, gq, q_in, 1u32, 1u32, eps)?
+                gr.enc_rms_norm_w(emix, cur_in, gk, gk, gk, k_in, 1u32, 1u32, eps)?
+                gr.enc_rms_norm_w(emix, cur_in, gv, gv, gv, v_in, 1u32, 1u32, eps)?
+            }
+        } else if !has_msg {
+            if is_swa {
+                gr.mixer.enc_mix_norm(emix, cur_blks, cur_in, true, ly.attn_res_query.at(gr.windows)?, ly.attn_norm.at(gr.windows)?, 1u32, qkv_in_at, 1u32, ne, 1u32, eps)?
+            } else {
+                gr.mixer.enc_mix_norm_qkv(emix, cur_blks, cur_in, true, ly.attn_res_query.at(gr.windows)?, ly.attn_q_inp_norm.at(gr.windows)?, ly.attn_k_inp_norm.at(gr.windows)?, ly.attn_v_inp_norm.at(gr.windows)?, qkv_in_at, 1u32, ne, eps)?
+                k_in = ink_at(gr.attn_work_buf, stream_bytes)
+                v_in = ink_at(gr.attn_work_buf, stream_bytes * 2u64)
+            }
+        } else {
+            let cb = (p - c.core_start).to_u64() * 4u64
+            let gq = if is_swa { ly.attn_norm.at(gr.windows)? } else { ly.attn_q_inp_norm.at(gr.windows)? }
+            let gk = if is_swa { gq } else { ly.attn_k_inp_norm.at(gr.windows)? }
+            let gv = if is_swa { gq } else { ly.attn_v_inp_norm.at(gr.windows)? }
+            gr.mixer.enc_mix_ctrl_norm_qkv(emix, cur_blks, cur_in, true, is_swa, ly.attn_res_query.at(gr.windows)?, ink_at(gr.msgs_buf, 0), gr.ctrl_f16[cb], gr.ctrl_f16[cb + 1u64], gr.ctrl_f16[cb + 2u64], gq, gk, gv, mix_sc_at, qkv_in_at, 1u32, ne, c.gate_rank, eps)?
+            k_in = ink_at(gr.attn_work_buf, stream_bytes)
+            v_in = ink_at(gr.attn_work_buf, stream_bytes * 2u64)
+        }
+        pb.mix_ctrl_ns += ink_submit_ns(emix)?
+
+        // Attention projections
+        let q_off = proj_base
+        let k_off = q_off + attn_out_b
+        let v_off = k_off + ink_align16(kv_dim.to_u64() * 4u64)
+        let r_off = v_off + ink_align16(kv_dim.to_u64() * 4u64)
+        let sink_off = r_off + ink_align16(r_dim.to_u64() * 4u64)
+        let gate_off = sink_off + ink_align16(c.heads.to_u64() * 4u64)
+        let ktaps_off = gate_off + attn_out_b
+        let vtaps_off = ktaps_off + ink_align16(taps_dim.to_u64() * 4u64)
+        let q_at = ink_at(gr.attn_work_buf, q_off)
+        let k_at = ink_at(gr.attn_work_buf, k_off)
+        let v_at = ink_at(gr.attn_work_buf, v_off)
+        let r_at = ink_at(gr.attn_work_buf, r_off)
+        let sink_at = ink_at(gr.attn_work_buf, sink_off)
+        let gate_at = ink_at(gr.attn_work_buf, gate_off)
+        let ktaps_at = ink_at(gr.attn_work_buf, ktaps_off)
+        let vtaps_at = ink_at(gr.attn_work_buf, vtaps_off)
+
+        let emm = gr.g.begin()?
+        gr.mat(emm, ly.attn_q, q_in, q_at, 1u32)?
+        gr.mat(emm, ly.attn_k, k_in, k_at, 1u32)?
+        gr.mat(emm, ly.attn_v, v_in, v_at, 1u32)?
+        gr.mat(emm, ly.attn_rel, q_in, r_at, 1u32)?
+        gr.mat(emm, ly.attn_sink_proj, q_in, sink_at, 1u32)?
+        gr.mat(emm, ly.attn_gate, q_in, gate_at, 1u32)?
+        if !is_swa {
+            gr.mat(emm, ly.attn_k_conv_proj, k_in, ktaps_at, 1u32)?
+            gr.mat(emm, ly.attn_v_conv_proj, v_in, vtaps_at, 1u32)?
+        }
+        pb.attn_mm_ns += ink_submit_ns(emm)?
+
+        // K & V conv
+        let eckv = gr.g.begin()?
+        gr.mixer.enc_conv_kv(eckv, k_at, ly.attn_k_conv.at(gr.windows)?, ktaps_at, k_st, k_at, v_at, ly.attn_v_conv.at(gr.windows)?, vtaps_at, v_st, v_at, 1u32, kv_dim, if is_swa { 0u32 } else { c.kv_heads })?
+        pb.conv_kv_ns += ink_submit_ns(eckv)?
+
+        // Attention kernel
+        let eatt = gr.g.begin()?
+        let acfg = if is_swa { gr.attn_cfg_swa } else { gr.attn_cfg_full }
+        let ainp = InkAttnInputs { q: q_at, k: k_at, v: v_at, r: r_at, sink: sink_at, gate: gate_at }
+        let aw = InkAttnWeights { q_clip: ly.attn_q_clip.at(gr.windows)?, rel_clip: ly.attn_rel_clip.at(gr.windows)?, rel_bias: ly.attn_rel_bias.at(gr.windows)? }
+        let attn_out_at = ink_at(gr.attn_work_buf, 0)
+        let cache = gr.attn_caches[slot.to_u64()]
+        gr.attn_pipes.enc_forward(eatt, acfg, mut cache, gr.attn_scratch, ainp, aw, attn_out_at, 1u32)?
+        gr.attn_caches[slot.to_u64()] = cache
+        pb.attn_kern_ns += ink_submit_ns(eatt)?
+
+        // attn_output matmul
+        let tmp_d_at = ink_at(gr.attn_work_buf, attn_out_b)
+        let eao = gr.g.begin()?
+        gr.mat(eao, ly.attn_output, attn_out_at, tmp_d_at, 1u32)?
+        pb.attn_out_ns += ink_submit_ns(eao)?
+
+        // attn post-conv (+ add)
+        let ecp1 = gr.g.begin()?
+        if push_block {
+            gr.mixer.enc_conv(ecp1, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, dummy, ap_st, ink_at(gr.cur, 0), 1u32, ne, 0u32)?
+            n_blocks += 1u32
+        } else {
+            gr.mixer.enc_conv_add(ecp1, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, ap_st, cur_in, ink_at(gr.cur, 0), 1u32, ne)?
+        }
+        pb.conv_post_ns += ink_submit_ns(ecp1)?
+
+        // FFN mix + ctrl + norm
+        let efmix = gr.g.begin()?
+        let ffn_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, 0), n_blocks, 1u32, ne)?
+        if !has_msg {
+            gr.mixer.enc_mix_norm(efmix, ffn_blks, ink_at(gr.cur, 0), true, ly.ffn_res_query.at(gr.windows)?, ly.ffn_norm.at(gr.windows)?, 1u32, ink_at(gr.ffn_in, 0), 1u32, ne, 1u32, eps)?
+        } else {
+            let cb = (p - c.core_start).to_u64() * 4u64
+            let msg_ffn = ink_at(gr.msgs_buf, 3u64 * stream_bytes)
+            gr.mixer.enc_mix_ctrl_norm_ffn(efmix, ffn_blks, ink_at(gr.cur, 0), true, ly.ffn_res_query.at(gr.windows)?, msg_ffn, gr.ctrl_f16[cb + 3u64], ly.ffn_norm.at(gr.windows)?, ink_at(gr.attn_work_buf, 0), ink_at(gr.ffn_in, 0), 1u32, ne, c.gate_rank, eps)?
+        }
+        pb.mix_ctrl_ns += ink_submit_ns(efmix)?
+
+        // MoE
+        let emoe = gr.g.begin()?
+        let has_bias = ly.exp_probs_b.is_present()
+        let bias_at = if has_bias { ly.exp_probs_b.at(gr.windows)? } else { dummy }
+        let mw = InkMoeWeights {
+            router_buf: gr.windows[ly.ffn_gate_inp.win.to_u64()].buf,
+            router: ink_to_tref(ly.ffn_gate_inp),
+            bias: bias_at,
+            has_bias: has_bias,
+            gate_up_buf: gr.windows[ly.ffn_gate_up_exps.win.to_u64()].buf,
+            gate_up: ink_to_tref(ly.ffn_gate_up_exps),
+            down_buf: gr.windows[ly.ffn_down_exps.win.to_u64()].buf,
+            down: ink_to_tref(ly.ffn_down_exps),
+            n_experts: c.n_expert,
+            n_used: c.n_expert_used,
+            weight_scale: c.expert_weights_scale,
+            situ_beta: c.situ_beta,
+            situ_linear_beta: c.situ_linear_beta,
+        }
+        gr.moe.enc(emoe, mw, gr.moe_scratch, ink_at(gr.ffn_in, 0), ink_at(gr.ffn_in, 0), 1u32)?
+        pb.moe_ns += ink_submit_ns(emoe)?
+
+        // FFN post-conv + add
+        let ecp2 = gr.g.begin()?
+        let dst_cur = if pass == 0u32 && p + 1u32 == c.core_start { ink_at(gr.prelude, 0) } else { ink_at(gr.cur, 0) }
+        gr.mixer.enc_conv_add(ecp2, ink_at(gr.ffn_in, 0), ly.ffn_post_conv.at(gr.windows)?, fp_st, ink_at(gr.cur, 0), dst_cur, 1u32, ne)?
+        pb.conv_post_ns += ink_submit_ns(ecp2)?
+    }
+
+    // Final mix + norm
+    let efm = gr.g.begin()?
+    let tail_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, 0), n_blocks, 1u32, ne)?
+    gr.mixer.enc_mix_norm(efm, tail_blks, ink_at(gr.cur, 0), true, gr.weights.output_res_query.at(gr.windows)?, gr.weights.output_norm.at(gr.windows)?, 1u32, ink_at(gr.ffn_in, 0), 1u32, ne, 1u32, eps)?
+    pb.mix_ctrl_ns += ink_submit_ns(efm)?
+
+    // Final output head (greedy Q5_K or fallback)
+    let ehd = gr.g.begin()?
+    let ow = gr.weights.output
+    let out_buf = gr.windows[ow.win.to_u64()].buf
+    let out_tref = ink_to_tref(ow)
+    let vocab = c.n_vocab_unpadded
+    if ow.ggml_type == 13u32 {
+        gr.mm.enc_head_greedy_r1(ehd, out_buf, out_tref, ink_at(gr.ffn_in, 0), ink_at(gr.head_part_vals, 0), ink_at(gr.head_part_ids, 0), ink_at(gr.argmax_buf, 0), vocab)?
+    } else {
+        gr.mm.enc_head_argmax(ehd, out_buf, out_tref, ink_at(gr.ffn_in, 0), ink_at(gr.logits, 0), ink_at(gr.argmax_buf, 0), 1u32, vocab, 0.0f32)?
+    }
+    pb.head_ns += ink_submit_ns(ehd)?
+
+    let am = gr.read_argmax()?
+    gr.pos += 1u32
+    gr.history_tokens.push(token)
+    (am, pb)
+}

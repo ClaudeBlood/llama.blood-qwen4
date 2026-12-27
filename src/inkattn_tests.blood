@@ -1,0 +1,1211 @@
+/// Tests for Inkling 2 attention (`ink_attn.metal` and `enc_inkattn.blood`).
+namespace bcpp
+
+priv fn ink_upload_bytes(g: Gpu, raw: [u8]) -> Buf needs { GpuSys } fails { GpuError } {
+    let b = g.buffer(raw.len())?
+    b.write(0, raw)?
+    b
+}
+
+priv fn ink_upload_f32(g: Gpu, vals: [f32]) -> Buf needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(vals.len() * 4)
+    for v in vals { raw.push_u32_le(v.to_bits()) }
+    ink_upload_bytes(g, raw)?
+}
+
+priv fn ink_download_f32(b: Buf, count: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.filled(count * 4, 0u8)
+    b.read(0, mut raw)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    for i in 0u64..count {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)))
+    }
+    out
+}
+
+priv fn ink_download_f16_as_f32(b: Buf, count: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.filled(count * 2, 0u8)
+    b.read(0, mut raw)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    for i in 0u64..count {
+        out.push(std.f16.from_bits(std.bytes.load_u16_le(raw, i * 2)).to_f32())
+    }
+    out
+}
+
+priv fn ink_rel_err_l2(got: [f32], want: [f32]) -> f64 {
+    assert got.len() == want.len()
+    let diff2: f64 = 0.0
+    let ref2: f64 = 0.0
+    for i in 0u64..got.len() {
+        let d = got[i].to_f64() - want[i].to_f64()
+        let w = want[i].to_f64()
+        diff2 += d * d
+        ref2 += w * w
+    }
+    if ref2 == 0.0 { std.f64.sqrt(diff2) } else { std.f64.sqrt(diff2 / ref2) }
+}
+
+test "ink prepare clips q/r/k, applies tau, norms v, stores f16, grows and rolls back" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            let cfg = InkAttnConfig.inkling2_mini()
+            cfg.validate()?
+            let g = Gpu.open()?
+            let pipes = InkAttnPipes.open(g, cfg)?
+
+            // 1. Test full layer at pos0 = 8190 with 4 rows -> positions 8190, 8191 (tau=1), 8192, 8193 (tau>1)
+            let rows: u32 = 4
+            let pos0: u32 = 8190
+            let q_vec: Vec<f32> = Vec.with_capacity<f32>(rows.to_u64() * 24 * 128)
+            let r_vec: Vec<f32> = Vec.with_capacity<f32>(rows.to_u64() * 24 * 16)
+            let k_vec: Vec<f32> = Vec.with_capacity<f32>(rows.to_u64() * 8 * 128)
+            let v_vec: Vec<f32> = Vec.with_capacity<f32>(rows.to_u64() * 8 * 128)
+            let qc_vec: Vec<f32> = Vec.with_capacity<f32>(24 * 128)
+            let rc_vec: Vec<f32> = Vec.with_capacity<f32>(24 * 16)
+
+            for i in 0u64..(24u64 * 128) { qc_vec.push(0.5f32 + ((i % 13).to_f32() * 0.1f32)) }
+            for i in 0u64..(24u64 * 16) { rc_vec.push(0.6f32 + ((i % 7).to_f32() * 0.15f32)) }
+            for row in 0u64..rows.to_u64() {
+                for h in 0u64..24u64 {
+                    // Alternate huge (clipped) and small (unclipped) heads
+                    let amp: f32 = if h % 2 == 0 { 4.0f32 } else { 0.3f32 }
+                    for d in 0u64..128u64 {
+                        q_vec.push(amp * ((((row * 31 + h * 17 + d) % 23).to_f32() - 11.0f32) * 0.25f32))
+                    }
+                    for d in 0u64..16u64 {
+                        r_vec.push(amp * ((((row * 19 + h * 11 + d) % 17).to_f32() - 8.0f32) * 0.35f32))
+                    }
+                }
+                for kv in 0u64..8u64 {
+                    let amp: f32 = if kv % 2 == 0 { 5.0f32 } else { 0.4f32 }
+                    for d in 0u64..128u64 {
+                        k_vec.push(amp * ((((row * 29 + kv * 13 + d) % 19).to_f32() - 9.0f32) * 0.3f32))
+                        v_vec.push((((row * 37 + kv * 7 + d) % 29).to_f32() - 14.0f32) * 0.2f32)
+                    }
+                }
+            }
+
+            let q_b = ink_upload_f32(g, q_vec)?
+            let r_b = ink_upload_f32(g, r_vec)?
+            let k_b = ink_upload_f32(g, k_vec)?
+            let v_b = ink_upload_f32(g, v_vec)?
+            let qc_b = ink_upload_f32(g, qc_vec)?
+            let rc_b = ink_upload_f32(g, rc_vec)?
+            let dummy = g.buffer(64)?
+
+            let cache = InkAttnCache.alloc(g, cfg, true, 8200u32)?
+            cache.len = pos0
+            let sc = InkAttnScratch.alloc(g, cfg, 16u32)?
+            let inp = InkAttnInputs {
+                q: At { buf: q_b, off: 0 },
+                k: At { buf: k_b, off: 0 },
+                v: At { buf: v_b, off: 0 },
+                r: At { buf: r_b, off: 0 },
+                sink: At { buf: dummy, off: 0 },
+                gate: At { buf: dummy, off: 0 },
+            }
+            let w = InkAttnWeights {
+                q_clip: At { buf: qc_b, off: 0 },
+                rel_clip: At { buf: rc_b, off: 0 },
+                rel_bias: At { buf: dummy, off: 0 },
+            }
+
+            let e = g.begin()?
+            pipes.enc_prepare(e, cfg, cache, sc, inp, w, rows)?
+            e.submit()?
+            let _sp = e.wait()?
+            cache.len = pos0 + rows
+
+            // CPU f64 reference for q_ready, r_ready, k_cache, v_cache
+            let want_q: Vec<f32> = Vec.with_capacity<f32>(q_vec.len())
+            let want_r: Vec<f32> = Vec.with_capacity<f32>(r_vec.len())
+            for row in 0u64..rows.to_u64() {
+                let pos = pos0.to_u64() + row
+                let ratio = (pos + 1).to_f64() / cfg.log_scale_floor.to_f64()
+                let tau = if ratio > 1.0 { 1.0 + cfg.log_scale_alpha.to_f64() * std.f64.ln(ratio) } else { 1.0 }
+                for h in 0u64..24u64 {
+                    let sq: f64 = 0.0
+                    for d in 0u64..128u64 {
+                        let x = q_vec[(row * 24 + h) * 128 + d].to_f64() * qc_vec[h * 128 + d].to_f64()
+                        sq += x * x
+                    }
+                    let n = std.f64.sqrt(sq)
+                    let s = (if n > cfg.qk_clip.to_f64() { cfg.qk_clip.to_f64() / n } else { 1.0 }) * tau
+                    for d in 0u64..128u64 {
+                        let x = q_vec[(row * 24 + h) * 128 + d].to_f64() * qc_vec[h * 128 + d].to_f64()
+                        want_q.push((x * s).to_f32())
+                    }
+                    let rsq: f64 = 0.0
+                    for d in 0u64..16u64 {
+                        let x = r_vec[(row * 24 + h) * 16 + d].to_f64() * rc_vec[h * 16 + d].to_f64()
+                        rsq += x * x
+                    }
+                    let rn = std.f64.sqrt(rsq)
+                    let rs = (if rn > cfg.rel_clip.to_f64() { cfg.rel_clip.to_f64() / rn } else { 1.0 }) * tau
+                    for d in 0u64..16u64 {
+                        let x = r_vec[(row * 24 + h) * 16 + d].to_f64() * rc_vec[h * 16 + d].to_f64()
+                        want_r.push((x * rs).to_f32())
+                    }
+                }
+            }
+
+            let got_q = ink_download_f32(sc.q_ready, want_q.len())?
+            let got_r = ink_download_f32(sc.r_ready, want_r.len())?
+            assert ink_rel_err_l2(got_q, want_q) < 0.00001
+            assert ink_rel_err_l2(got_r, want_r) < 0.00001
+
+            // Grow full cache from 8200 -> 8256 and check K and V survived at positions 8190..8193!
+            cache.grow(g, cfg, 8256u32)?
+            assert cache.cap == 8256
+            let all_k = ink_download_f16_as_f32(cache.k_cache, 8u64 * 8256 * 128)?
+            let all_v = ink_download_f16_as_f32(cache.v_cache, 8u64 * 8256 * 128)?
+            let got_k: Vec<f32> = Vec.with_capacity<f32>(k_vec.len())
+            let got_v: Vec<f32> = Vec.with_capacity<f32>(v_vec.len())
+            let want_k: Vec<f32> = Vec.with_capacity<f32>(k_vec.len())
+            let want_v: Vec<f32> = Vec.with_capacity<f32>(v_vec.len())
+            for row in 0u64..rows.to_u64() {
+                let pos = pos0.to_u64() + row
+                for kv in 0u64..8u64 {
+                    let ksq: f64 = 0.0
+                    let vsq: f64 = 0.0
+                    for d in 0u64..128u64 {
+                        let kvx = k_vec[(row * 8 + kv) * 128 + d].to_f64()
+                        let vvx = v_vec[(row * 8 + kv) * 128 + d].to_f64()
+                        ksq += kvx * kvx
+                        vsq += vvx * vvx
+                    }
+                    let kn = std.f64.sqrt(ksq)
+                    let ks = if kn > cfg.qk_clip.to_f64() { cfg.qk_clip.to_f64() / kn } else { 1.0 }
+                    let vinv = 1.0 / std.f64.sqrt(vsq / 128.0 + cfg.eps.to_f64())
+                    for d in 0u64..128u64 {
+                        let c_idx = (kv * 8256 + pos) * 128 + d
+                        got_k.push(all_k[c_idx])
+                        got_v.push(all_v[c_idx])
+                        want_k.push((k_vec[(row * 8 + kv) * 128 + d].to_f64() * ks).to_f32())
+                        want_v.push((v_vec[(row * 8 + kv) * 128 + d].to_f64() * vinv).to_f32())
+                    }
+                }
+            }
+            assert ink_rel_err_l2(got_k, want_k) < 0.001
+            assert ink_rel_err_l2(got_v, want_v) < 0.001
+
+            // 2. Test windowed ring rollback boundary
+            let ring = InkAttnCache.alloc(g, cfg, false, 1056u32)?
+            ring.len = 1100
+            ring.oldest_valid = 44 // 1100 - 1056
+            ring.rollback(33u32)? // new_len = 1067, need_oldest = 44 >= 44 -> OK
+            assert ring.len == 1067
+            assert (try { ring.rollback(1u32)?; false } catch { GpuError { .. } => true })
+            ring.release()
+
+            cache.release()
+            sc.release()
+            dummy.release()
+            q_b.release()
+            r_b.release()
+            k_b.release()
+            v_b.release()
+            qc_b.release()
+            rc_b.release()
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("GpuError: ${message}")
+                assert false
+            }
+        }
+    }
+}
+
+priv fn ink_read_f32_attn(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(raw.len() / 4)
+    for i in 0u64..(raw.len() / 4) {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)))
+    }
+    out
+}
+
+priv fn ink_read_u32_one(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    assert raw.len() >= 4
+    std.bytes.load_u32_le(raw, 0)
+}
+
+priv fn ink_check_decode_sheet(name: str, first_row: u32, n_eval: u32, use_tab: bool) -> f64 needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError, std.sys.IoError } {
+    let dir = "tests/inkling/vec/${name}"
+    let full = ink_read_u32_one("${dir}/full.u32")? != 0u32
+    let cfg = InkAttnConfig.inkling2_mini()
+    let g = Gpu.open()?
+    let pipes = InkAttnPipes.open(g, cfg)?
+
+    let total_kv = first_row + n_eval
+    let cache = if full {
+        InkAttnCache.alloc(g, cfg, true, total_kv + 16)?
+    } else {
+        InkAttnCache.alloc_windowed(g, cfg, INK_MAX_CHUNK)?
+    }
+    let sc = InkAttnScratch.alloc(g, cfg, 16u32)?
+
+    let q_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/q.f32")?)?
+    let k_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/k.f32")?)?
+    let v_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/v.f32")?)?
+    let r_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/r.f32")?)?
+    let sink_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/sink.f32")?)?
+    let gate_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/gate.f32")?)?
+    let qc_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/q_clip.f32")?)?
+    let rc_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/rel_clip.f32")?)?
+    let rb_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/rel_bias.f32")?)?
+    let out_b = g.buffer(n_eval.to_u64() * 3072 * 4)?
+
+    let w = InkAttnWeights {
+        q_clip: At { buf: qc_b, off: 0 },
+        rel_clip: At { buf: rc_b, off: 0 },
+        rel_bias: At { buf: rb_b, off: 0 },
+    }
+
+    // Pre-fill KV cache for positions 0..first_row in chunks of up to 512
+    let kv_row_bytes: u64 = 1024 * 4
+    let filled: u32 = 0
+    while filled < first_row {
+        let rem = first_row - filled
+        let chunk = if rem > INK_MAX_CHUNK { INK_MAX_CHUNK } else { rem }
+        let e0 = g.begin()?
+        pipes.enc_fill_kv(
+            e0, cfg, mut cache,
+            At { buf: k_b, off: filled.to_u64() * kv_row_bytes },
+            At { buf: v_b, off: filled.to_u64() * kv_row_bytes },
+            chunk,
+        )?
+        e0.submit()?
+        let _s0 = e0.wait()?
+        filled += chunk
+    }
+    assert cache.len == first_row
+
+    // Ask 1 row at a time for the n_eval rows
+    let q_row_bytes: u64 = 3072 * 4
+    let r_row_bytes: u64 = 384 * 4
+    let sink_row_bytes: u64 = 24 * 4
+    for row in 0u32..n_eval {
+        let kv_row = first_row + row
+        let inp = InkAttnInputs {
+            q: At { buf: q_b, off: row.to_u64() * q_row_bytes },
+            k: At { buf: k_b, off: kv_row.to_u64() * kv_row_bytes },
+            v: At { buf: v_b, off: kv_row.to_u64() * kv_row_bytes },
+            r: At { buf: r_b, off: row.to_u64() * r_row_bytes },
+            sink: At { buf: sink_b, off: row.to_u64() * sink_row_bytes },
+            gate: At { buf: gate_b, off: row.to_u64() * q_row_bytes },
+        }
+        let e1 = g.begin()?
+        pipes.enc_decode_step_mode(e1, cfg, mut cache, sc, inp, w, At { buf: out_b, off: row.to_u64() * q_row_bytes }, use_tab)?
+        e1.submit()?
+        let _s1 = e1.wait()?
+    }
+    assert cache.len == total_kv
+
+    let want = ink_read_f32_attn("${dir}/y.f32")?
+    let got = ink_download_f32(out_b, want.len())?
+    let err = ink_rel_err_l2(got, want)
+    assert err <= 0.002
+
+    out_b.release()
+    q_b.release()
+    k_b.release()
+    v_b.release()
+    r_b.release()
+    sink_b.release()
+    gate_b.release()
+    qc_b.release()
+    rc_b.release()
+    rb_b.release()
+    sc.release()
+    cache.release()
+    err
+}
+
+test "ink decode matches all 7 sheets (both in-loop and table bias)" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            let short_names = [
+                "attn_short_slot0_1",
+                "attn_short_slot4_1",
+                "attn_short_slot5_1",
+                "attn_short_slot24_1",
+                "attn_short_slot29_1",
+            ]
+            for name in short_names {
+                let _e_loop = ink_check_decode_sheet(name, 0u32, 10u32, false)?
+                let _e_tab  = ink_check_decode_sheet(name, 0u32, 10u32, true)?
+            }
+            let _el0 = ink_check_decode_sheet("attn_long_slot0", 1092u32, 8u32, false)?
+            let _et0 = ink_check_decode_sheet("attn_long_slot0", 1092u32, 8u32, true)?
+            let _el5 = ink_check_decode_sheet("attn_long_slot5", 1092u32, 8u32, false)?
+            let _et5 = ink_check_decode_sheet("attn_long_slot5", 1092u32, 8u32, true)?
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("GpuError: ${message}")
+                assert false
+            }
+            _ => ?
+        }
+    }
+}
+
+priv fn ink_check_prefill_sheet(name: str, first_row: u32, n_eval: u32, ring_cap_override: u32) -> f64 needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError, std.sys.IoError } {
+    let dir = "tests/inkling/vec/${name}"
+    let full = ink_read_u32_one("${dir}/full.u32")? != 0u32
+    let cfg = InkAttnConfig.inkling2_mini()
+    let g = Gpu.open()?
+    let pipes = InkAttnPipes.open(g, cfg)?
+
+    let total_kv = first_row + n_eval
+    let cache = if full {
+        InkAttnCache.alloc(g, cfg, true, total_kv + 16)?
+    } else if ring_cap_override > 0 {
+        InkAttnCache.alloc(g, cfg, false, ring_cap_override)?
+    } else {
+        InkAttnCache.alloc_windowed(g, cfg, INK_MAX_CHUNK)?
+    }
+    let sc = InkAttnScratch.alloc(g, cfg, INK_MAX_CHUNK)?
+
+    let q_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/q.f32")?)?
+    let k_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/k.f32")?)?
+    let v_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/v.f32")?)?
+    let r_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/r.f32")?)?
+    let sink_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/sink.f32")?)?
+    let gate_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/gate.f32")?)?
+    let qc_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/q_clip.f32")?)?
+    let rc_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/rel_clip.f32")?)?
+    let rb_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/rel_bias.f32")?)?
+    let out_b = g.buffer(n_eval.to_u64() * 3072 * 4)?
+
+    let w = InkAttnWeights {
+        q_clip: At { buf: qc_b, off: 0 },
+        rel_clip: At { buf: rc_b, off: 0 },
+        rel_bias: At { buf: rb_b, off: 0 },
+    }
+
+    let kv_row_bytes: u64 = 1024 * 4
+    let filled: u32 = 0
+    while filled < first_row {
+        let rem = first_row - filled
+        let max_step = if full { INK_MAX_CHUNK } else { cache.cap - cfg.window + 1 }
+        let limit = if max_step > INK_MAX_CHUNK { INK_MAX_CHUNK } else { max_step }
+        let chunk = if rem > limit { limit } else { rem }
+        let e0 = g.begin()?
+        pipes.enc_fill_kv(
+            e0, cfg, mut cache,
+            At { buf: k_b, off: filled.to_u64() * kv_row_bytes },
+            At { buf: v_b, off: filled.to_u64() * kv_row_bytes },
+            chunk,
+        )?
+        e0.submit()?
+        let _s0 = e0.wait()?
+        filled += chunk
+    }
+    assert cache.len == first_row
+
+    let inp = InkAttnInputs {
+        q: At { buf: q_b, off: 0 },
+        k: At { buf: k_b, off: first_row.to_u64() * kv_row_bytes },
+        v: At { buf: v_b, off: first_row.to_u64() * kv_row_bytes },
+        r: At { buf: r_b, off: 0 },
+        sink: At { buf: sink_b, off: 0 },
+        gate: At { buf: gate_b, off: 0 },
+    }
+    let e1 = g.begin()?
+    pipes.enc_forward(e1, cfg, mut cache, sc, inp, w, At { buf: out_b, off: 0 }, n_eval)?
+    e1.submit()?
+    let _s1 = e1.wait()?
+    assert cache.len == total_kv
+
+    let want = ink_read_f32_attn("${dir}/y.f32")?
+    let got = ink_download_f32(out_b, want.len())?
+    let err = ink_rel_err_l2(got, want)
+    assert err <= 0.002
+
+    out_b.release()
+    q_b.release()
+    k_b.release()
+    v_b.release()
+    r_b.release()
+    sink_b.release()
+    gate_b.release()
+    qc_b.release()
+    rc_b.release()
+    rb_b.release()
+    sc.release()
+    cache.release()
+    err
+}
+
+test "ink prefill matches all 7 sheets (including ring wrap around cap)" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            let short_names = [
+                "attn_short_slot0_1",
+                "attn_short_slot4_1",
+                "attn_short_slot5_1",
+                "attn_short_slot24_1",
+                "attn_short_slot29_1",
+            ]
+            for name in short_names {
+                let _e = ink_check_prefill_sheet(name, 0u32, 10u32, 0u32)?
+            }
+            // Standard 1536 ring for windowed long sheet
+            let _e0 = ink_check_prefill_sheet("attn_long_slot0", 1092u32, 8u32, 0u32)?
+            // Tight ring (cap = 1040, non-multiple-of-64!) forces ring wrap right inside the 1100-cell prefill!
+            let _e0w = ink_check_prefill_sheet("attn_long_slot0", 1092u32, 8u32, 1040u32)?
+            // Full long sheet (exercises both dist >= 1024 far tiles and dist < 1024 near tiles!)
+            let _e5 = ink_check_prefill_sheet("attn_long_slot5", 1092u32, 8u32, 0u32)?
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("GpuError: ${message}")
+                assert false
+            }
+            _ => ?
+        }
+    }
+}
+
+priv fn ink_fill_const_f32(g: Gpu, count: u64, val: f32) -> Buf needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(count * 4)
+    let bits = val.to_bits()
+    for _i in 0u64..count { raw.push_u32_le(bits) }
+    ink_upload_bytes(g, raw)?
+}
+
+test "ink ring rollback up to 64 tokens succeeds when intact and fails when overwritten" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            let dir = "tests/inkling/vec/attn_long_slot0"
+            let cfg = InkAttnConfig.inkling2_mini()
+            let g = Gpu.open()?
+            let pipes = InkAttnPipes.open(g, cfg)?
+            let sc = InkAttnScratch.alloc(g, cfg, 64u32)?
+
+            let q_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/q.f32")?)?
+            let k_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/k.f32")?)?
+            let v_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/v.f32")?)?
+            let r_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/r.f32")?)?
+            let sink_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/sink.f32")?)?
+            let gate_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/gate.f32")?)?
+            let qc_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/q_clip.f32")?)?
+            let rc_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/rel_clip.f32")?)?
+            let rb_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/rel_bias.f32")?)?
+            let junk_k = ink_fill_const_f32(g, 64u64 * 1024, 17.5f32)?
+            let junk_v = ink_fill_const_f32(g, 64u64 * 1024, -13.25f32)?
+            let out_b = g.buffer(8u64 * 3072 * 4)?
+            let want = ink_read_f32_attn("${dir}/y.f32")?
+
+            let w = InkAttnWeights {
+                q_clip: At { buf: qc_b, off: 0 },
+                rel_clip: At { buf: rc_b, off: 0 },
+                rel_bias: At { buf: rb_b, off: 0 },
+            }
+
+            // Use a ring of cap = 1090 (forces wrap before 1092, with just enough room for 64-token rollback!)
+            let cache = InkAttnCache.alloc(g, cfg, false, 1090u32)?
+            let kv_row_bytes: u64 = 1024 * 4
+            let filled: u32 = 0
+            while filled < 1092u32 {
+                let rem = 1092u32 - filled
+                let chunk = if rem > 64u32 { 64u32 } else { rem }
+                let e0 = g.begin()?
+                pipes.enc_fill_kv(
+                    e0, cfg, mut cache,
+                    At { buf: k_b, off: filled.to_u64() * kv_row_bytes },
+                    At { buf: v_b, off: filled.to_u64() * kv_row_bytes },
+                    chunk,
+                )?
+                e0.submit()?
+                let _s0 = e0.wait()?
+                filled += chunk
+            }
+            assert cache.len == 1092
+            assert cache.oldest_valid == 2 // 1092 - 1090
+
+            // Append 64 garbage tokens (pos 1092..1155 -> wraps over physical slots 2..65, so oldest_valid = 66)
+            let ej = g.begin()?
+            pipes.enc_fill_kv(ej, cfg, mut cache, At { buf: junk_k, off: 0 }, At { buf: junk_v, off: 0 }, 64u32)?
+            ej.submit()?
+            let _sj = ej.wait()?
+            assert cache.len == 1156
+            assert cache.oldest_valid == 66
+
+            // Roll back 64 tokens back to 1092: pos 1092 needs cells 69..1091 (>= oldest_valid 66) -> MUST SUCCEED!
+            cache.rollback(64u32)?
+            assert cache.len == 1092
+
+            // Now run the real 8 rows at once and verify exact match with attn_long_slot0/y.f32
+            let inp8 = InkAttnInputs {
+                q: At { buf: q_b, off: 0 },
+                k: At { buf: k_b, off: 1092u64 * kv_row_bytes },
+                v: At { buf: v_b, off: 1092u64 * kv_row_bytes },
+                r: At { buf: r_b, off: 0 },
+                sink: At { buf: sink_b, off: 0 },
+                gate: At { buf: gate_b, off: 0 },
+            }
+            let e1 = g.begin()?
+            pipes.enc_forward(e1, cfg, mut cache, sc, inp8, w, At { buf: out_b, off: 0 }, 8u32)?
+            e1.submit()?
+            let _s1 = e1.wait()?
+            assert cache.len == 1100
+            let got8 = ink_download_f32(out_b, want.len())?
+            assert ink_rel_err_l2(got8, want) <= 0.002
+
+            // Roll back 8 tokens and verify 1-row-at-a-time decode also matches!
+            cache.rollback(8u32)?
+            assert cache.len == 1092
+            let q_row_bytes: u64 = 3072 * 4
+            let r_row_bytes: u64 = 384 * 4
+            let sink_row_bytes: u64 = 24 * 4
+            for row in 0u32..8u32 {
+                let inp1 = InkAttnInputs {
+                    q: At { buf: q_b, off: row.to_u64() * q_row_bytes },
+                    k: At { buf: k_b, off: (1092u64 + row.to_u64()) * kv_row_bytes },
+                    v: At { buf: v_b, off: (1092u64 + row.to_u64()) * kv_row_bytes },
+                    r: At { buf: r_b, off: row.to_u64() * r_row_bytes },
+                    sink: At { buf: sink_b, off: row.to_u64() * sink_row_bytes },
+                    gate: At { buf: gate_b, off: row.to_u64() * q_row_bytes },
+                }
+                let ed = g.begin()?
+                pipes.enc_forward(ed, cfg, mut cache, sc, inp1, w, At { buf: out_b, off: row.to_u64() * q_row_bytes }, 1u32)?
+                ed.submit()?
+                let _sd = ed.wait()?
+            }
+            let got1 = ink_download_f32(out_b, want.len())?
+            assert ink_rel_err_l2(got1, want) <= 0.002
+
+            // Now rolling back 12 tokens from 1100 to 1088 needs cell 65, which WAS overwritten (oldest_valid=66) -> MUST FAIL!
+            assert (try { cache.rollback(12u32)?; false } catch { GpuError { .. } => true })
+            assert cache.len == 1100
+
+            // Rolling back 11 tokens to 1089 needs cell 66 (== oldest_valid 66) -> MUST SUCCEED!
+            cache.rollback(11u32)?
+            assert cache.len == 1089
+
+            cache.release()
+            out_b.release()
+            junk_k.release()
+            junk_v.release()
+            q_b.release()
+            k_b.release()
+            v_b.release()
+            r_b.release()
+            sink_b.release()
+            gate_b.release()
+            qc_b.release()
+            rc_b.release()
+            rb_b.release()
+            sc.release()
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("GpuError: ${message}")
+                assert false
+            }
+            _ => ?
+        }
+    }
+}
+
+test "ink full layer dynamic grow and tau > 1 match f64 reference" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            // Part A: dynamic grow on attn_long_slot5 (start cap=512 -> grow 1024 -> grow 1152)
+            let dir = "tests/inkling/vec/attn_long_slot5"
+            let cfg = InkAttnConfig.inkling2_mini()
+            let g = Gpu.open()?
+            let pipes = InkAttnPipes.open(g, cfg)?
+            let sc = InkAttnScratch.alloc(g, cfg, 64u32)?
+            let cache = InkAttnCache.alloc(g, cfg, true, 512u32)?
+
+            let q_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/q.f32")?)?
+            let k_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/k.f32")?)?
+            let v_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/v.f32")?)?
+            let r_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/r.f32")?)?
+            let sink_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/sink.f32")?)?
+            let gate_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/gate.f32")?)?
+            let qc_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/q_clip.f32")?)?
+            let rc_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/rel_clip.f32")?)?
+            let rb_b = ink_upload_bytes(g, std.sys.Fs.read("${dir}/rel_bias.f32")?)?
+            let out_b = g.buffer(8u64 * 3072 * 4)?
+            let want = ink_read_f32_attn("${dir}/y.f32")?
+            let kv_row_bytes: u64 = 1024 * 4
+
+            // Chunk 1: 0..512
+            let ea = g.begin()?
+            pipes.enc_fill_kv(ea, cfg, mut cache, At { buf: k_b, off: 0 }, At { buf: v_b, off: 0 }, 512u32)?
+            ea.submit()?
+            let _sa = ea.wait()?
+            // Grow 512 -> 1024, fill 512..1024
+            cache.grow(g, cfg, 1024u32)?
+            let eb = g.begin()?
+            pipes.enc_fill_kv(eb, cfg, mut cache, At { buf: k_b, off: 512u64 * kv_row_bytes }, At { buf: v_b, off: 512u64 * kv_row_bytes }, 512u32)?
+            eb.submit()?
+            let _sb = eb.wait()?
+            // Grow 1024 -> 1152, fill 1024..1092
+            cache.grow(g, cfg, 1152u32)?
+            let ec = g.begin()?
+            pipes.enc_fill_kv(ec, cfg, mut cache, At { buf: k_b, off: 1024u64 * kv_row_bytes }, At { buf: v_b, off: 1024u64 * kv_row_bytes }, 68u32)?
+            ec.submit()?
+            let _sc = ec.wait()?
+            assert cache.len == 1092
+
+            let w = InkAttnWeights {
+                q_clip: At { buf: qc_b, off: 0 },
+                rel_clip: At { buf: rc_b, off: 0 },
+                rel_bias: At { buf: rb_b, off: 0 },
+            }
+            let inp8 = InkAttnInputs {
+                q: At { buf: q_b, off: 0 },
+                k: At { buf: k_b, off: 1092u64 * kv_row_bytes },
+                v: At { buf: v_b, off: 1092u64 * kv_row_bytes },
+                r: At { buf: r_b, off: 0 },
+                sink: At { buf: sink_b, off: 0 },
+                gate: At { buf: gate_b, off: 0 },
+            }
+            let ed = g.begin()?
+            pipes.enc_forward(ed, cfg, mut cache, sc, inp8, w, At { buf: out_b, off: 0 }, 8u32)?
+            ed.submit()?
+            let _sd = ed.wait()?
+            assert ink_rel_err_l2(ink_download_f32(out_b, want.len())?, want) <= 0.002
+
+            cache.release()
+            out_b.release()
+            q_b.release()
+            k_b.release()
+            v_b.release()
+            r_b.release()
+            sink_b.release()
+            gate_b.release()
+            qc_b.release()
+            rc_b.release()
+            rb_b.release()
+            sc.release()
+
+            // Part B: synthetic full layer with log_scale_floor=8, rel_extent=10 (exercises tau > 1 AND dist >= rel_extent AND non-multiple-of-8 rel_extent!)
+            let scfg = InkAttnConfig {
+                heads: 6, kv_heads: 2, head_dim: 128, rel_dim: 16,
+                rel_extent: 10, window: 10, eps: 0.000001f32,
+                qk_clip: 22.627417f32, rel_clip: 8.0f32,
+                log_scale_floor: 8, log_scale_alpha: 0.25f32,
+            }
+            let sp = InkAttnPipes.open(g, scfg)?
+            let ssc = InkAttnScratch.alloc(g, scfg, 32u32)?
+            let n_tok: u32 = 20
+            let sq: Vec<f32> = Vec.with_capacity<f32>(n_tok.to_u64() * 6 * 128)
+            let sk: Vec<f32> = Vec.with_capacity<f32>(n_tok.to_u64() * 2 * 128)
+            let sv: Vec<f32> = Vec.with_capacity<f32>(n_tok.to_u64() * 2 * 128)
+            let sr: Vec<f32> = Vec.with_capacity<f32>(n_tok.to_u64() * 6 * 16)
+            let ssink: Vec<f32> = Vec.with_capacity<f32>(n_tok.to_u64() * 6)
+            let sgate: Vec<f32> = Vec.with_capacity<f32>(n_tok.to_u64() * 6 * 128)
+            let sqc: Vec<f32> = Vec.with_capacity<f32>(6 * 128)
+            let src: Vec<f32> = Vec.with_capacity<f32>(6 * 16)
+            let srb: Vec<f32> = Vec.with_capacity<f32>(10 * 16)
+
+            for i in 0u64..(6u64 * 128) { sqc.push(0.8f32 + ((i % 9).to_f32() * 0.05f32)) }
+            for i in 0u64..(6u64 * 16) { src.push(0.7f32 + ((i % 5).to_f32() * 0.1f32)) }
+            for i in 0u64..(10u64 * 16) { srb.push((((i * 7 + 3) % 19).to_f32() - 9.0f32) * 0.08f32) }
+            for t in 0u64..n_tok.to_u64() {
+                for h in 0u64..6u64 {
+                    ssink.push((((t * 5 + h * 3) % 11).to_f32() - 5.0f32) * 0.25f32)
+                    for d in 0u64..128u64 {
+                        sq.push((((t * 17 + h * 13 + d * 3) % 23).to_f32() - 11.0f32) * 0.18f32)
+                        sgate.push((((t * 11 + h * 7 + d) % 17).to_f32() - 8.0f32) * 0.2f32)
+                    }
+                    for d in 0u64..16u64 {
+                        sr.push((((t * 13 + h * 5 + d) % 15).to_f32() - 7.0f32) * 0.25f32)
+                    }
+                }
+                for kv in 0u64..2u64 {
+                    for d in 0u64..128u64 {
+                        sk.push((((t * 19 + kv * 11 + d * 5) % 21).to_f32() - 10.0f32) * 0.2f32)
+                        sv.push((((t * 23 + kv * 7 + d * 3) % 25).to_f32() - 12.0f32) * 0.15f32)
+                    }
+                }
+            }
+
+            // Exact f64 CPU reference for all 20 tokens
+            let q_ref: Vec<f64> = Vec.filled(sq.len(), 0.0)
+            let r_ref: Vec<f64> = Vec.filled(sr.len(), 0.0)
+            let k_ref: Vec<f64> = Vec.filled(sk.len(), 0.0)
+            let v_ref: Vec<f64> = Vec.filled(sv.len(), 0.0)
+            for t in 0u64..n_tok.to_u64() {
+                let ratio = (t + 1).to_f64() / 8.0
+                let tau = if ratio > 1.0 { 1.0 + 0.25 * std.f64.ln(ratio) } else { 1.0 }
+                for h in 0u64..6u64 {
+                    let qsq: f64 = 0.0
+                    for d in 0u64..128u64 {
+                        let x = sq[(t * 6 + h) * 128 + d].to_f64() * sqc[h * 128 + d].to_f64()
+                        q_ref[(t * 6 + h) * 128 + d] = x
+                        qsq += x * x
+                    }
+                    let qn = std.f64.sqrt(qsq)
+                    let qs = (if qn > scfg.qk_clip.to_f64() { scfg.qk_clip.to_f64() / qn } else { 1.0 }) * tau
+                    for d in 0u64..128u64 { q_ref[(t * 6 + h) * 128 + d] = q_ref[(t * 6 + h) * 128 + d] * qs }
+
+                    let rsq: f64 = 0.0
+                    for d in 0u64..16u64 {
+                        let x = sr[(t * 6 + h) * 16 + d].to_f64() * src[h * 16 + d].to_f64()
+                        r_ref[(t * 6 + h) * 16 + d] = x
+                        rsq += x * x
+                    }
+                    let rn = std.f64.sqrt(rsq)
+                    let rs = (if rn > scfg.rel_clip.to_f64() { scfg.rel_clip.to_f64() / rn } else { 1.0 }) * tau
+                    for d in 0u64..16u64 { r_ref[(t * 6 + h) * 16 + d] = r_ref[(t * 6 + h) * 16 + d] * rs }
+                }
+                for kv in 0u64..2u64 {
+                    let ksq: f64 = 0.0
+                    let vsq: f64 = 0.0
+                    for d in 0u64..128u64 {
+                        let kx = sk[(t * 2 + kv) * 128 + d].to_f64()
+                        let vx = sv[(t * 2 + kv) * 128 + d].to_f64()
+                        ksq += kx * kx
+                        vsq += vx * vx
+                    }
+                    let kn = std.f64.sqrt(ksq)
+                    let ks = if kn > scfg.qk_clip.to_f64() { scfg.qk_clip.to_f64() / kn } else { 1.0 }
+                    let vi = 1.0 / std.f64.sqrt(vsq / 128.0 + scfg.eps.to_f64())
+                    for d in 0u64..128u64 {
+                        k_ref[(t * 2 + kv) * 128 + d] = sk[(t * 2 + kv) * 128 + d].to_f64() * ks
+                        v_ref[(t * 2 + kv) * 128 + d] = sv[(t * 2 + kv) * 128 + d].to_f64() * vi
+                    }
+                }
+            }
+            let y_ref: Vec<f32> = Vec.filled(sq.len(), 0.0f32)
+            let inv_sd = 1.0 / std.f64.sqrt(128.0)
+            for t in 0u64..n_tok.to_u64() {
+                for h in 0u64..6u64 {
+                    let kv = h / 3
+                    let sink_v = ssink[t * 6 + h].to_f64()
+                    let scores: Vec<f64> = Vec.with_capacity<f64>(t + 1)
+                    let mx: f64 = sink_v
+                    for j in 0u64..(t + 1) {
+                        let dp: f64 = 0.0
+                        for d in 0u64..128u64 {
+                            dp += q_ref[(t * 6 + h) * 128 + d] * k_ref[(j * 2 + kv) * 128 + d]
+                        }
+                        let s = dp * inv_sd
+                        let dist = t - j
+                        if dist < 10u64 {
+                            let rb: f64 = 0.0
+                            for d in 0u64..16u64 {
+                                rb += r_ref[(t * 6 + h) * 16 + d] * srb[dist * 16 + d].to_f64()
+                            }
+                            s += rb
+                        }
+                        if s > mx { mx = s }
+                        scores.push(s)
+                    }
+                    let denom: f64 = std.f64.exp(sink_v - mx)
+                    let acc: Vec<f64> = Vec.filled(128u64, 0.0)
+                    for j in 0u64..(t + 1) {
+                        let wj = std.f64.exp(scores[j] - mx)
+                        denom += wj
+                        for d in 0u64..128u64 { acc[d] += wj * v_ref[(j * 2 + kv) * 128 + d] }
+                    }
+                    for d in 0u64..128u64 {
+                        let gv = sgate[(t * 6 + h) * 128 + d].to_f64()
+                        let sig = 1.0 / (1.0 + std.f64.exp(-gv))
+                        y_ref[(t * 6 + h) * 128 + d] = ((acc[d] / denom) * sig).to_f32()
+                    }
+                }
+            }
+
+            let qb2 = ink_upload_f32(g, sq)?
+            let kb2 = ink_upload_f32(g, sk)?
+            let vb2 = ink_upload_f32(g, sv)?
+            let rb2 = ink_upload_f32(g, sr)?
+            let sb2 = ink_upload_f32(g, ssink)?
+            let gb2 = ink_upload_f32(g, sgate)?
+            let qcb2 = ink_upload_f32(g, sqc)?
+            let rcb2 = ink_upload_f32(g, src)?
+            let rbb2 = ink_upload_f32(g, srb)?
+            let out2 = g.buffer(sq.len() * 4)?
+            let sw2 = InkAttnWeights {
+                q_clip: At { buf: qcb2, off: 0 },
+                rel_clip: At { buf: rcb2, off: 0 },
+                rel_bias: At { buf: rbb2, off: 0 },
+            }
+
+            // 1. Prefill all 20 rows at once
+            let c_pre = InkAttnCache.alloc(g, scfg, true, 32u32)?
+            let inp_all = InkAttnInputs {
+                q: At { buf: qb2, off: 0 }, k: At { buf: kb2, off: 0 }, v: At { buf: vb2, off: 0 },
+                r: At { buf: rb2, off: 0 }, sink: At { buf: sb2, off: 0 }, gate: At { buf: gb2, off: 0 },
+            }
+            let e_pre = g.begin()?
+            sp.enc_forward(e_pre, scfg, mut c_pre, ssc, inp_all, sw2, At { buf: out2, off: 0 }, n_tok)?
+            e_pre.submit()?
+            let _s_pre = e_pre.wait()?
+            assert ink_rel_err_l2(ink_download_f32(out2, y_ref.len())?, y_ref) <= 0.002
+
+            // 2. Decode 1 row at a time (both in-loop and table bias!)
+            for mode_i in 0u32..2u32 {
+                let use_tab = mode_i == 1u32
+                c_pre.clear()
+                for t in 0u64..n_tok.to_u64() {
+                    let inp_t = InkAttnInputs {
+                        q: At { buf: qb2, off: t * 6 * 128 * 4 },
+                        k: At { buf: kb2, off: t * 2 * 128 * 4 },
+                        v: At { buf: vb2, off: t * 2 * 128 * 4 },
+                        r: At { buf: rb2, off: t * 6 * 16 * 4 },
+                        sink: At { buf: sb2, off: t * 6 * 4 },
+                        gate: At { buf: gb2, off: t * 6 * 128 * 4 },
+                    }
+                    let et = g.begin()?
+                    sp.enc_decode_step_mode(et, scfg, mut c_pre, ssc, inp_t, sw2, At { buf: out2, off: t * 6 * 128 * 4 }, use_tab)?
+                    et.submit()?
+                    let _st = et.wait()?
+                }
+                assert ink_rel_err_l2(ink_download_f32(out2, y_ref.len())?, y_ref) <= 0.002
+            }
+
+            c_pre.release()
+            ssc.release()
+            out2.release()
+            qb2.release()
+            kb2.release()
+            vb2.release()
+            rb2.release()
+            sb2.release()
+            gb2.release()
+            qcb2.release()
+            rcb2.release()
+            rbb2.release()
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("GpuError: ${message}")
+                assert false
+            }
+            _ => ?
+        }
+    }
+}
+
+priv fn ink_mk_prng_f32(g: Gpu, n: u64, seed: u64, scale: f32) -> Buf needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(n * 4)
+    let st: u64 = seed
+    for _i in 0u64..n {
+        st = (st * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+        let v = (((st >> 16) & 255u64).to_f32() - 127.5f32) * scale
+        raw.push_u32_le(v.to_bits())
+    }
+    ink_upload_bytes(g, raw)?
+}
+
+test "ink prefill 512 rows matches 1-row decode on windowed ring and full cache" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            let cfg = InkAttnConfig.inkling2_mini()
+            let g = Gpu.open()?
+            let pipes = InkAttnPipes.open(g, cfg)?
+            let sc = InkAttnScratch.alloc(g, cfg, INK_MAX_CHUNK)?
+
+            let past: u32 = 1024
+            let rows: u32 = 512
+            let total: u32 = past + rows // 1536
+
+            let k_b = ink_mk_prng_f32(g, total.to_u64() * 1024, 11u64, 0.012f32)?
+            let v_b = ink_mk_prng_f32(g, total.to_u64() * 1024, 22u64, 0.015f32)?
+            let q_b = ink_mk_prng_f32(g, rows.to_u64() * 3072, 33u64, 0.012f32)?
+            let r_b = ink_mk_prng_f32(g, rows.to_u64() * 384, 44u64, 0.02f32)?
+            let sink_b = ink_mk_prng_f32(g, rows.to_u64() * 24, 55u64, 0.01f32)?
+            let gate_b = ink_mk_prng_f32(g, rows.to_u64() * 3072, 66u64, 0.015f32)?
+            let qc_b = ink_mk_prng_f32(g, 24u64 * 128, 77u64, 0.008f32)?
+            let rc_b = ink_mk_prng_f32(g, 24u64 * 16, 88u64, 0.008f32)?
+            let rb_b = ink_mk_prng_f32(g, 1024u64 * 16, 99u64, 0.004f32)?
+            let out_pre = g.buffer(rows.to_u64() * 3072 * 4)?
+            let out_dec = g.buffer(rows.to_u64() * 3072 * 4)?
+
+            let w = InkAttnWeights {
+                q_clip: At { buf: qc_b, off: 0 },
+                rel_clip: At { buf: rc_b, off: 0 },
+                rel_bias: At { buf: rb_b, off: 0 },
+            }
+
+            let kv_row: u64 = 1024 * 4
+            let q_row: u64 = 3072 * 4
+            let r_row: u64 = 384 * 4
+            let s_row: u64 = 24 * 4
+
+            for full_i in 0u32..2u32 {
+                let is_full = full_i == 1u32
+                let c1 = if is_full { InkAttnCache.alloc(g, cfg, true, total + 64)? } else { InkAttnCache.alloc_windowed(g, cfg, INK_MAX_CHUNK)? }
+                let c2 = if is_full { InkAttnCache.alloc(g, cfg, true, total + 64)? } else { InkAttnCache.alloc_windowed(g, cfg, INK_MAX_CHUNK)? }
+
+                // Fill past 1024 cells into both caches (2 chunks of 512)
+                let ef = g.begin()?
+                pipes.enc_fill_kv(ef, cfg, mut c1, At { buf: k_b, off: 0 }, At { buf: v_b, off: 0 }, 512u32)?
+                pipes.enc_fill_kv(ef, cfg, mut c1, At { buf: k_b, off: 512u64 * kv_row }, At { buf: v_b, off: 512u64 * kv_row }, 512u32)?
+                pipes.enc_fill_kv(ef, cfg, mut c2, At { buf: k_b, off: 0 }, At { buf: v_b, off: 0 }, 512u32)?
+                pipes.enc_fill_kv(ef, cfg, mut c2, At { buf: k_b, off: 512u64 * kv_row }, At { buf: v_b, off: 512u64 * kv_row }, 512u32)?
+                ef.submit()?
+                let _sf = ef.wait()?
+
+                // 512 rows at once (prefill)
+                let inp512 = InkAttnInputs {
+                    q: At { buf: q_b, off: 0 },
+                    k: At { buf: k_b, off: past.to_u64() * kv_row },
+                    v: At { buf: v_b, off: past.to_u64() * kv_row },
+                    r: At { buf: r_b, off: 0 },
+                    sink: At { buf: sink_b, off: 0 },
+                    gate: At { buf: gate_b, off: 0 },
+                }
+                let ep = g.begin()?
+                pipes.enc_forward(ep, cfg, mut c1, sc, inp512, w, At { buf: out_pre, off: 0 }, rows)?
+                ep.submit()?
+                let _sp = ep.wait()?
+
+                // Same 512 rows 1 at a time (decode, batched into one command buffer with barriers)
+                let ed = g.begin()?
+                for row in 0u32..rows {
+                    let inp1 = InkAttnInputs {
+                        q: At { buf: q_b, off: row.to_u64() * q_row },
+                        k: At { buf: k_b, off: (past + row).to_u64() * kv_row },
+                        v: At { buf: v_b, off: (past + row).to_u64() * kv_row },
+                        r: At { buf: r_b, off: row.to_u64() * r_row },
+                        sink: At { buf: sink_b, off: row.to_u64() * s_row },
+                        gate: At { buf: gate_b, off: row.to_u64() * q_row },
+                    }
+                    pipes.enc_forward(ed, cfg, mut c2, sc, inp1, w, At { buf: out_dec, off: row.to_u64() * q_row }, 1u32)?
+                    ed.barrier()?
+                }
+                ed.submit()?
+                let _sd = ed.wait()?
+
+                let got_p = ink_download_f32(out_pre, rows.to_u64() * 3072)?
+                let got_d = ink_download_f32(out_dec, rows.to_u64() * 3072)?
+                assert ink_rel_err_l2(got_p, got_d) < 0.0005
+
+                c1.release()
+                c2.release()
+            }
+
+            out_pre.release()
+            out_dec.release()
+            k_b.release()
+            v_b.release()
+            q_b.release()
+            r_b.release()
+            sink_b.release()
+            gate_b.release()
+            qc_b.release()
+            rc_b.release()
+            rb_b.release()
+            sc.release()
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("GpuError: ${message}")
+                assert false
+            }
+        }
+    }
+}
+
+test "ink validation rejects bad configs, capacities, rows, overflows, and rollbacks" {
+    provide { GpuSys } {
+        let good = InkAttnConfig.inkling2_mini()
+        good.validate()?
+
+        let b1 = good; b1.heads = 0; assert (try { b1.validate()?; false } catch { GpuError { .. } => true })
+        let b2 = good; b2.heads = 25; assert (try { b2.validate()?; false } catch { GpuError { .. } => true })
+        let b3 = good; b3.head_dim = 64; assert (try { b3.validate()?; false } catch { GpuError { .. } => true })
+        let b4 = good; b4.rel_dim = 8; assert (try { b4.validate()?; false } catch { GpuError { .. } => true })
+        let b5 = good; b5.window = 0; assert (try { b5.validate()?; false } catch { GpuError { .. } => true })
+        let b6 = good; b6.rel_extent = 0; assert (try { b6.validate()?; false } catch { GpuError { .. } => true })
+        let b7 = good; b7.eps = 0.0f32; assert (try { b7.validate()?; false } catch { GpuError { .. } => true })
+        let b8 = good; b8.qk_clip = -1.0f32; assert (try { b8.validate()?; false } catch { GpuError { .. } => true })
+        let b9 = good; b9.rel_clip = std.f32.NAN; assert (try { b9.validate()?; false } catch { GpuError { .. } => true })
+        let b10 = good; b10.log_scale_floor = 0; assert (try { b10.validate()?; false } catch { GpuError { .. } => true })
+        let b11 = good; b11.log_scale_alpha = -0.1f32; assert (try { b11.validate()?; false } catch { GpuError { .. } => true })
+
+        let g = Gpu.open()?
+        assert (try { let _c = InkAttnCache.alloc(g, good, true, 0u32)?; false } catch { GpuError { .. } => true })
+        assert (try { let _c = InkAttnCache.alloc(g, good, false, 1023u32)?; false } catch { GpuError { .. } => true })
+        assert (try { let _c = InkAttnCache.alloc_windowed(g, good, 0u32)?; false } catch { GpuError { .. } => true })
+        assert (try { let _c = InkAttnCache.alloc_windowed(g, good, 513u32)?; false } catch { GpuError { .. } => true })
+        assert (try { let _s = InkAttnScratch.alloc(g, good, 0u32)?; false } catch { GpuError { .. } => true })
+        assert (try { let _s = InkAttnScratch.alloc(g, good, 513u32)?; false } catch { GpuError { .. } => true })
+
+        let win = InkAttnCache.alloc(g, good, false, 1024u32)?
+        assert (try { win.grow(g, good, 2048u32)?; false } catch { GpuError { .. } => true })
+        assert (try { win.rollback(1u32)?; false } catch { GpuError { .. } => true })
+        assert (try { win.truncate(1u32)?; false } catch { GpuError { .. } => true })
+
+        let pipes = InkAttnPipes.open(g, good)?
+        let sc = InkAttnScratch.alloc(g, good, 16u32)?
+        let d = g.buffer(64)?
+        let inp = InkAttnInputs {
+            q: At { buf: d, off: 0 }, k: At { buf: d, off: 0 }, v: At { buf: d, off: 0 },
+            r: At { buf: d, off: 0 }, sink: At { buf: d, off: 0 }, gate: At { buf: d, off: 0 },
+        }
+        let w = InkAttnWeights { q_clip: At { buf: d, off: 0 }, rel_clip: At { buf: d, off: 0 }, rel_bias: At { buf: d, off: 0 } }
+        let e = g.begin()?
+        // Windowed cap=1024 cannot fit rows=2 (needs 1024 + 2 - 1 = 1025)
+        assert (try { pipes.enc_forward(e, good, mut win, sc, inp, w, At { buf: d, off: 0 }, 2u32)?; false } catch { GpuError { .. } => true })
+        assert (try { pipes.enc_forward(e, good, mut win, sc, inp, w, At { buf: d, off: 0 }, 0u32)?; false } catch { GpuError { .. } => true })
+        let full = InkAttnCache.alloc(g, good, true, 4u32)?
+        assert (try { pipes.enc_forward(e, good, mut full, sc, inp, w, At { buf: d, off: 0 }, 5u32)?; false } catch { GpuError { .. } => true })
+        e.submit()?
+        let _sp = e.wait()?
+
+        full.release()
+        win.release()
+        sc.release()
+        d.release()
+    }
+}
+
+priv fn ink_bench_decode_parts(
+    g: Gpu,
+    pipes: InkAttnPipes,
+    cfg: InkAttnConfig,
+    mut cache: InkAttnCache,
+    sc: InkAttnScratch,
+    inp: InkAttnInputs,
+    w: InkAttnWeights,
+    out: At,
+    cells: u32,
+    use_tab: bool,
+    n_parts: u32,
+    batch: u32,
+) -> u64 needs { GpuSys } fails { GpuError } {
+    let ew = g.begin()?
+    for _i in 0u32..40u32 {
+        cache.len = cells - 1
+        pipes.enc_decode_step_parts(ew, cfg, mut cache, sc, inp, w, out, use_tab, n_parts)?
+        ew.barrier()?
+    }
+    ew.submit()?
+    let _sw = ew.wait()?
+
+    let per_step: Vec<u64> = []
+    for _r in 0u32..5u32 {
+        let e = g.begin()?
+        for _i in 0u32..batch {
+            cache.len = cells - 1
+            pipes.enc_decode_step_parts(e, cfg, mut cache, sc, inp, w, out, use_tab, n_parts)?
+            e.barrier()?
+        }
+        e.submit()?
+        let span = e.wait()?
+        let dt = if span.end_ns >= span.start_ns { span.end_ns - span.start_ns } else { 0u64 }
+        per_step.push(dt / batch.to_u64())
+    }
+    per_step.sort()
+    per_step[per_step.len() / 2]
+}
+
+priv fn ink_bench_decode_at(
+    g: Gpu,
+    pipes: InkAttnPipes,
+    cfg: InkAttnConfig,
+    mut cache: InkAttnCache,
+    sc: InkAttnScratch,
+    inp: InkAttnInputs,
+    w: InkAttnWeights,
+    out: At,
+    cells: u32,
+    use_tab: bool,
+    batch: u32,
+) -> u64 needs { GpuSys } fails { GpuError } {
+    ink_bench_decode_parts(g, pipes, cfg, mut cache, sc, inp, w, out, cells, use_tab, 0u32, batch)?
+}
+
+priv fn ink_fmt_us_gbs(label: str, ns: u64, bytes: u64) -> str {
+    let us10 = (ns + 50) / 100
+    let gbs10 = if ns > 0 { (bytes * 10 + ns / 2) / ns } else { 0u64 }
+    "${label}: ${us10 / 10}.${us10 % 10} us (${gbs10 / 10}.${gbs10 % 10} GB/s)"
+}
+
+test "ink benchmark 1-row decode (windowed 1024, full 1k/8k/32k, in-loop vs table)" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            let cfg = InkAttnConfig.inkling2_mini()
+            let g = Gpu.open()?
+            let pipes = InkAttnPipes.open(g, cfg)?
+            let sc = InkAttnScratch.alloc(g, cfg, 1u32)?
+
+            let win_cache = InkAttnCache.alloc_windowed(g, cfg, INK_MAX_CHUNK)?
+            let full_cache = InkAttnCache.alloc(g, cfg, true, 32768u32)?
+
+            let q_b = ink_mk_prng_f32(g, 3072u64, 101u64, 0.01f32)?
+            let k_b = ink_mk_prng_f32(g, 1024u64, 102u64, 0.01f32)?
+            let v_b = ink_mk_prng_f32(g, 1024u64, 103u64, 0.01f32)?
+            let r_b = ink_mk_prng_f32(g, 384u64, 104u64, 0.02f32)?
+            let sink_b = ink_mk_prng_f32(g, 24u64, 105u64, 0.01f32)?
+            let gate_b = ink_mk_prng_f32(g, 3072u64, 106u64, 0.01f32)?
+            let qc_b = ink_mk_prng_f32(g, 3072u64, 107u64, 0.01f32)?
+            let rc_b = ink_mk_prng_f32(g, 384u64, 108u64, 0.01f32)?
+            let rb_b = ink_mk_prng_f32(g, 1024u64 * 16, 109u64, 0.005f32)?
+            let out_b = g.buffer(3072u64 * 4)?
+
+            let inp = InkAttnInputs {
+                q: At { buf: q_b, off: 0 },
+                k: At { buf: k_b, off: 0 },
+                v: At { buf: v_b, off: 0 },
+                r: At { buf: r_b, off: 0 },
+                sink: At { buf: sink_b, off: 0 },
+                gate: At { buf: gate_b, off: 0 },
+            }
+            let w = InkAttnWeights {
+                q_clip: At { buf: qc_b, off: 0 },
+                rel_clip: At { buf: rc_b, off: 0 },
+                rel_bias: At { buf: rb_b, off: 0 },
+            }
+            let out = At { buf: out_b, off: 0 }
+
+            let b_w1024: u64 = 1024u64 * 4096 + 65536
+            let b_f1k: u64   = 1000u64 * 4096 + 1000u64 * 64
+            let b_f8k: u64   = 8000u64 * 4096 + 65536
+            let b_f32k: u64  = 32000u64 * 4096 + 65536
+
+            // Initial clock ramp warmup
+            let _warm = ink_bench_decode_at(g, pipes, cfg, mut full_cache, sc, inp, w, out, 8000u32, false, 10u32)?
+
+            let w1024_loop = ink_bench_decode_at(g, pipes, cfg, mut win_cache, sc, inp, w, out, 1024u32, false, 20u32)?
+            let w1024_tab  = ink_bench_decode_at(g, pipes, cfg, mut win_cache, sc, inp, w, out, 1024u32, true,  20u32)?
+            let f1k_loop   = ink_bench_decode_at(g, pipes, cfg, mut full_cache, sc, inp, w, out, 1000u32, false, 20u32)?
+            let f1k_tab    = ink_bench_decode_at(g, pipes, cfg, mut full_cache, sc, inp, w, out, 1000u32, true,  20u32)?
+            let f8k_loop   = ink_bench_decode_at(g, pipes, cfg, mut full_cache, sc, inp, w, out, 8000u32, false, 10u32)?
+            let f8k_tab    = ink_bench_decode_at(g, pipes, cfg, mut full_cache, sc, inp, w, out, 8000u32, true,  10u32)?
+            let f32k_loop  = ink_bench_decode_at(g, pipes, cfg, mut full_cache, sc, inp, w, out, 32000u32, false, 5u32)?
+            let f32k_tab   = ink_bench_decode_at(g, pipes, cfg, mut full_cache, sc, inp, w, out, 32000u32, true,  5u32)?
+
+            std.sys.Stdio.eprintln("ink_attn GPU decode (1 row, 24h, 8kv, d=128):")
+            std.sys.Stdio.eprintln("  ${ink_fmt_us_gbs("win  1,024 (in-loop)", w1024_loop, b_w1024)}")
+            std.sys.Stdio.eprintln("  ${ink_fmt_us_gbs("win  1,024 (table)  ", w1024_tab,  b_w1024)}")
+            std.sys.Stdio.eprintln("  ${ink_fmt_us_gbs("full 1,000 (in-loop)", f1k_loop,   b_f1k)}")
+            std.sys.Stdio.eprintln("  ${ink_fmt_us_gbs("full 1,000 (table)  ", f1k_tab,    b_f1k)}")
+            std.sys.Stdio.eprintln("  ${ink_fmt_us_gbs("full 8,000 (in-loop)", f8k_loop,   b_f8k)}")
+            std.sys.Stdio.eprintln("  ${ink_fmt_us_gbs("full 8,000 (table)  ", f8k_tab,    b_f8k)}")
+            std.sys.Stdio.eprintln("  ${ink_fmt_us_gbs("full 32,000 (in-loop)", f32k_loop, b_f32k)}")
+            std.sys.Stdio.eprintln("  ${ink_fmt_us_gbs("full 32,000 (table)  ", f32k_tab,  b_f32k)}")
+
+            assert w1024_loop > 0 && w1024_tab > 0
+            assert f1k_loop > 0 && f8k_loop > 0 && f32k_loop > 0
+
+            win_cache.release()
+            full_cache.release()
+            out_b.release()
+            q_b.release()
+            k_b.release()
+            v_b.release()
+            r_b.release()
+            sink_b.release()
+            gate_b.release()
+            qc_b.release()
+            rc_b.release()
+            rb_b.release()
+            sc.release()
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("GpuError: ${message}")
+                assert false
+            }
+        }
+    }
+}

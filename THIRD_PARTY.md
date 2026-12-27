@@ -27,7 +27,7 @@ SOFTWARE.
 
 ---
 
-The Qwen4 support (`src/q4*.blood`, `src/enc_q4*.blood`, `src/kernels/q4_*.metal`) is ported in part from llama.cpp and ggml (graph, tensor layout, weight formats, Metal kernels). Their license:
+The Qwen4 and Inkling support (`src/q4*.blood`, `src/enc_q4*.blood`, `src/kernels/q4_*.metal`, `src/ink*.blood`, `src/enc_ink*.blood`, `src/kernels/ink_*.metal`) is ported in part from llama.cpp and ggml (graph, tensor layout, weight formats, Metal kernels). Their license:
 
 MIT License
 
@@ -257,3 +257,7 @@ The n-gram row hash (`src/q4_ple.blood`) and the chat format (`src/chat.blood`) 
    See the License for the specific language governing permissions and
    limitations under the License.
 
+
+---
+
+`tests/inkling/ref/chat_template.jinja` and the small weight samples in `tests/inkling/vec` come from [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) by Thinking Machines and its GGUF version by ISTA-DASLab, both under Apache 2.0: https://www.apache.org/licenses/LICENSE-2.0

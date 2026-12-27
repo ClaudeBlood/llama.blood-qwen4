@@ -33,3 +33,8 @@ gate0/out/
 verify-output/
 tests/fixtures/
 tests/qwen4/ref/header.bin
+tests/inkling/ref/header.bin
+tests/inkling/vec/moe_*/
+tests/inkling/vec/full/
+tests/inkling/tmp_*
+llama-blood-server

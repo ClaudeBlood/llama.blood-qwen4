@@ -1,0 +1,1143 @@
+/// Inkling 2 Mini (`inkling2_loop`) GGUF loader, tensor validator, page-aligned Metal window planner,
+/// and loop visit schedule.
+/// Architecture metadata & tensor layout ported from `llama.cpp/src/models/inkling2.cpp` and `llama.cpp/src/models/inkling2-loop.cpp` (llama.cpp, MIT).
+namespace bcpp
+
+/// Window index sentinel for tensors read on the CPU via `pread` (e.g. `token_embd`, or absent tensors).
+pub const INK_WIN_CPU: u32 = 4_294_967_295u32
+
+/// Unused gap size between GPU tensors that starts a new Metal window (skips CPU-resident `token_embd`).
+priv const INK_GAP_SPLIT_BYTES: u64 = 16_777_216u64
+priv const INK_I32_MAX: u64 = 2_147_483_647u64
+priv const INK_U32_MAX: u64 = 4_294_967_295u64
+priv const INK_MAX_LAYERS: u64 = 512u64
+
+/// One Inkling tensor (1D, 2D, or 3D expert stack).
+/// `win` indexes `InkModel.windows`, or is `INK_WIN_CPU` when read from file via `pread`.
+/// `off` is the byte offset inside `windows[win].buf`; `file_off` is the absolute file offset.
+@derive(Copy)
+pub struct InkTensorRef {
+    pub win: u32
+    pub off: u64
+    pub file_off: u64
+    pub byte_len: u64
+    pub ggml_type: u32
+    pub n_in: u32
+    pub n_out: u32
+    pub n_exps: u32
+    pub row_bytes: u32
+    pub exp_bytes: u64
+}
+
+pub fn ink_none_ref() -> InkTensorRef {
+    InkTensorRef { win: INK_WIN_CPU, off: 0, file_off: 0, byte_len: 0, ggml_type: 0, n_in: 0, n_out: 0, n_exps: 0, row_bytes: 0, exp_bytes: 0 }
+}
+
+pub fn InkTensorRef.is_present(t: InkTensorRef) -> bool { t.n_in > 0 }
+
+@derive(Copy)
+pub struct InkWindowPlan {
+    pub file_off: u64
+    pub len: u64
+}
+
+@derive(Copy)
+pub struct InkWindow {
+    pub buf: Buf
+    pub file_off: u64
+    pub len: u64
+}
+
+pub fn InkTensorRef.at(t: InkTensorRef, windows: [InkWindow]) -> At fails { GpuError } {
+    if t.win == INK_WIN_CPU || t.win.to_u64() >= windows.len() {
+        fail GpuError { message: "inkling2 tensor is not mapped in a GPU window (win=${t.win})" }
+    }
+    At { buf: windows[t.win.to_u64()].buf, off: t.off }
+}
+
+/// Loop controller triplet (`down`, `gain`, `forget`) for one channel (q, k, v, or ffn) of a core layer.
+@derive(Copy)
+pub struct InkLoopCtrl {
+    pub down: InkTensorRef
+    pub gain: InkTensorRef
+    pub forget: InkTensorRef
+}
+
+pub fn ink_none_ctrl() -> InkLoopCtrl {
+    let n = ink_none_ref()
+    InkLoopCtrl { down: n, gain: n, forget: n }
+}
+
+pub struct InkConfig {
+    pub n_layer: u32
+    pub n_slots: u32
+    pub context_length: u32
+    pub n_embd: u32
+    pub heads: u32
+    pub kv_heads: u32
+    pub key_dim: u32
+    pub val_dim: u32
+    pub key_dim_swa: u32
+    pub val_dim_swa: u32
+    pub n_head_arr: Vec<u32>
+    pub n_head_kv_arr: Vec<u32>
+    pub n_vocab_padded: u32
+    pub n_vocab_unpadded: u32
+    pub bos: u32
+    pub eos: u32
+    pub norm_eps: f32
+    pub qk_clip: f32
+    pub attn_res_block_size: u32
+    pub shortconv_l_cache: u32
+    pub n_sconv_channels: u64
+    pub n_relative: u32
+    pub n_relative_extent: u32
+    pub relative_clip: f32
+    pub log_scale_floor: u32
+    pub log_scale_alpha: f32
+    pub n_swa: u32
+    pub is_swa: Vec<bool>
+    pub n_expert: u32
+    pub n_expert_used: u32
+    pub n_expert_used_arr: Vec<u32>
+    pub n_ff_exp: u32
+    pub n_ff_exp_arr: Vec<u32>
+    pub situ_beta: f32
+    pub situ_linear_beta: f32
+    pub expert_weights_scale: f32
+    pub final_logit_softcapping: f32
+    pub core_start: u32
+    pub core_end: u32
+    pub n_passes: u32
+    pub gate_rank: u32
+    pub loop_varying: bool
+    pub data_offset: u64
+}
+
+@derive(Copy)
+pub struct InkLayer {
+    pub layer_idx: u32
+    /// True for sliding-window layers (all except 5, 11, 17, 23); false for full-attention layers.
+    pub is_swa: bool
+    /// True for full-attention layers (5, 11, 17, 23); exact inverse of `is_swa`.
+    pub is_full: bool
+    /// True for looped core layers (`core_start <= layer_idx < core_end`, i.e., 6..18).
+    pub is_loop: bool
+    // Attention projections
+    pub attn_q: InkTensorRef
+    pub attn_k: InkTensorRef
+    pub attn_v: InkTensorRef
+    pub attn_output: InkTensorRef
+    pub attn_gate: InkTensorRef
+    pub attn_q_clip: InkTensorRef
+    pub attn_sink_proj: InkTensorRef
+    // Relative-position bias
+    pub attn_rel: InkTensorRef
+    pub attn_rel_bias: InkTensorRef
+    pub attn_rel_clip: InkTensorRef
+    // Short convolutions
+    pub attn_k_conv: InkTensorRef
+    pub attn_v_conv: InkTensorRef
+    pub attn_post_conv: InkTensorRef
+    pub ffn_post_conv: InkTensorRef
+    // Attention input norms & full-layer dynamic conv projections
+    pub attn_norm: InkTensorRef
+    pub attn_q_inp_norm: InkTensorRef
+    pub attn_k_inp_norm: InkTensorRef
+    pub attn_v_inp_norm: InkTensorRef
+    pub attn_k_conv_proj: InkTensorRef
+    pub attn_v_conv_proj: InkTensorRef
+    // Depth-mix queries
+    pub attn_res_query: InkTensorRef
+    pub ffn_res_query: InkTensorRef
+    // MoE FFN
+    pub ffn_norm: InkTensorRef
+    pub ffn_gate_inp: InkTensorRef
+    pub exp_probs_b: InkTensorRef
+    pub ffn_gate_up_exps: InkTensorRef
+    pub ffn_down_exps: InkTensorRef
+    // Loop tensors (layers 6..18)
+    pub loop_msg_query: InkTensorRef
+    pub loop_q: InkLoopCtrl
+    pub loop_k: InkLoopCtrl
+    pub loop_v: InkLoopCtrl
+    pub loop_ffn: InkLoopCtrl
+}
+
+/// Returns the loop controller triplet by index (0=q, 1=k, 2=v, 3=ffn).
+pub fn InkLayer.loop_ctrl(l: InkLayer, idx: u32) -> InkLoopCtrl fails { GpuError } {
+    match idx {
+        0 => l.loop_q,
+        1 => l.loop_k,
+        2 => l.loop_v,
+        3 => l.loop_ffn,
+        _ => fail GpuError { message: "invalid loop controller index $idx, want 0..4" },
+    }
+}
+
+pub struct InkWeights {
+    /// Kept on CPU (`win == INK_WIN_CPU`) so the 926 MB BF16 table does not consume GPU RAM.
+    pub token_embd: InkTensorRef
+    pub token_embd_norm: InkTensorRef
+    pub output: InkTensorRef
+    pub output_norm: InkTensorRef
+    pub output_res_query: InkTensorRef
+    pub layers: Vec<InkLayer>
+}
+
+pub struct InkMeta {
+    pub config: InkConfig
+    pub weights: InkWeights
+    pub windows: Vec<InkWindowPlan>
+    pub names: Vec<str>
+}
+
+pub struct InkModel {
+    pub config: InkConfig
+    pub path: str
+    pub file_len: u64
+    pub head: Vec<u8>
+    pub windows: Vec<InkWindow>
+    pub weights: InkWeights
+}
+
+/// State slot index for Inkling 2 Mini (24 layers, core [6, 18), 3 passes -> 48 slots):
+/// `pass == 0` -> `layer`; `pass >= 1` -> `24 + (pass - 1) * 12 + (layer - 6)`.
+pub fn ink_slot(pass: u32, layer: u32) -> u32 {
+    if pass == 0u32 { layer } else { 24u32 + (pass - 1u32) * 12u32 + (layer - 6u32) }
+}
+
+/// Checked state slot index for an arbitrary `InkConfig`.
+pub fn ink_slot_for(cfg: InkConfig, pass: u32, layer: u32) -> u32 fails { GpuError } {
+    if layer >= cfg.n_layer {
+        fail GpuError { message: "ink_slot layer $layer out of range (n_layer=${cfg.n_layer})" }
+    }
+    if pass == 0u32 { return layer }
+    if pass >= cfg.n_passes || layer < cfg.core_start || layer >= cfg.core_end {
+        fail GpuError { message: "ink_slot invalid (pass=$pass, layer=$layer) for core [${cfg.core_start}, ${cfg.core_end}) with ${cfg.n_passes} passes" }
+    }
+    cfg.n_layer + (pass - 1u32) * (cfg.core_end - cfg.core_start) + (layer - cfg.core_start)
+}
+
+/// Ordered `(pass, layer)` visit pairs for an arbitrary `InkConfig`.
+pub fn ink_visits_for(cfg: InkConfig) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(cfg.n_slots.to_u64())
+    for l in 0u32..cfg.core_start { out.push((0u32, l)) }
+    for p in 0u32..cfg.n_passes {
+        for l in cfg.core_start..cfg.core_end { out.push((p, l)) }
+    }
+    for l in cfg.core_end..cfg.n_layer { out.push((0u32, l)) }
+    out
+}
+
+/// Ordered 48 `(pass, layer)` visit pairs for Inkling 2 Mini:
+/// layers 0..6 (pass 0), then layers 6..18 for passes 0, 1, 2, then layers 18..24 (pass 0).
+pub fn ink_visits() -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(48u64)
+    for l in 0u32..6u32 { out.push((0u32, l)) }
+    for p in 0u32..3u32 {
+        for l in 6u32..18u32 { out.push((p, l)) }
+    }
+    for l in 18u32..24u32 { out.push((0u32, l)) }
+    out
+}
+
+/// Human-readable GGML type name for error messages (includes `Q2_0` = 42).
+pub fn ink_type_name(t: u32) -> str {
+    if t == 42u32 { return "Q2_0" }
+    q4_type_name(t)
+}
+
+priv fn ink_kv_u32(head: [u8], key: str) -> Option<u32> {
+    let .Some(e) = gguf.find_kv(head, key) else { return .None }
+    match e.value_type {
+        .Uint8 => match e.as_u8(head) { .Some(v) => .Some(v.to_u32()), .None => .None },
+        .Uint16 => match e.as_u16(head) { .Some(v) => .Some(v.to_u32()), .None => .None },
+        .Uint32 => e.as_u32(head),
+        .Int32 => {
+            let .Some(v) = e.as_i32(head) else { return .None }
+            if v < 0 { .None } else { .Some(v.to_u32()) }
+        }
+        .Uint64 => {
+            let .Some(v) = e.as_u64(head) else { return .None }
+            if v > INK_U32_MAX { .None } else { .Some(v.to_u32()) }
+        }
+        .Int64 => {
+            let .Some(v) = e.as_i64(head) else { return .None }
+            if v < 0 || v > INK_U32_MAX.to_i64() { .None } else { .Some(v.to_u32()) }
+        }
+        _ => .None,
+    }
+}
+
+priv fn ink_need_u32(head: [u8], key: str) -> u32 fails { GpuError } {
+    let .Some(v) = ink_kv_u32(head, key) else { fail GpuError { message: "missing or invalid GGUF key $key" } }
+    v
+}
+
+priv fn ink_need_nonzero(head: [u8], key: str) -> u32 fails { GpuError } {
+    let v = ink_need_u32(head, key)?
+    if v == 0 { fail GpuError { message: "GGUF key $key must be greater than zero" } }
+    v
+}
+
+priv fn ink_need_f32(head: [u8], key: str) -> f32 fails { GpuError } {
+    let .Some(v) = gguf.get_f32(head, key) else { fail GpuError { message: "missing or invalid GGUF key $key" } }
+    if !std.f32.is_finite(v) { fail GpuError { message: "GGUF key $key must be finite" } }
+    v
+}
+
+priv fn ink_opt_f32(head: [u8], key: str, def: f32) -> f32 fails { GpuError } {
+    let .Some(e) = gguf.find_kv(head, key) else { return def }
+    let .Some(v) = e.as_f32(head) else { fail GpuError { message: "GGUF key $key must be f32" } }
+    if !std.f32.is_finite(v) { fail GpuError { message: "GGUF key $key must be finite" } }
+    v
+}
+
+priv fn ink_opt_bool(head: [u8], key: str, def: bool) -> bool fails { GpuError } {
+    let .Some(e) = gguf.find_kv(head, key) else { return def }
+    let .Some(v) = e.as_bool(head) else { fail GpuError { message: "GGUF key $key must be bool" } }
+    v
+}
+
+priv fn ink_read_u32_array(head: [u8], key: str) -> Option<Vec<u32>> fails { GpuError } {
+    let .Some(a) = gguf.get_array_info(head, key) else { return .None }
+    let esz = a.elem_type.scalar_size()
+    if esz == 0 || a.count > (head.len() - a.data_offset) / esz {
+        fail GpuError { message: "bad array metadata in GGUF key $key" }
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(a.count)
+    for i in 0u64..a.count {
+        let off = a.data_offset + i * esz
+        let val: u32 = match a.elem_type {
+            .Uint32 => std.bytes.load_u32_le(head, off),
+            .Int32 => {
+                let x = std.bytes.load_u32_le(head, off).to_i32()
+                if x < 0 { fail GpuError { message: "negative entry in GGUF key $key" } }
+                x.to_u32()
+            }
+            .Uint64 => {
+                let x = std.bytes.load_u64_le(head, off)
+                if x > INK_U32_MAX { fail GpuError { message: "value overflow in GGUF key $key" } }
+                x.to_u32()
+            }
+            .Int64 => {
+                let x = std.bytes.load_u64_le(head, off).to_i64()
+                if x < 0 || x > INK_U32_MAX.to_i64() { fail GpuError { message: "value out of range in GGUF key $key" } }
+                x.to_u32()
+            }
+            _ => fail GpuError { message: "unsupported array element type in GGUF key $key" },
+        }
+        out.push(val)
+    }
+    .Some(move out)
+}
+
+priv fn ink_need_u32_or_arr(head: [u8], key: str, n_layer: u32) -> Vec<u32> fails { GpuError } {
+    if ink_kv_u32(head, key) is .Some(v) {
+        return Vec.filled(n_layer.to_u64(), v)
+    }
+    if ink_read_u32_array(head, key)? is .Some(arr) {
+        if arr.len() != n_layer.to_u64() {
+            fail GpuError { message: "GGUF key $key has ${arr.len()} entries, want $n_layer" }
+        }
+        return arr
+    }
+    fail GpuError { message: "missing or invalid GGUF key $key" }
+}
+
+priv fn ink_need_bool_array(head: [u8], key: str, want_len: u64) -> Vec<bool> fails { GpuError } {
+    let .Some(a) = gguf.get_array_info(head, key) else {
+        fail GpuError { message: "missing GGUF key $key" }
+    }
+    if a.elem_type != gguf.ValueType.Bool || a.count > head.len() - a.data_offset {
+        fail GpuError { message: "bad bool array in GGUF key $key" }
+    }
+    if a.count != want_len {
+        fail GpuError { message: "GGUF key $key has ${a.count} entries, want $want_len" }
+    }
+    let out: Vec<bool> = Vec.with_capacity<bool>(a.count)
+    for i in 0u64..a.count {
+        let b = head[a.data_offset + i]
+        if b > 1u8 { fail GpuError { message: "invalid bool byte in GGUF key $key" } }
+        out.push(b == 1u8)
+    }
+    out
+}
+
+/// Supported GGML weight types for Inkling 2 linear projections and experts (includes `Q2_0` = 42).
+priv fn ink_weight_type_ok(t: u32) -> bool {
+    t == 0 || t == 1 || t == 2 || t == 3 || t == 6 || t == 7 || t == 8 || t == 10 || t == 11 || t == 12
+        || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22
+        || t == 23 || t == 29 || t == 30 || t == 42
+}
+
+priv fn ink_parse_config(head: [u8], data_offset: u64) -> InkConfig fails { GpuError } {
+    let .Some(arch) = gguf.get_str(head, "general.architecture") else {
+        fail GpuError { message: "missing GGUF key general.architecture" }
+    }
+    if arch != "inkling2_loop" {
+        fail GpuError { message: "unsupported architecture $arch, want inkling2_loop" }
+    }
+    let split_count = ink_kv_u32(head, "split.count") ?? 1u32
+    let split_no = ink_kv_u32(head, "split.no") ?? 0u32
+    if split_count != 1u32 || split_no != 0u32 {
+        fail GpuError { message: "inkling2_loop must be a single GGUF file (got split.no=$split_no split.count=$split_count)" }
+    }
+    let n_layer = ink_need_nonzero(head, "inkling2_loop.block_count")?
+    if n_layer.to_u64() > INK_MAX_LAYERS {
+        fail GpuError { message: "inkling2_loop.block_count ($n_layer) exceeds maximum $INK_MAX_LAYERS" }
+    }
+    let nextn = ink_kv_u32(head, "inkling2_loop.nextn_predict_layers") ?? 0u32
+    if nextn != 0u32 {
+        fail GpuError { message: "inkling2_loop does not support nextn_predict_layers ($nextn)" }
+    }
+    let context_length = ink_kv_u32(head, "inkling2_loop.context_length") ?? 0u32
+    let n_embd = ink_need_nonzero(head, "inkling2_loop.embedding_length")?
+    let n_head_arr = ink_need_u32_or_arr(head, "inkling2_loop.attention.head_count", n_layer)?
+    let n_head_kv_arr = ink_need_u32_or_arr(head, "inkling2_loop.attention.head_count_kv", n_layer)?
+    let heads = n_head_arr[0]
+    let kv_heads = n_head_kv_arr[0]
+    if heads == 0u32 {
+        fail GpuError { message: "inkling2_loop.attention.head_count must be > 0" }
+    }
+    let key_dim = ink_kv_u32(head, "inkling2_loop.attention.key_length") ?? (n_embd / heads)
+    let val_dim = ink_kv_u32(head, "inkling2_loop.attention.value_length") ?? key_dim
+    let key_dim_swa = ink_kv_u32(head, "inkling2_loop.attention.key_length_swa") ?? key_dim
+    let val_dim_swa = ink_kv_u32(head, "inkling2_loop.attention.value_length_swa") ?? key_dim_swa
+    if key_dim == 0 || val_dim == 0 || key_dim_swa == 0 || val_dim_swa == 0 {
+        fail GpuError { message: "invalid attention head dims key=$key_dim val=$val_dim swa=($key_dim_swa,$val_dim_swa)" }
+    }
+    let norm_eps = ink_need_f32(head, "inkling2_loop.attention.layer_norm_rms_epsilon")?
+    let qk_clip = ink_need_f32(head, "inkling2_loop.attention.qk_clip")?
+    let attn_res_block_size = ink_need_nonzero(head, "inkling2_loop.attn_res.block_size")?
+    let shortconv_l_cache = ink_need_u32(head, "inkling2_loop.shortconv.l_cache")?
+    let n_relative = ink_need_nonzero(head, "inkling2_loop.attention.relative_length")?
+    let n_relative_extent = ink_need_nonzero(head, "inkling2_loop.attention.relative_extent")?
+    let relative_clip = ink_need_f32(head, "inkling2_loop.attention.relative_clip")?
+    let log_scale_floor = ink_need_nonzero(head, "inkling2_loop.attention.log_scale_floor")?
+    let log_scale_alpha = ink_need_f32(head, "inkling2_loop.attention.log_scale_alpha")?
+    let n_vocab_padded = ink_need_nonzero(head, "inkling2_loop.vocab_size")?
+    let n_vocab_unpadded = ink_need_nonzero(head, "inkling2_loop.vocab_size_unpadded")?
+    let n_expert = ink_need_nonzero(head, "inkling2_loop.expert_count")?
+    let n_expert_used_arr = ink_need_u32_or_arr(head, "inkling2_loop.expert_used_count", n_layer)?
+    let n_ff_exp_arr = ink_need_u32_or_arr(head, "inkling2_loop.expert_feed_forward_length", n_layer)?
+    let situ_beta = ink_need_f32(head, "inkling2_loop.activation.situ_beta")?
+    let situ_linear_beta = ink_need_f32(head, "inkling2_loop.activation.situ_linear_beta")?
+    let expert_weights_scale = ink_opt_f32(head, "inkling2_loop.expert_weights_scale", 1.0f32)?
+    let final_logit_softcapping = ink_opt_f32(head, "inkling2_loop.final_logit_softcapping", 0.0f32)?
+    let n_swa = ink_need_nonzero(head, "inkling2_loop.attention.sliding_window")?
+    let is_swa = ink_need_bool_array(head, "inkling2_loop.attention.sliding_window_pattern", n_layer.to_u64())?
+
+    // Validation rules from llama_model_inkling2::load_arch_hparams
+    if shortconv_l_cache < 2u32 || shortconv_l_cache > 64u32
+        || n_relative_extent.to_u64() > INK_I32_MAX || n_swa.to_u64() > INK_I32_MAX
+        || n_vocab_unpadded > n_vocab_padded {
+        fail GpuError { message: "inkling2: invalid dimensions, vocabulary, or shortconv cache length" }
+    }
+    if norm_eps <= 0.0f32 || qk_clip <= 0.0f32 || relative_clip <= 0.0f32 || situ_beta <= 0.0f32 || situ_linear_beta <= 0.0f32 {
+        fail GpuError { message: "inkling2: normalization, clipping and scaling parameters must be finite and positive" }
+    }
+    if log_scale_alpha < 0.0f32 || expert_weights_scale < 0.0f32 || final_logit_softcapping < 0.0f32 {
+        fail GpuError { message: "inkling2: negative scale or softcapping parameter" }
+    }
+    let .Some(toks) = gguf.get_array_info(head, "tokenizer.ggml.tokens") else {
+        fail GpuError { message: "missing GGUF key tokenizer.ggml.tokens" }
+    }
+    if toks.count != n_vocab_unpadded.to_u64() {
+        fail GpuError { message: "inkling2: tokenizer size (${toks.count}) must equal vocab_size_unpadded ($n_vocab_unpadded)" }
+    }
+
+    let n_channels_max: u64 = 0
+    for il in 0u64..n_layer.to_u64() {
+        let nh = n_head_arr[il]
+        let nhkv = n_head_kv_arr[il]
+        let hdk = if is_swa[il] { key_dim_swa } else { key_dim }
+        let hdv = if is_swa[il] { val_dim_swa } else { val_dim }
+        let eu = n_expert_used_arr[il]
+        let ff = n_ff_exp_arr[il]
+        if nh == 0 || nhkv == 0 || nh % nhkv != 0 || hdk != hdv || eu == 0 || eu > n_expert || ff == 0 {
+            fail GpuError { message: "inkling2: invalid attention or expert dimensions at layer $il" }
+        }
+        let kv_gqa = ink_mul_u32(hdk, nhkv, "head_dim * n_head_kv")?
+        let ch = 2u64 * kv_gqa.to_u64() + 2u64 * n_embd.to_u64()
+        if ch > n_channels_max { n_channels_max = ch }
+    }
+    let l_minus_1 = (shortconv_l_cache - 1u32).to_u64()
+    if n_channels_max > INK_U32_MAX / l_minus_1 {
+        fail GpuError { message: "inkling2: convolution state is too large" }
+    }
+
+    // Loop rules from llama_model_inkling2_loop::load_arch_hparams
+    let core_start = ink_need_u32(head, "inkling2_loop.loop.start")?
+    let core_end = ink_need_u32(head, "inkling2_loop.loop.end")?
+    let n_passes = ink_need_u32(head, "inkling2_loop.loop.count")?
+    let gate_rank = ink_need_u32(head, "inkling2_loop.loop.gate_rank")?
+    let loop_varying = ink_opt_bool(head, "inkling2_loop.loop.varying", false)?
+    let min_passes = if loop_varying { 1u32 } else { 2u32 }
+    if n_passes < min_passes || gate_rank == 0 || core_start == 0 || core_start >= core_end || core_end > n_layer
+        || core_start % attn_res_block_size != 0 || core_end % attn_res_block_size != 0 {
+        fail GpuError { message: "inkling2_loop: invalid loop core [$core_start, $core_end) with block size $attn_res_block_size, $n_passes passes, gate rank $gate_rank for $n_layer layers" }
+    }
+    let core_len = (core_end - core_start).to_u64()
+    let extra_passes = (n_passes - 1u32).to_u64()
+    if extra_passes > INK_MAX_LAYERS || core_len * extra_passes > INK_MAX_LAYERS {
+        fail GpuError { message: "inkling2_loop: cache slots exceed maximum $INK_MAX_LAYERS" }
+    }
+    let n_slots_u64 = n_layer.to_u64() + extra_passes * core_len
+    if n_slots_u64 > INK_MAX_LAYERS {
+        fail GpuError { message: "inkling2_loop: $n_slots_u64 cache slots exceed maximum $INK_MAX_LAYERS" }
+    }
+
+    let eos = ink_need_u32(head, "tokenizer.ggml.eos_token_id")?
+    let bos = bos_id(head, eos)?
+    if eos >= n_vocab_unpadded || bos >= n_vocab_unpadded {
+        fail GpuError { message: "BOS/EOS token id ($bos/$eos) outside unpadded vocab $n_vocab_unpadded" }
+    }
+
+    InkConfig {
+        n_layer: n_layer,
+        n_slots: n_slots_u64.to_u32(),
+        context_length: context_length,
+        n_embd: n_embd,
+        heads: heads,
+        kv_heads: kv_heads,
+        key_dim: key_dim,
+        val_dim: val_dim,
+        key_dim_swa: key_dim_swa,
+        val_dim_swa: val_dim_swa,
+        n_head_arr: n_head_arr,
+        n_head_kv_arr: n_head_kv_arr,
+        n_vocab_padded: n_vocab_padded,
+        n_vocab_unpadded: n_vocab_unpadded,
+        bos: bos,
+        eos: eos,
+        norm_eps: norm_eps,
+        qk_clip: qk_clip,
+        attn_res_block_size: attn_res_block_size,
+        shortconv_l_cache: shortconv_l_cache,
+        n_sconv_channels: n_channels_max,
+        n_relative: n_relative,
+        n_relative_extent: n_relative_extent,
+        relative_clip: relative_clip,
+        log_scale_floor: log_scale_floor,
+        log_scale_alpha: log_scale_alpha,
+        n_swa: n_swa,
+        is_swa: is_swa,
+        n_expert: n_expert,
+        n_expert_used: n_expert_used_arr[0],
+        n_expert_used_arr: n_expert_used_arr,
+        n_ff_exp: n_ff_exp_arr[0],
+        n_ff_exp_arr: n_ff_exp_arr,
+        situ_beta: situ_beta,
+        situ_linear_beta: situ_linear_beta,
+        expert_weights_scale: expert_weights_scale,
+        final_logit_softcapping: final_logit_softcapping,
+        core_start: core_start,
+        core_end: core_end,
+        n_passes: n_passes,
+        gate_rank: gate_rank,
+        loop_varying: loop_varying,
+        data_offset: data_offset,
+    }
+}
+
+priv fn ink_to_ref(t: gguf.TensorInfo, data_offset: u64) -> InkTensorRef fails { GpuError } {
+    if t.n_dims == 0 || t.n_dims > 4 {
+        fail GpuError { message: "unsupported tensor rank ${t.n_dims}" }
+    }
+    if t.n_dims == 4 && t.dims[3] != 1 {
+        fail GpuError { message: "unexpected 4th dimension ${t.dims[3]}" }
+    }
+    let d0 = t.dims[0]
+    let d1 = if t.n_dims >= 2 { t.dims[1] } else { 1u64 }
+    let d2 = if t.n_dims >= 3 { t.dims[2] } else { 1u64 }
+    if d0 == 0 || d1 == 0 || d2 == 0 || d0 > INK_U32_MAX || d1 > INK_U32_MAX || d2 > INK_U32_MAX {
+        fail GpuError { message: "tensor dimension out of range [$d0, $d1, $d2]" }
+    }
+    let .Some(lay) = gguf.block_layout(t.elem_type) else {
+        fail GpuError { message: "unknown GGML tensor type ${t.elem_type}" }
+    }
+    if d0 % lay.elements != 0 {
+        fail GpuError { message: "tensor inner dim $d0 not divisible by block size ${lay.elements} for type ${ink_type_name(t.elem_type)}" }
+    }
+    let rows_total = d1 * d2
+    let want_rb = (d0 / lay.elements) * lay.bytes
+    if want_rb > INK_U32_MAX || rows_total == 0 || t.byte_len % rows_total != 0 || t.byte_len / rows_total != want_rb {
+        fail GpuError { message: "tensor byte_len ${t.byte_len} mismatches layout (rows=$rows_total, row_bytes=$want_rb)" }
+    }
+    if data_offset > 18_446_744_073_709_551_615u64 - t.offset {
+        fail GpuError { message: "tensor file offset overflow" }
+    }
+    let file_off = data_offset + t.offset
+    if file_off > 18_446_744_073_709_551_615u64 - t.byte_len {
+        fail GpuError { message: "tensor end offset overflow" }
+    }
+    InkTensorRef {
+        win: INK_WIN_CPU,
+        off: 0,
+        file_off: file_off,
+        byte_len: t.byte_len,
+        ggml_type: t.elem_type,
+        n_in: d0.to_u32(),
+        n_out: d1.to_u32(),
+        n_exps: d2.to_u32(),
+        row_bytes: want_rb.to_u32(),
+        exp_bytes: want_rb * d1,
+    }
+}
+
+@derive(Copy)
+priv struct InkSpanRec {
+    start: u64
+    end: u64
+    idx: u64
+}
+
+priv fn ink_check_no_overlaps(names: [str], refs: [InkTensorRef]) -> () fails { GpuError } {
+    let n = refs.len()
+    if n < 2 { return }
+    let spans: Vec<InkSpanRec> = Vec.with_capacity<InkSpanRec>(n)
+    for i in 0u64..n {
+        let r = refs[i]
+        spans.push(InkSpanRec { start: r.file_off, end: r.file_off + r.byte_len, idx: i })
+    }
+    std.slice.sort_by(mut spans.view_of_mut(), |a, b| {
+        if a.start < b.start { .Less } else if a.start > b.start { .Greater } else if a.end < b.end { .Less } else if a.end > b.end { .Greater } else { .Equal }
+    })
+    for i in 1u64..n {
+        if spans[i].start < spans[i - 1].end {
+            fail GpuError { message: "overlapping tensor payloads: ${names[spans[i - 1].idx]} and ${names[spans[i].idx]}" }
+        }
+    }
+}
+
+priv fn ink_need_tensor(index: Map<str, u64>, refs: [InkTensorRef], name: str) -> InkTensorRef fails { GpuError } {
+    let .Some(i) = index.lookup(name) else { fail GpuError { message: "missing tensor $name" } }
+    refs[i]
+}
+
+priv fn ink_need_weight(index: Map<str, u64>, refs: [InkTensorRef], name: str, want_in: u32, want_out: u32) -> InkTensorRef fails { GpuError } {
+    let t = ink_need_tensor(index, refs, name)?
+    if !ink_weight_type_ok(t.ggml_type) {
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${ink_type_name(t.ggml_type)}) in $name" }
+    }
+    if t.n_in != want_in || t.n_out != want_out || t.n_exps != 1 {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}, ${t.n_exps}] for $name, want [$want_in, $want_out, 1]" }
+    }
+    t
+}
+
+priv fn ink_need_f32_1d(index: Map<str, u64>, refs: [InkTensorRef], name: str, want_in: u32) -> InkTensorRef fails { GpuError } {
+    let t = ink_need_tensor(index, refs, name)?
+    if t.ggml_type != 0u32 {
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${ink_type_name(t.ggml_type)}) in $name, want F32" }
+    }
+    if t.n_in != want_in || t.n_out != 1 || t.n_exps != 1 {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}, ${t.n_exps}] for $name, want [$want_in, 1, 1]" }
+    }
+    t
+}
+
+priv fn ink_need_f32_2d(index: Map<str, u64>, refs: [InkTensorRef], name: str, want_in: u32, want_out: u32) -> InkTensorRef fails { GpuError } {
+    let t = ink_need_tensor(index, refs, name)?
+    if t.ggml_type != 0u32 {
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${ink_type_name(t.ggml_type)}) in $name, want F32" }
+    }
+    if t.n_in != want_in || t.n_out != want_out || t.n_exps != 1 {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}, ${t.n_exps}] for $name, want [$want_in, $want_out, 1]" }
+    }
+    t
+}
+
+priv fn ink_need_exps(index: Map<str, u64>, refs: [InkTensorRef], name: str, want_in: u32, want_out: u32, want_exps: u32) -> InkTensorRef fails { GpuError } {
+    let t = ink_need_tensor(index, refs, name)?
+    if !ink_weight_type_ok(t.ggml_type) {
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${ink_type_name(t.ggml_type)}) in $name" }
+    }
+    if t.n_in != want_in || t.n_out != want_out || t.n_exps != want_exps {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}, ${t.n_exps}] for $name, want [$want_in, $want_out, $want_exps]" }
+    }
+    t
+}
+
+priv fn ink_align_down(off: u64, page: u64) -> u64 { (off / page) * page }
+
+priv fn ink_align_up(off: u64, page: u64) -> u64 {
+    let rem = off % page
+    if rem == 0 { off } else { off + (page - rem) }
+}
+
+/// Plans page-aligned Metal windows over `gpu_refs` (each tensor fully inside one window, cut strictly between tensors).
+/// Unused gaps `>= 16 MiB` (such as CPU-resident `token_embd`) also start a fresh window to save GPU memory.
+pub fn plan_ink_windows(gpu_refs: [InkTensorRef], file_len: u64, page_size: u64, max_window: u64) -> Vec<InkWindowPlan> fails { GpuError } {
+    if page_size == 0 || (page_size & (page_size - 1)) != 0 {
+        fail GpuError { message: "invalid page size $page_size" }
+    }
+    if max_window < page_size {
+        fail GpuError { message: "max_window ($max_window) smaller than page size ($page_size)" }
+    }
+    let spans: Vec<InkSpanRec> = Vec.with_capacity<InkSpanRec>(gpu_refs.len())
+    for i in 0u64..gpu_refs.len() {
+        let r = gpu_refs[i]
+        if r.n_in == 0 || r.byte_len == 0 { continue }
+        spans.push(InkSpanRec { start: r.file_off, end: r.file_off + r.byte_len, idx: i })
+    }
+    if spans.is_empty() { return [] }
+    std.slice.sort_by(mut spans.view_of_mut(), |a, b| {
+        if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal }
+    })
+    let out: Vec<InkWindowPlan> = []
+    let cur_win_start: u64 = ink_align_down(spans[0].start, page_size)
+    let cur_win_end: u64 = std.num.min(file_len, ink_align_up(spans[0].end, page_size))
+    let prev_end: u64 = spans[0].end
+    if cur_win_end - cur_win_start > max_window {
+        fail GpuError { message: "single tensor (${cur_win_end - cur_win_start} bytes aligned) exceeds max Metal buffer $max_window" }
+    }
+    for i in 1u64..spans.len() {
+        let s = spans[i].start
+        let e = spans[i].end
+        let aligned_s = ink_align_down(s, page_size)
+        let aligned_e = std.num.min(file_len, ink_align_up(e, page_size))
+        let big_gap = s > prev_end && (s - prev_end) >= INK_GAP_SPLIT_BYTES
+        let too_big = aligned_e > cur_win_start && (aligned_e - cur_win_start) > max_window
+        if big_gap || too_big {
+            out.push(InkWindowPlan { file_off: cur_win_start, len: cur_win_end - cur_win_start })
+            cur_win_start = aligned_s
+            cur_win_end = aligned_e
+            if cur_win_end - cur_win_start > max_window {
+                fail GpuError { message: "single tensor (${cur_win_end - cur_win_start} bytes aligned) exceeds max Metal buffer $max_window" }
+            }
+        } else {
+            if aligned_e > cur_win_end { cur_win_end = aligned_e }
+        }
+        if e > prev_end { prev_end = e }
+    }
+    out.push(InkWindowPlan { file_off: cur_win_start, len: cur_win_end - cur_win_start })
+    out
+}
+
+priv fn ink_assign_win(t: InkTensorRef, wins: [InkWindowPlan]) -> InkTensorRef fails { GpuError } {
+    if t.n_in == 0 { return t }
+    let end = t.file_off + t.byte_len
+    for i in 0u64..wins.len() {
+        let w = wins[i]
+        if t.file_off >= w.file_off && end <= w.file_off + w.len {
+            let out = t
+            out.win = i.to_u32()
+            out.off = t.file_off - w.file_off
+            return out
+        }
+    }
+    fail GpuError { message: "tensor at [${t.file_off}..$end) did not fit any planned Metal window" }
+}
+
+priv fn ink_assign_ctrl(c: InkLoopCtrl, wins: [InkWindowPlan]) -> InkLoopCtrl fails { GpuError } {
+    InkLoopCtrl {
+        down: ink_assign_win(c.down, wins)?,
+        gain: ink_assign_win(c.gain, wins)?,
+        forget: ink_assign_win(c.forget, wins)?,
+    }
+}
+
+priv fn ink_assign_layer(l: InkLayer, wins: [InkWindowPlan]) -> InkLayer fails { GpuError } {
+    InkLayer {
+        layer_idx: l.layer_idx,
+        is_swa: l.is_swa,
+        is_full: l.is_full,
+        is_loop: l.is_loop,
+        attn_q: ink_assign_win(l.attn_q, wins)?,
+        attn_k: ink_assign_win(l.attn_k, wins)?,
+        attn_v: ink_assign_win(l.attn_v, wins)?,
+        attn_output: ink_assign_win(l.attn_output, wins)?,
+        attn_gate: ink_assign_win(l.attn_gate, wins)?,
+        attn_q_clip: ink_assign_win(l.attn_q_clip, wins)?,
+        attn_sink_proj: ink_assign_win(l.attn_sink_proj, wins)?,
+        attn_rel: ink_assign_win(l.attn_rel, wins)?,
+        attn_rel_bias: ink_assign_win(l.attn_rel_bias, wins)?,
+        attn_rel_clip: ink_assign_win(l.attn_rel_clip, wins)?,
+        attn_k_conv: ink_assign_win(l.attn_k_conv, wins)?,
+        attn_v_conv: ink_assign_win(l.attn_v_conv, wins)?,
+        attn_post_conv: ink_assign_win(l.attn_post_conv, wins)?,
+        ffn_post_conv: ink_assign_win(l.ffn_post_conv, wins)?,
+        attn_norm: ink_assign_win(l.attn_norm, wins)?,
+        attn_q_inp_norm: ink_assign_win(l.attn_q_inp_norm, wins)?,
+        attn_k_inp_norm: ink_assign_win(l.attn_k_inp_norm, wins)?,
+        attn_v_inp_norm: ink_assign_win(l.attn_v_inp_norm, wins)?,
+        attn_k_conv_proj: ink_assign_win(l.attn_k_conv_proj, wins)?,
+        attn_v_conv_proj: ink_assign_win(l.attn_v_conv_proj, wins)?,
+        attn_res_query: ink_assign_win(l.attn_res_query, wins)?,
+        ffn_res_query: ink_assign_win(l.ffn_res_query, wins)?,
+        ffn_norm: ink_assign_win(l.ffn_norm, wins)?,
+        ffn_gate_inp: ink_assign_win(l.ffn_gate_inp, wins)?,
+        exp_probs_b: ink_assign_win(l.exp_probs_b, wins)?,
+        ffn_gate_up_exps: ink_assign_win(l.ffn_gate_up_exps, wins)?,
+        ffn_down_exps: ink_assign_win(l.ffn_down_exps, wins)?,
+        loop_msg_query: ink_assign_win(l.loop_msg_query, wins)?,
+        loop_q: ink_assign_ctrl(l.loop_q, wins)?,
+        loop_k: ink_assign_ctrl(l.loop_k, wins)?,
+        loop_v: ink_assign_ctrl(l.loop_v, wins)?,
+        loop_ffn: ink_assign_ctrl(l.loop_ffn, wins)?,
+    }
+}
+
+priv fn ink_push_layer_refs(l: InkLayer, mut dst: Vec<InkTensorRef>) {
+    for r in [l.attn_q, l.attn_k, l.attn_v, l.attn_output, l.attn_gate,
+              l.attn_q_clip, l.attn_sink_proj, l.attn_rel, l.attn_rel_bias, l.attn_rel_clip,
+              l.attn_k_conv, l.attn_v_conv, l.attn_post_conv, l.ffn_post_conv,
+              l.attn_norm, l.attn_q_inp_norm, l.attn_k_inp_norm, l.attn_v_inp_norm,
+              l.attn_k_conv_proj, l.attn_v_conv_proj, l.attn_res_query, l.ffn_res_query,
+              l.ffn_norm, l.ffn_gate_inp, l.exp_probs_b, l.ffn_gate_up_exps, l.ffn_down_exps,
+              l.loop_msg_query,
+              l.loop_q.down, l.loop_q.gain, l.loop_q.forget,
+              l.loop_k.down, l.loop_k.gain, l.loop_k.forget,
+              l.loop_v.down, l.loop_v.gain, l.loop_v.forget,
+              l.loop_ffn.down, l.loop_ffn.gain, l.loop_ffn.forget] {
+        if r.n_in > 0 { dst.push(r) }
+    }
+}
+
+priv fn ink_mul_u32(a: u32, b: u32, what: str) -> u32 fails { GpuError } {
+    let p = a.to_u64() * b.to_u64()
+    if p > INK_U32_MAX { fail GpuError { message: "dimension overflow in $what ($a * $b)" } }
+    p.to_u32()
+}
+
+priv fn ink_need_ctrl(index: Map<str, u64>, refs: [InkTensorRef], p: str, ch: str, n_embd: u32, rank: u32) -> InkLoopCtrl fails { GpuError } {
+    let embd2 = ink_mul_u32(2u32, n_embd, "2*n_embd")?
+    InkLoopCtrl {
+        down: ink_need_weight(index, refs, "${p}loop_${ch}_ctrl_down.weight", embd2, rank)?,
+        gain: ink_need_weight(index, refs, "${p}loop_${ch}_ctrl_gain.weight", rank, n_embd)?,
+        forget: ink_need_weight(index, refs, "${p}loop_${ch}_ctrl_forget.weight", rank, n_embd)?,
+    }
+}
+
+/// Validates the GGUF header of an Inkling 2 Mini (`inkling2_loop`) model and plans page-aligned Metal windows.
+/// Keeps `token_embd.weight` CPU-side (`win == INK_WIN_CPU`) so the 926 MB BF16 table is read on demand via `pread`.
+pub fn parse_ink_meta(head: [u8], file_len: u64, page_size: u64, max_window: u64) -> InkMeta fails { GpuError } {
+    let info = gguf.inspect(head, file_len)
+    if !info.is_ok() {
+        let why = match info.status {
+            gguf.Status.BadMagic => "not a GGUF file (bad magic)",
+            gguf.Status.TruncatedFile => "truncated GGUF file",
+            gguf.Status.NeedMoreBytes => "truncated GGUF file",
+            _ => "invalid GGUF header",
+        }
+        fail GpuError { message: "$why: ${std.text.show(info.status)}" }
+    }
+    let cfg = ink_parse_config(head, info.data_offset)?
+    let names: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+    let refs: Vec<InkTensorRef> = []
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "tensor name is not UTF-8" } }
+        let r = ink_to_ref(t, info.data_offset)?
+        let end = r.file_off + r.byte_len
+        if file_len > 0 && end > file_len {
+            fail GpuError { message: "tensor $name extends past end of file ($end > $file_len)" }
+        }
+        if index.contains(name) { fail GpuError { message: "duplicate tensor $name" } }
+        if !ink_weight_type_ok(r.ggml_type) {
+            fail GpuError { message: "unsupported tensor type ${r.ggml_type} (${ink_type_name(r.ggml_type)}) in $name" }
+        }
+        index.insert(name.clone(), refs.len())
+        names.push(name)
+        refs.push(r)
+    }
+    if refs.len() != info.tensor_count {
+        fail GpuError { message: "tensor table ended early (${refs.len()} != ${info.tensor_count})" }
+    }
+    ink_check_no_overlaps(names, refs)?
+
+    let token_embd = ink_need_weight(index, refs, "token_embd.weight", cfg.n_embd, cfg.n_vocab_padded)?
+    let token_embd_norm = ink_need_f32_1d(index, refs, "token_embd_norm.weight", cfg.n_embd)?
+    let output = ink_need_weight(index, refs, "output.weight", cfg.n_embd, cfg.n_vocab_padded)?
+    let output_norm = ink_need_f32_1d(index, refs, "output_norm.weight", cfg.n_embd)?
+    let output_res_query = ink_need_f32_1d(index, refs, "output_res_query.weight", cfg.n_embd)?
+
+    let gpu_refs: Vec<InkTensorRef> = [token_embd_norm, output, output_norm, output_res_query]
+    let none = ink_none_ref()
+    let none_ctrl = ink_none_ctrl()
+    let layers: Vec<InkLayer> = Vec.with_capacity<InkLayer>(cfg.n_layer.to_u64())
+
+    for l in 0u32..cfg.n_layer {
+        let p = "blk.$l."
+        let lu = l.to_u64()
+        let is_swa = cfg.is_swa[lu]
+        let is_full = !is_swa
+        let is_loop = l >= cfg.core_start && l < cfg.core_end
+        let n_head = cfg.n_head_arr[lu]
+        let n_head_kv = cfg.n_head_kv_arr[lu]
+        let hd = if is_swa { cfg.key_dim_swa } else { cfg.key_dim }
+        let n_ff_exp = cfg.n_ff_exp_arr[lu]
+        let n_extent = if is_swa { cfg.n_swa } else { cfg.n_relative_extent }
+        let q_dim = ink_mul_u32(hd, n_head, "head_dim * n_head")?
+        let kv_dim = ink_mul_u32(hd, n_head_kv, "head_dim * n_head_kv")?
+        let rel_dim = ink_mul_u32(cfg.n_relative, n_head, "n_relative * n_head")?
+        let conv_kv_dim = ink_mul_u32(cfg.shortconv_l_cache, n_head_kv, "n_conv * n_head_kv")?
+        let ff_exp2 = ink_mul_u32(2u32, n_ff_exp, "2 * n_ff_exp")?
+
+        let attn_q = ink_need_weight(index, refs, "${p}attn_q.weight", cfg.n_embd, q_dim)?
+        let attn_k = ink_need_weight(index, refs, "${p}attn_k.weight", cfg.n_embd, kv_dim)?
+        let attn_v = ink_need_weight(index, refs, "${p}attn_v.weight", cfg.n_embd, kv_dim)?
+        let attn_output = ink_need_weight(index, refs, "${p}attn_output.weight", q_dim, cfg.n_embd)?
+        let attn_gate = ink_need_weight(index, refs, "${p}attn_gate.weight", cfg.n_embd, q_dim)?
+        let attn_q_clip = ink_need_f32_2d(index, refs, "${p}attn_q_clip.weight", hd, n_head)?
+        let attn_sink_proj = ink_need_weight(index, refs, "${p}attn_sink_proj.weight", cfg.n_embd, n_head)?
+        let attn_rel = ink_need_weight(index, refs, "${p}attn_rel.weight", cfg.n_embd, rel_dim)?
+        let attn_rel_bias = ink_need_f32_2d(index, refs, "${p}attn_rel_bias.weight", cfg.n_relative, n_extent)?
+        let attn_rel_clip = ink_need_f32_2d(index, refs, "${p}attn_rel_clip.weight", cfg.n_relative, n_head)?
+
+        let attn_k_conv = ink_need_f32_2d(index, refs, "${p}attn_k_conv.weight", cfg.shortconv_l_cache, kv_dim)?
+        let attn_v_conv = ink_need_f32_2d(index, refs, "${p}attn_v_conv.weight", cfg.shortconv_l_cache, kv_dim)?
+        let attn_post_conv = ink_need_f32_2d(index, refs, "${p}attn_post_conv.weight", cfg.shortconv_l_cache, cfg.n_embd)?
+        let ffn_post_conv = ink_need_f32_2d(index, refs, "${p}ffn_post_conv.weight", cfg.shortconv_l_cache, cfg.n_embd)?
+
+        let attn_norm = none
+        let attn_q_inp_norm = none
+        let attn_k_inp_norm = none
+        let attn_v_inp_norm = none
+        let attn_k_conv_proj = none
+        let attn_v_conv_proj = none
+        if is_swa {
+            attn_norm = ink_need_f32_1d(index, refs, "${p}attn_norm.weight", cfg.n_embd)?
+        } else {
+            attn_q_inp_norm = ink_need_f32_1d(index, refs, "${p}attn_q_inp_norm.weight", cfg.n_embd)?
+            attn_k_inp_norm = ink_need_f32_1d(index, refs, "${p}attn_k_inp_norm.weight", cfg.n_embd)?
+            attn_v_inp_norm = ink_need_f32_1d(index, refs, "${p}attn_v_inp_norm.weight", cfg.n_embd)?
+            attn_k_conv_proj = ink_need_weight(index, refs, "${p}attn_k_conv_proj.weight", cfg.n_embd, conv_kv_dim)?
+            attn_v_conv_proj = ink_need_weight(index, refs, "${p}attn_v_conv_proj.weight", cfg.n_embd, conv_kv_dim)?
+        }
+
+        let attn_res_query = if l > 0u32 {
+            if is_swa {
+                ink_need_f32_1d(index, refs, "${p}attn_res_query.weight", cfg.n_embd)?
+            } else {
+                ink_need_f32_2d(index, refs, "${p}attn_res_query.weight", cfg.n_embd, 3u32)?
+            }
+        } else {
+            none
+        }
+        let ffn_res_query = ink_need_f32_1d(index, refs, "${p}ffn_res_query.weight", cfg.n_embd)?
+        let ffn_norm = ink_need_f32_1d(index, refs, "${p}ffn_norm.weight", cfg.n_embd)?
+        let ffn_gate_inp = ink_need_f32_2d(index, refs, "${p}ffn_gate_inp.weight", cfg.n_embd, cfg.n_expert)?
+        let exp_probs_b = if index.contains("${p}exp_probs_b.bias") {
+            ink_need_f32_1d(index, refs, "${p}exp_probs_b.bias", cfg.n_expert)?
+        } else {
+            none
+        }
+        let ffn_gate_up_exps = ink_need_exps(index, refs, "${p}ffn_gate_up_exps.weight", cfg.n_embd, ff_exp2, cfg.n_expert)?
+        let ffn_down_exps = ink_need_exps(index, refs, "${p}ffn_down_exps.weight", n_ff_exp, cfg.n_embd, cfg.n_expert)?
+
+        let loop_msg_query = none
+        let loop_q = none_ctrl
+        let loop_k = none_ctrl
+        let loop_v = none_ctrl
+        let loop_ffn = none_ctrl
+        if is_loop {
+            loop_msg_query = ink_need_f32_2d(index, refs, "${p}loop_msg_query.weight", cfg.n_embd, 4u32)?
+            loop_q = ink_need_ctrl(index, refs, p, "q", cfg.n_embd, cfg.gate_rank)?
+            loop_k = ink_need_ctrl(index, refs, p, "k", cfg.n_embd, cfg.gate_rank)?
+            loop_v = ink_need_ctrl(index, refs, p, "v", cfg.n_embd, cfg.gate_rank)?
+            loop_ffn = ink_need_ctrl(index, refs, p, "ffn", cfg.n_embd, cfg.gate_rank)?
+        }
+
+        let layer = InkLayer {
+            layer_idx: l,
+            is_swa: is_swa,
+            is_full: is_full,
+            is_loop: is_loop,
+            attn_q: attn_q,
+            attn_k: attn_k,
+            attn_v: attn_v,
+            attn_output: attn_output,
+            attn_gate: attn_gate,
+            attn_q_clip: attn_q_clip,
+            attn_sink_proj: attn_sink_proj,
+            attn_rel: attn_rel,
+            attn_rel_bias: attn_rel_bias,
+            attn_rel_clip: attn_rel_clip,
+            attn_k_conv: attn_k_conv,
+            attn_v_conv: attn_v_conv,
+            attn_post_conv: attn_post_conv,
+            ffn_post_conv: ffn_post_conv,
+            attn_norm: attn_norm,
+            attn_q_inp_norm: attn_q_inp_norm,
+            attn_k_inp_norm: attn_k_inp_norm,
+            attn_v_inp_norm: attn_v_inp_norm,
+            attn_k_conv_proj: attn_k_conv_proj,
+            attn_v_conv_proj: attn_v_conv_proj,
+            attn_res_query: attn_res_query,
+            ffn_res_query: ffn_res_query,
+            ffn_norm: ffn_norm,
+            ffn_gate_inp: ffn_gate_inp,
+            exp_probs_b: exp_probs_b,
+            ffn_gate_up_exps: ffn_gate_up_exps,
+            ffn_down_exps: ffn_down_exps,
+            loop_msg_query: loop_msg_query,
+            loop_q: loop_q,
+            loop_k: loop_k,
+            loop_v: loop_v,
+            loop_ffn: loop_ffn,
+        }
+        ink_push_layer_refs(layer, mut gpu_refs)
+        layers.push(layer)
+    }
+
+    let eff_file_len = if file_len > 0 { file_len } else {
+        let m: u64 = 0
+        for r in refs {
+            let e = r.file_off + r.byte_len
+            if e > m { m = e }
+        }
+        m
+    }
+    let windows = plan_ink_windows(gpu_refs, eff_file_len, page_size, max_window)?
+    let assigned_layers: Vec<InkLayer> = Vec.with_capacity<InkLayer>(layers.len())
+    for l in layers { assigned_layers.push(ink_assign_layer(l, windows)?) }
+    let weights = InkWeights {
+        token_embd: token_embd,
+        token_embd_norm: ink_assign_win(token_embd_norm, windows)?,
+        output: ink_assign_win(output, windows)?,
+        output_norm: ink_assign_win(output_norm, windows)?,
+        output_res_query: ink_assign_win(output_res_query, windows)?,
+        layers: assigned_layers,
+    }
+    InkMeta {
+        config: cfg,
+        weights: weights,
+        windows: windows,
+        names: names,
+    }
+}
+
+priv fn ink_read_head_and_len(path: str) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { GpuError } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let r = try {
+            let file_len = std.sys.Fs.stat_fd(fd)?.len
+            let n = if file_len < 16_777_216u64 { file_len } else { 16_777_216u64 }
+            let out: Vec<u8> = []
+            while true {
+                let head = std.sys.Fs.read_exact_at(fd, 0, n)?
+                let info = gguf.inspect(head, file_len)
+                if info.status == gguf.Status.NeedMoreBytes && n < file_len {
+                    n = if n * 2 < file_len { n * 2 } else { file_len }
+                    continue
+                }
+                out = move head
+                break
+            }
+            (out, file_len)
+        }
+        std.sys.Fs.close_quiet(move fd)
+        r?
+    } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read GGUF file $path" }
+    }
+}
+
+priv fn ink_load_windows(g: Gpu, path: str, file_len: u64, plans: [InkWindowPlan], max_buf: u64) -> Vec<InkWindow> needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if plans.len() == 1 && plans[0].file_off == 0 && plans[0].len == file_len && file_len <= max_buf {
+        let mapped_len: u64 = 0
+        let buf = g.map_file(path, mut mapped_len)?
+        return [InkWindow { buf: buf, file_off: 0, len: file_len }]
+    }
+    let out: Vec<InkWindow> = Vec.with_capacity<InkWindow>(plans.len())
+    let res = try {
+        for p in plans {
+            let buf = g.map_file_range(path, p.file_off, p.len)?
+            out.push(InkWindow { buf: buf, file_off: p.file_off, len: p.len })
+        }
+    }
+    if res is .Err(e) {
+        for w in out { w.buf.release() }
+        fail e
+    }
+    out
+}
+
+/// Opens an Inkling 2 Mini (`inkling2_loop`) GGUF model with a custom maximum Metal window size (useful for testing).
+pub fn InkModel.open_with_max_window(g: Gpu, path: str, max_window: u64) -> InkModel needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let page = g.info(5)
+    let hw_max = g.info(0)
+    let cap = if max_window == 0 || max_window > hw_max { hw_max } else { max_window }
+    let (head, file_len) = ink_read_head_and_len(path)?
+    let meta = parse_ink_meta(head, file_len, page, cap)?
+    let windows = ink_load_windows(g, path, file_len, meta.windows, hw_max)?
+    InkModel {
+        config: meta.config,
+        path: path.clone(),
+        file_len: file_len,
+        head: head,
+        windows: windows,
+        weights: meta.weights,
+    }
+}
+
+/// Opens an Inkling 2 Mini (`inkling2_loop`) GGUF model on `g`.
+pub fn InkModel.open(g: Gpu, path: str) -> InkModel needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    InkModel.open_with_max_window(g, path, g.info(0))?
+}
+
+/// Releases all Metal window buffers owned by `m`.
+pub fn InkModel.release(m: InkModel) needs { GpuSys } {
+    for w in m.windows { w.buf.release() }
+}
+
+/// Reads and decodes `token_embd.weight` rows for `tokens` on the CPU via `pread` (no GPU residency needed).
+/// Supports BF16 (30, used by Inkling 2 Mini), F32 (0), F16 (1), and IQ4_NL (20).
+/// Returns `[tokens.len() * n_embd]` f32 values.
+pub fn InkModel.embed_tokens(m: InkModel, tokens: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+    let te = m.weights.token_embd
+    let dim = te.n_in.to_u64()
+    let rb = te.row_bytes.to_u64()
+    let nv = m.config.n_vocab_unpadded.to_u64()
+    let out: Vec<f32> = Vec.filled(tokens.len() * dim, 0.0f32)
+    if tokens.is_empty() { return out }
+    let fd = try { std.sys.Fs.open(m.path, .Read)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot open ${m.path} for token_embd pread" }
+    }
+    let raw = std.bytes.Bytes.with_capacity(rb)
+    let res = try {
+        for i in 0u64..tokens.len() {
+            let tid = tokens[i].to_u64()
+            if tid >= nv || tid >= te.n_out.to_u64() {
+                fail GpuError { message: "token id $tid out of unpadded vocab range $nv" }
+            }
+            raw.clear()
+            let off = te.file_off + tid * rb
+            let got: u64 = 0
+            while got < rb {
+                let n = try { std.sys.Fs.read_at(fd, off + got, rb - got, mut raw)? } catch {
+                    std.sys.IoError { .. } => fail GpuError { message: "pread failed for token_embd row $tid" }
+                }
+                if n == 0 { fail GpuError { message: "unexpected EOF reading token_embd row $tid" } }
+                got += n
+            }
+            let base = i * dim
+            let bytes = raw.view_of()
+            if te.ggml_type == 30u32 {
+                for j in 0u64..dim {
+                    let b16 = bytes[j * 2].to_u32() | (bytes[j * 2 + 1].to_u32() << 8)
+                    out[base + j] = f32.from_bits(b16 << 16)
+                }
+            } else if te.ggml_type == 0u32 {
+                for j in 0u64..dim { out[base + j] = f32.from_bits(std.bytes.load_u32_le(bytes, j * 4)) }
+            } else if te.ggml_type == 1u32 {
+                for j in 0u64..dim {
+                    let h = bytes[j * 2].to_u16() | (bytes[j * 2 + 1].to_u16() << 8)
+                    out[base + j] = q4_f16_to_f32(h)
+                }
+            } else if te.ggml_type == 20u32 {
+                q4_dequant_iq4_nl(bytes, mut out.items.slice_mut(base, base + dim))?
+            } else {
+                fail GpuError { message: "CPU embed_tokens unsupported type ${te.ggml_type} (${ink_type_name(te.ggml_type)})" }
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    res?
+    out
+}

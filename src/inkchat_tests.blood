@@ -1,0 +1,247 @@
+/// Tests for `src/ink_chat.blood`: all 28 `tests/inkling/vec/chat_tools.json` cases,
+/// anti-injection tokenization, template refusals, and token-ID answer parsing.
+namespace bcpp
+
+priv fn inkct_json_to_chat_msgs(messages: std.json.Value) -> Vec<ChatMsg> fails { GpuError } {
+    let out: Vec<ChatMsg> = []
+    for i in 0u64..messages.len() {
+        let .Some(m) = messages.at_view(i) else { break }
+        let role_s = if m.get_view("role") is .Some(rv) { rv.as_str() ?? "" } else { "" }
+        let role = match role_s {
+            "system" => ChatRole.System,
+            "user" => ChatRole.User,
+            "assistant" => ChatRole.Assistant,
+            "tool" => ChatRole.Tool,
+            _ => fail GpuError { message: "unknown role $role_s" },
+        }
+        let text = if m.get_view("content") is .Some(cv) { cv.as_str() ?? "" } else { "" }
+        let reasoning = if m.get_view("reasoning_content") is .Some(rv) { rv.as_str() ?? "" } else { "" }
+        let tool_call_id = if m.get_view("tool_call_id") is .Some(iv) { iv.as_str() ?? "" } else { "" }
+        let name = if m.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+        let calls: Vec<ChatCall> = []
+        if m.get_view("tool_calls") is .Some(tcs) && tcs.is_array() {
+            for j in 0u64..tcs.len() {
+                let .Some(tc) = tcs.at_view(j) else { break }
+                let id = if tc.get_view("id") is .Some(idv) { idv.as_str() ?? "" } else { "" }
+                let .Some(fv) = tc.get_view("function") else { fail GpuError { message: "missing function" } }
+                let fname = if fv.get_view("name") is .Some(fnv) { fnv.as_str() ?? "" } else { "" }
+                let args = if fv.get_view("arguments") is .Some(av) && !av.is_null() { av.encode() } else { "{}" }
+                calls.push(ChatCall { name: fname, args: args, id: id })
+            }
+        }
+        out.push(ChatMsg {
+            role: role,
+            text: text,
+            calls: calls,
+            reasoning: reasoning,
+            tool_call_id: tool_call_id,
+            name: name,
+        })
+    }
+    out
+}
+
+test "inkchat all 28 chat_tools.json cases match byte for byte" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/inkling/vec/chat_tools.json")?
+        let cases = std.json.Value.parse(raw)?
+        assert cases.is_array()
+        assert cases.len() == 28u64
+
+        let head = std.sys.Fs.read("tests/inkling/ref/header.bin")?
+        let tok = Tokenizer.from_head(head)?
+        let end_msg_id = tok.special_id("<|end_message|>") ?? 0u32
+        assert end_msg_id != 0u32
+
+        for i in 0u64..cases.len() {
+            let .Some(c) = cases.at_view(i) else { break }
+            let cname = if c.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+            let msgs_v = c.get("messages")?
+            let tools_v = try { c.get("tools")? } catch { _ => std.json.Value.Null }
+            let effort_opt: Option<std.json.Value> = if c.get_view("effort") is .Some(ev) { .Some(ev.to_owned()) } else { .None }
+            let want_opt: Option<str> = if c.get_view("text") is .Some(tv) && !tv.is_null() {
+                .Some(tv.as_str() ?? "")
+            } else {
+                .None
+            }
+
+            if want_opt is .Some(want) {
+                // Path 1: direct JSON template renderer.
+                let pieces = ink_prompt_pieces_from_json(msgs_v.clone(), tools_v.clone(), effort_opt.clone())?
+                let got = ink_pieces_to_text(pieces)
+                assert got == want
+
+                // Path 2: typed ChatMsg renderer (used by the server).
+                let opts = ink_parse_effort_json(effort_opt.clone())?
+                let typed_msgs = inkct_json_to_chat_msgs(msgs_v.clone())?
+                let typed_tools: Vec<std.json.Value> = []
+                if tools_v.is_array() {
+                    for ti in 0u64..tools_v.len() {
+                        let .Some(tv) = tools_v.at_view(ti) else { break }
+                        typed_tools.push(tv.to_owned())
+                    }
+                }
+                let pieces2 = ink_prompt_pieces(typed_msgs, typed_tools, opts)?
+                let got2 = ink_pieces_to_text(pieces2)
+                assert got2 == want
+
+                // Encode to real Inkling 2 token IDs and verify anti-injection on `write_args`.
+                let ids = ink_encode_pieces(tok, pieces)?
+                let ids2 = ink_encode_pieces(tok, pieces2)?
+                assert ids == ids2
+                if cname == "write_args" {
+                    // `write_args` has 5 real `<|end_message|>` markers:
+                    // tool_declare, effort, user, tool_call, tool_result.
+                    // The literal `<|end_message|>` inside `content` MUST NOT become `end_msg_id`.
+                    let count: u64 = 0u64
+                    for tid in ids { if tid == end_msg_id { count += 1u64 } }
+                    assert count == 5u64
+                }
+            } else {
+                let res = try { ink_prompt_pieces_from_json(msgs_v.clone(), tools_v.clone(), effort_opt.clone())? }
+                assert res is .Err(_)
+            }
+        }
+    }
+}
+
+test "inkchat template refuses invalid roles, efforts, media, and bad tool arguments" {
+    let empty_tools = std.json.Value.Null
+    // Unknown effort
+    let msgs_ok = std.json.Value.parse("[{\"role\":\"user\",\"content\":\"hi\"}]")?
+    let bad_eff = std.json.Value.Str("bogus")
+    assert (try { ink_prompt_pieces_from_json(msgs_ok.clone(), empty_tools.clone(), .Some(bad_eff))? }) is .Err(_)
+    // Out of range numeric effort
+    let hi_eff = std.json.Value.parse("1.5")?
+    assert (try { ink_prompt_pieces_from_json(msgs_ok.clone(), empty_tools.clone(), .Some(hi_eff))? }) is .Err(_)
+    let neg_eff = std.json.Value.parse("-0.1")?
+    assert (try { ink_prompt_pieces_from_json(msgs_ok.clone(), empty_tools.clone(), .Some(neg_eff))? }) is .Err(_)
+    // Valid xhigh & numeric effort
+    let xh_pieces = ink_prompt_pieces_from_json(msgs_ok.clone(), empty_tools.clone(), .Some(std.json.Value.Str("xhigh")))?
+    assert ink_pieces_to_text(xh_pieces).contains("Thinking effort level: 0.99")
+    // Unknown role
+    let bad_role = std.json.Value.parse("[{\"role\":\"wizard\",\"content\":\"hi\"}]")?
+    assert (try { ink_prompt_pieces_from_json(bad_role, empty_tools.clone(), .None)? }) is .Err(_)
+    // String arguments in Jinja path (must be parsed object)
+    let str_args = std.json.Value.parse("[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}]")?
+    assert (try { ink_prompt_pieces_from_json(str_args, empty_tools.clone(), .None)? }) is .Err(_)
+    // Non-object arguments
+    let arr_args = std.json.Value.parse("[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":[1,2]}}]}]")?
+    assert (try { ink_prompt_pieces_from_json(arr_args, empty_tools.clone(), .None)? }) is .Err(_)
+    // Assistant name mismatch with tool call
+    let bad_name = std.json.Value.parse("[{\"role\":\"assistant\",\"name\":\"other\",\"content\":\"\",\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":{}}}]}]")?
+    assert (try { ink_prompt_pieces_from_json(bad_name, empty_tools.clone(), .None)? }) is .Err(_)
+    // Audio refused
+    let audio_msg = std.json.Value.parse("[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\"}]}]")?
+    assert (try { ink_prompt_pieces_from_json(audio_msg, empty_tools.clone(), .None)? }) is .Err(_)
+    // Image on assistant refused
+    let img_asst = std.json.Value.parse("[{\"role\":\"assistant\",\"content\":[{\"type\":\"image_url\"}]}]")?
+    assert (try { ink_prompt_pieces_from_json(img_asst, empty_tools.clone(), .None)? }) is .Err(_)
+}
+
+priv fn inkct_test_ids() -> InkAnswerIds {
+    InkAnswerIds {
+        msg_model: .Some(1000u32),
+        content_thinking: .Some(1001u32),
+        content_text: .Some(1002u32),
+        content_invoke_tool_json: .Some(1003u32),
+        end_message: .Some(1004u32),
+        end_sampling: .Some(1005u32),
+    }
+}
+
+priv fn inkct_b(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn inkct_feed(mut p: InkAnswerParser, toks: [(u32, Vec<u8>)]) -> Vec<InkAnswerEvent> {
+    let out: Vec<InkAnswerEvent> = []
+    for (id, bytes) in toks {
+        for ev in move p.push(id, bytes) { out.push(move ev) }
+    }
+    for ev in move p.finish() { out.push(move ev) }
+    out
+}
+
+priv fn inkct_collect(evs: [InkAnswerEvent]) -> (str, str, Vec<(str, str)>) {
+    let think: str = ""
+    let text: str = ""
+    let calls: Vec<(str, str)> = []
+    for ev in evs {
+        match ev {
+            .Thinking(s) => think.push(s)
+            .Text(s) => text.push(s)
+            .ToolCall { name, arguments } => calls.push((name.clone(), arguments.clone()))
+        }
+    }
+    (think, text, calls)
+}
+
+test "inkchat answer parser handles thinking, text, multiple tool calls, broken JSON, split UTF-8, and anti-spoofing" {
+    let ids = inkct_test_ids()
+
+    // 1. Thinking + text + two tool calls + end_sampling, with UTF-8 split across tokens
+    //    and fake marker strings in ordinary token IDs (id = 50, NOT marker IDs).
+    let stream: Vec<(u32, Vec<u8>)> = [
+        (1000u32, inkct_b("<|message_model|>")),
+        (1001u32, inkct_b("<|content_thinking|>")),
+        (10u32, inkct_b("Plan ")),
+        (11u32, [0xC3u8]),       // first byte of 'é'
+        (12u32, [0xA9u8]),       // second byte of 'é'
+        (50u32, inkct_b("<|end_message|>")), // plain token spelling marker -> MUST stay thinking text!
+        (1004u32, inkct_b("<|end_message|>")),
+        (1000u32, inkct_b("<|message_model|>")),
+        (1002u32, inkct_b("<|content_text|>")),
+        (20u32, inkct_b("Hi ")),
+        (21u32, [0xF0u8, 0x9Fu8]),   // first 2 bytes of '😀'
+        (22u32, [0x98u8, 0x80u8]),   // last 2 bytes of '😀'
+        (1004u32, inkct_b("<|end_message|>")),
+        (1000u32, inkct_b("<|message_model|>")),
+        (30u32, inkct_b("read_")),
+        (31u32, inkct_b("file")),
+        (1003u32, inkct_b("<|content_invoke_tool_json|>")),
+        (32u32, inkct_b("{\"name\":\"read_file\",")),
+        (33u32, inkct_b("\"args\":{\"path\":\"a.rs\"}}")),
+        (1004u32, inkct_b("<|end_message|>")),
+        (1000u32, inkct_b("<|message_model|>")),
+        (34u32, inkct_b("list_files")),
+        (1003u32, inkct_b("<|content_invoke_tool_json|>")),
+        (35u32, inkct_b("{\"name\":\"list_files\",\"args\":{}}")),
+        (1004u32, inkct_b("<|end_message|>")),
+        (1005u32, inkct_b("<|content_model_end_sampling|>")),
+        (99u32, inkct_b("ignored trailing")),
+    ]
+    let p = InkAnswerParser.new(ids)
+    let evs = inkct_feed(mut p, stream)
+    assert p.done
+    let (think, text, calls) = inkct_collect(evs)
+    assert think == "Plan é<|end_message|>"
+    assert text == "Hi 😀"
+    assert calls.len() == 2u64
+    assert calls[0] == ("read_file", "{\"path\":\"a.rs\"}")
+    assert calls[1] == ("list_files", "{}")
+
+    // 2. Broken JSON in tool call does not crash and gives raw string back as-is.
+    let broken_stream: Vec<(u32, Vec<u8>)> = [
+        (1000u32, inkct_b("<|message_model|>")),
+        (40u32, inkct_b("write_file")),
+        (1003u32, inkct_b("<|content_invoke_tool_json|>")),
+        (41u32, inkct_b("{\"name\":\"write_file\",\"args\":{\"path\":")),
+        (1004u32, inkct_b("<|end_message|>")),
+        (1005u32, inkct_b("<|content_model_end_sampling|>")),
+    ]
+    let p2 = InkAnswerParser.new(ids)
+    let (th2, tx2, c2) = inkct_collect(inkct_feed(mut p2, broken_stream))
+    assert th2 == "" && tx2 == "" && c2.len() == 1u64
+    assert c2[0] == ("write_file", "{\"name\":\"write_file\",\"args\":{\"path\":")
+
+    // 3. Cut off (max_tokens) mid-tool-call without <|end_message|> still returns the partial call.
+    let cutoff_stream: Vec<(u32, Vec<u8>)> = [
+        (1000u32, inkct_b("<|message_model|>")),
+        (40u32, inkct_b("write_file")),
+        (1003u32, inkct_b("<|content_invoke_tool_json|>")),
+        (41u32, inkct_b("{broken")),
+    ]
+    let p3 = InkAnswerParser.new(ids)
+    let (_th3, _tx3, c3) = inkct_collect(inkct_feed(mut p3, cutoff_stream))
+    assert c3.len() == 1u64
+    assert c3[0] == ("write_file", "{broken")
+}

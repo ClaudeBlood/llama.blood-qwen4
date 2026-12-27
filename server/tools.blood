@@ -47,6 +47,8 @@ pub fn Filter.new(move stops: Vec<str>, style: ToolStyle, move names: Vec<str>) 
     Filter { hit: .None, calls: 0, stops: move stops, held: "", style: style, names: move names, buf: "", in_call: false, bare: BareState.Undecided }
 }
 
+pub fn Filter.stops(f: Filter) -> Vec<str> { f.stops.clone() }
+
 /// Length of the longest end of `s` that starts `mark` without completing it.
 priv fn partial(s: str, mark: str) -> u64 {
     let k = std.num.min(s.len(), mark.len() - 1)

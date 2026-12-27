@@ -1,0 +1,605 @@
+/// Encoders for Inkling 2 quantized matrix products (`InkMm`), BF16 embed+norm, head+argmax, and MoE (`InkMoe`).
+namespace bcpp
+
+/// Expected row byte size for any Inkling 2 weight type and `n_in`.
+/// Checks alignment and integer overflow so untrusted model files cannot trap.
+pub fn ink_row_bytes(ggml_type: u32, n_in: u32) -> u32 fails { GpuError } {
+    if n_in == 0 { fail GpuError { message: "ink: n_in must be > 0" } }
+    let n64 = n_in.to_u64()
+    let bytes: u64 = match ggml_type {
+        14 => {
+            if n_in % 256 != 0 { fail GpuError { message: "ink: Q6_K n_in ($n_in) not a multiple of 256" } }
+            (n64 / 256u64) * 210u64
+        }
+        18 => {
+            if n_in % 256 != 0 { fail GpuError { message: "ink: IQ3_XXS n_in ($n_in) not a multiple of 256" } }
+            (n64 / 256u64) * 98u64
+        }
+        23 => {
+            if n_in % 256 != 0 { fail GpuError { message: "ink: IQ4_XS n_in ($n_in) not a multiple of 256" } }
+            (n64 / 256u64) * 136u64
+        }
+        42 => {
+            if n_in % 64 != 0 { fail GpuError { message: "ink: Q2_0 n_in ($n_in) not a multiple of 64" } }
+            (n64 / 64u64) * 18u64
+        }
+        _ => return q4_row_bytes(ggml_type, n_in)?
+    }
+    if bytes > 0xFFFFFFFFu64 { fail GpuError { message: "ink: row_bytes overflow for n_in=$n_in" } }
+    bytes.to_u32()
+}
+
+priv fn ink_is_q4_type(ggml_type: u32) -> bool {
+    ggml_type == 0 || ggml_type == 30 || ggml_type == 8 || ggml_type == 20 ||
+    ggml_type == 12 || ggml_type == 13 || ggml_type == 16 || ggml_type == 17 ||
+    ggml_type == 22 || ggml_type == 19 || ggml_type == 29
+}
+
+@derive(Copy)
+pub struct InkMm {
+    pub q4: Q4Mm
+    priv r1_f32: Pipe
+    priv r1_iq4_nl: Pipe
+    priv r1_q2_0: Pipe
+    priv r1_iq4_xs: Pipe
+    priv r1_q6_k: Pipe
+    priv r1_iq3_xxs: Pipe
+    priv pre_f32: Pipe
+    priv pre_iq4_nl: Pipe
+    priv pre_q2_0: Pipe
+    priv pre_iq4_xs: Pipe
+    priv pre_q6_k: Pipe
+    priv pre_iq3_xxs: Pipe
+    priv embed_bf16_norm: Pipe
+    priv head_r1_q5_k: Pipe
+    priv head_pre_q5_k: Pipe
+    priv head_greedy_r1_q5_k: Pipe
+    priv softcap: Pipe
+    priv argmax: Pipe
+    priv argmax_pairs: Pipe
+}
+
+pub fn InkMm.open(g: Gpu) -> InkMm needs { GpuSys } fails { GpuError } {
+    let q4 = Q4Mm.open(g)?
+    InkMm.open_with_q4(g, q4)?
+}
+
+pub fn InkMm.open_with_q4(g: Gpu, q4: Q4Mm) -> InkMm needs { GpuSys } fails { GpuError } {
+    let empty: [u32; 1] = [0u32]
+    InkMm {
+        q4: q4,
+        r1_f32: g.pipeline("ink_mm_r1_f32", empty)?,
+        r1_iq4_nl: g.pipeline("ink_mm_r1_iq4_nl", empty)?,
+        r1_q2_0: g.pipeline("ink_mm_r1_q2_0", empty)?,
+        r1_iq4_xs: g.pipeline("ink_mm_r1_iq4_xs", empty)?,
+        r1_q6_k: g.pipeline("ink_mm_r1_q6_K", empty)?,
+        r1_iq3_xxs: g.pipeline("ink_mm_r1_iq3_xxs", empty)?,
+        pre_f32: g.pipeline("ink_mm_pre_f32", empty)?,
+        pre_iq4_nl: g.pipeline("ink_mm_pre_iq4_nl", empty)?,
+        pre_q2_0: g.pipeline("ink_mm_pre_q2_0", empty)?,
+        pre_iq4_xs: g.pipeline("ink_mm_pre_iq4_xs", empty)?,
+        pre_q6_k: g.pipeline("ink_mm_pre_q6_K", empty)?,
+        pre_iq3_xxs: g.pipeline("ink_mm_pre_iq3_xxs", empty)?,
+        embed_bf16_norm: g.pipeline("ink_embed_bf16_norm", empty)?,
+        head_r1_q5_k: g.pipeline("ink_head_r1_q5_K", empty)?,
+        head_pre_q5_k: g.pipeline("ink_head_pre_q5_K", empty)?,
+        head_greedy_r1_q5_k: g.pipeline("ink_head_greedy_r1_q5_K", empty)?,
+        softcap: g.pipeline("ink_softcap", empty)?,
+        argmax: g.pipeline("ink_argmax", empty)?,
+        argmax_pairs: g.pipeline("ink_argmax_pairs", empty)?,
+    }
+}
+
+/// Matrix product `y[n_rows][t.n_out] = x[n_rows][t.n_in] @ W^T` for 1..512 rows.
+/// Hands types Q4Mm already supports (with `n_in % 256 == 0` and `n_out % 4 == 0`) to `Q4Mm`,
+/// and handles IQ4_XS (23), Q6_K (14), IQ3_XXS (18), Q2_0 (42), plus non-256-aligned F32/IQ4_NL (e.g. 64, 1152).
+pub fn InkMm.enc(p: InkMm, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    if n_rows == 0 || n_rows > 512 { fail GpuError { message: "InkMm: n_rows must be 1..512, got $n_rows" } }
+    if t.n_in == 0 || t.n_out == 0 { fail GpuError { message: "InkMm: invalid shape ${t.n_in}x${t.n_out}" } }
+    let expect_rb = ink_row_bytes(t.ggml_type, t.n_in)?
+    if t.row_bytes != expect_rb {
+        fail GpuError { message: "InkMm: row_bytes ${t.row_bytes} != expected $expect_rb for type ${t.ggml_type}" }
+    }
+    if ink_is_q4_type(t.ggml_type) && t.n_in % 256 == 0 && t.n_out % 4 == 0 {
+        p.q4.enc(e, w, t, x, y, n_rows)?
+        return
+    }
+    if n_rows == 1 {
+        if t.ggml_type == 0 && t.n_in % 4 != 0 {
+            fail GpuError { message: "InkMm: F32 n_in (${t.n_in}) must be a multiple of 4" }
+        }
+        let pipe = match t.ggml_type {
+            0 => p.r1_f32
+            20 => p.r1_iq4_nl
+            42 => p.r1_q2_0
+            23 => p.r1_iq4_xs
+            14 => p.r1_q6_k
+            18 => p.r1_iq3_xxs
+            _ => fail GpuError { message: "InkMm: unsupported ggml_type ${t.ggml_type} for shape ${t.n_in}x${t.n_out}" }
+        }
+        e.pipe(pipe)?
+        e.buf(0, w, t.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, y.buf, y.off)?
+        e.params(3, [t.n_in, t.n_out, n_rows, t.row_bytes])?
+        if t.ggml_type == 42 || t.ggml_type == 18 || t.ggml_type == 23 {
+            e.dispatch([(t.n_out + 7) / 8, 1u32, 1u32], [128u32, 1u32, 1u32])?
+        } else if t.ggml_type == 20 {
+            e.dispatch([(t.n_out + 7) / 8, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        } else {
+            e.dispatch([(t.n_out + 3) / 4, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        }
+    } else {
+        if t.n_in % 32 != 0 {
+            fail GpuError { message: "InkMm: multi-row n_in (${t.n_in}) must be a multiple of 32" }
+        }
+        let pipe = match t.ggml_type {
+            0 => p.pre_f32
+            20 => p.pre_iq4_nl
+            42 => p.pre_q2_0
+            23 => p.pre_iq4_xs
+            14 => p.pre_q6_k
+            18 => p.pre_iq3_xxs
+            _ => fail GpuError { message: "InkMm: unsupported ggml_type ${t.ggml_type} for multi-row shape ${t.n_in}x${t.n_out}" }
+        }
+        e.pipe(pipe)?
+        e.buf(0, w, t.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, y.buf, y.off)?
+        e.params(3, [t.n_in, t.n_out, n_rows, t.row_bytes])?
+        e.dispatch([(t.n_out + 63) / 64, (n_rows + 63) / 64, 1u32], [256u32, 1u32, 1u32])?
+    }
+}
+
+/// Fused BF16 token row lookup + RMSNorm * `norm_w`:
+/// `out[r] = rms_norm(bf16_to_f32(w[tokens[r]]), eps) * norm_w`.
+/// Out-of-range token IDs (`tokens[r] >= t.n_out`) safely output zeros without reading `w`.
+pub fn InkMm.enc_embed_bf16_norm(
+    p: InkMm, e: Enc, w: Buf, t: TensorRef, tokens: At, norm_w: At, out: At, n_rows: u32, eps: f32
+) needs { GpuSys } fails { GpuError } {
+    if t.ggml_type != 30 { fail GpuError { message: "ink_embed_bf16_norm: expected BF16 (30), got ${t.ggml_type}" } }
+    if t.n_in == 0 || t.n_in % 4 != 0 { fail GpuError { message: "ink_embed_bf16_norm: invalid n_in ${t.n_in}" } }
+    if t.n_out == 0 { fail GpuError { message: "ink_embed_bf16_norm: invalid n_out 0" } }
+    let expect_rb = ink_row_bytes(30, t.n_in)?
+    if t.row_bytes != expect_rb { fail GpuError { message: "ink_embed_bf16_norm: row_bytes ${t.row_bytes} != expected $expect_rb" } }
+    if n_rows == 0 || n_rows > 512 { fail GpuError { message: "ink_embed_bf16_norm: n_rows must be 1..512, got $n_rows" } }
+    if !std.f32.is_finite(eps) || eps < 0.0f32 { fail GpuError { message: "ink_embed_bf16_norm: invalid eps" } }
+    e.pipe(p.embed_bf16_norm)?
+    e.buf(0, tokens.buf, tokens.off)?
+    e.buf(1, w, t.off)?
+    e.buf(2, norm_w.buf, norm_w.off)?
+    e.buf(3, out.buf, out.off)?
+    e.params(4, [t.n_in, n_rows, t.row_bytes, t.n_out, eps.to_bits()])?
+    e.dispatch([n_rows, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// GPU argmax over `[n_rows, vocab]` F32 logits -> `tokens[n_rows]` (u32).
+/// Supports arbitrary `vocab > 0` (including non-multiples of 4 such as 200058). Ties go to lower ID.
+pub fn InkMm.enc_argmax(p: InkMm, e: Enc, logits: At, tokens: At, n_rows: u32, vocab: u32) needs { GpuSys } fails { GpuError } {
+    if n_rows == 0 || n_rows > 512 { fail GpuError { message: "ink_argmax: n_rows must be 1..512, got $n_rows" } }
+    if vocab == 0 { fail GpuError { message: "ink_argmax: vocab must be > 0" } }
+    e.pipe(p.argmax)?
+    e.buf(0, logits.buf, logits.off)?
+    e.buf(1, tokens.buf, tokens.off)?
+    e.params(2, [vocab, n_rows])?
+    e.dispatch([n_rows, 1u32, 1u32], [1024u32, 1u32, 1u32])?
+}
+
+/// Final `output.weight` projection over only the first `vocab` rows (`1 <= vocab <= t.n_out`,
+/// e.g. `vocab = 200058` out of `201024`), with optional softcap `softcap * tanh(v / softcap)` when `softcap > 0.0`.
+pub fn InkMm.enc_head(
+    p: InkMm, e: Enc, w: Buf, t: TensorRef, x: At, logits: At, n_rows: u32, vocab: u32, softcap: f32
+) needs { GpuSys } fails { GpuError } {
+    if n_rows == 0 || n_rows > 512 { fail GpuError { message: "InkMm.enc_head: n_rows must be 1..512, got $n_rows" } }
+    if vocab == 0 || vocab > t.n_out { fail GpuError { message: "InkMm.enc_head: vocab $vocab out of range 1..${t.n_out}" } }
+    if t.n_in == 0 || t.n_out == 0 { fail GpuError { message: "InkMm.enc_head: invalid shape ${t.n_in}x${t.n_out}" } }
+    let expect_rb = ink_row_bytes(t.ggml_type, t.n_in)?
+    if t.row_bytes != expect_rb { fail GpuError { message: "InkMm.enc_head: row_bytes ${t.row_bytes} != expected $expect_rb" } }
+    if !std.f32.is_finite(softcap) || softcap < 0.0f32 { fail GpuError { message: "InkMm.enc_head: invalid softcap" } }
+    if t.ggml_type == 13 {
+        if n_rows == 1 {
+            e.pipe(p.head_r1_q5_k)?
+            e.buf(0, w, t.off)?
+            e.buf(1, x.buf, x.off)?
+            e.buf(2, logits.buf, logits.off)?
+            e.params(3, [t.n_in, vocab, n_rows, t.row_bytes, softcap.to_bits()])?
+            e.dispatch([(vocab + 3) / 4, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        } else {
+            e.pipe(p.head_pre_q5_k)?
+            e.buf(0, w, t.off)?
+            e.buf(1, x.buf, x.off)?
+            e.buf(2, logits.buf, logits.off)?
+            e.params(3, [t.n_in, vocab, n_rows, t.row_bytes, softcap.to_bits()])?
+            e.dispatch([(vocab + 63) / 64, (n_rows + 63) / 64, 1u32], [256u32, 1u32, 1u32])?
+        }
+        return
+    }
+    let t_sub = TensorRef { off: t.off, ggml_type: t.ggml_type, n_in: t.n_in, n_out: vocab, row_bytes: t.row_bytes }
+    p.enc(e, w, t_sub, x, logits, n_rows)?
+    if softcap > 0.0f32 {
+        e.barrier()?
+        let total = n_rows.to_u64() * vocab.to_u64()
+        let gx = ((total + 255u64) / 256u64).to_u32()
+        e.pipe(p.softcap)?
+        e.buf(0, logits.buf, logits.off)?
+        e.params(1, [t.n_in, vocab, n_rows, t.row_bytes, softcap.to_bits()])?
+        e.dispatch([gx, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    }
+}
+
+/// Computes `logits[n_rows, vocab]` via `enc_head` and finds `tokens[n_rows]` on the GPU via `enc_argmax`.
+pub fn InkMm.enc_head_argmax(
+    p: InkMm, e: Enc, w: Buf, t: TensorRef, x: At, logits: At, tokens: At, n_rows: u32, vocab: u32, softcap: f32
+) needs { GpuSys } fails { GpuError } {
+    p.enc_head(e, w, t, x, logits, n_rows, vocab, softcap)?
+    e.barrier()?
+    p.enc_argmax(e, logits, tokens, n_rows, vocab)?
+}
+
+/// Number of partial reduction entries required by `InkMm.enc_head_greedy_r1` (`part_vals` and `part_ids` each need `4 * n_parts` bytes).
+pub fn ink_head_greedy_parts(vocab: u32) -> u32 {
+    if vocab == 0 { 0u32 } else { (vocab + 31u32) / 32u32 }
+}
+
+/// Fused 1-row Q5_K `output.weight` projection + GPU argmax over the first `vocab` rows, without materializing `logits`.
+/// Skips monotonic softcapping since greedy argmax order is unchanged.
+pub fn InkMm.enc_head_greedy_r1(
+    p: InkMm, e: Enc, w: Buf, t: TensorRef, x: At, part_vals: At, part_ids: At, token_out: At, vocab: u32
+) needs { GpuSys } fails { GpuError } {
+    if t.ggml_type != 13 { fail GpuError { message: "InkMm.enc_head_greedy_r1: expected Q5_K (13), got ${t.ggml_type}" } }
+    if vocab == 0 || vocab > t.n_out { fail GpuError { message: "InkMm.enc_head_greedy_r1: vocab $vocab out of range 1..${t.n_out}" } }
+    let expect_rb = ink_row_bytes(13, t.n_in)?
+    if t.row_bytes != expect_rb { fail GpuError { message: "InkMm.enc_head_greedy_r1: row_bytes ${t.row_bytes} != expected $expect_rb" } }
+    let n_parts = ink_head_greedy_parts(vocab)
+    e.pipe(p.head_greedy_r1_q5_k)?
+    e.buf(0, w, t.off)?
+    e.buf(1, x.buf, x.off)?
+    e.buf(2, part_vals.buf, part_vals.off)?
+    e.buf(3, part_ids.buf, part_ids.off)?
+    e.params(4, [t.n_in, vocab, 1u32, t.row_bytes, 0u32])?
+    e.dispatch([n_parts, 1u32, 1u32], [128u32, 1u32, 1u32])?
+    e.barrier()?
+    e.pipe(p.argmax_pairs)?
+    e.buf(0, part_vals.buf, part_vals.off)?
+    e.buf(1, part_ids.buf, part_ids.off)?
+    e.buf(2, token_out.buf, token_out.off)?
+    e.params(3, [n_parts, vocab])?
+    e.dispatch([1u32, 1u32, 1u32], [1024u32, 1u32, 1u32])?
+}
+
+/// Routed MoE weight descriptors for Inkling 2 (each tensor carries its own `Buf`/`At`
+/// so multi-window mapped GGUF files work directly without wrapper code).
+@derive(Copy)
+pub struct InkMoeWeights {
+    pub router_buf: Buf
+    pub router: TensorRef
+    pub bias: At
+    pub has_bias: bool
+    pub gate_up_buf: Buf
+    pub gate_up: TensorRef
+    pub down_buf: Buf
+    pub down: TensorRef
+    pub n_experts: u32
+    pub n_used: u32
+    pub weight_scale: f32
+    pub situ_beta: f32
+    pub situ_linear_beta: f32
+}
+
+/// Reusable GPU scratch buffers for `InkMoe` (allocate once and reuse across all layers).
+/// `gu_down` is shared between multi-row `gate_up` output and `down` output.
+@derive(Copy)
+pub struct InkMoeScratch {
+    pub logits: Buf
+    pub ids: Buf
+    pub weights: Buf
+    pub tiles: Buf
+    pub entries: Buf
+    pub mid: Buf
+    pub gu_down: Buf
+    pub max_rows: u32
+    pub n_experts: u32
+    pub n_used: u32
+    pub n_embd: u32
+    pub n_ff: u32
+    pub max_tiles: u32
+}
+
+pub fn InkMoeScratch.open(g: Gpu, max_rows: u32, n_experts: u32, n_used: u32, n_embd: u32, n_ff: u32) -> InkMoeScratch needs { GpuSys } fails { GpuError } {
+    if max_rows == 0 || max_rows > 512 { fail GpuError { message: "InkMoeScratch: max_rows must be 1..512, got $max_rows" } }
+    if n_experts == 0 || n_experts > 1024 { fail GpuError { message: "InkMoeScratch: n_experts must be 1..1024, got $n_experts" } }
+    if n_used == 0 || n_used > 16 || n_used > n_experts { fail GpuError { message: "InkMoeScratch: invalid n_used $n_used for n_experts $n_experts" } }
+    if n_embd == 0 || n_embd % 256 != 0 { fail GpuError { message: "InkMoeScratch: n_embd must be a positive multiple of 256, got $n_embd" } }
+    if n_ff == 0 || n_ff % 64 != 0 { fail GpuError { message: "InkMoeScratch: n_ff must be a positive multiple of 64, got $n_ff" } }
+    let r64 = max_rows.to_u64()
+    let e64 = n_experts.to_u64()
+    let u64v = n_used.to_u64()
+    let total_ent = r64 * u64v
+    let max_tiles_u64 = e64 + total_ent / 32u64 + 1u64
+    let max_tiles = max_tiles_u64.to_u32()
+    let two_ff = 2u64 * n_ff.to_u64()
+    let wide = if two_ff > n_embd.to_u64() { two_ff } else { n_embd.to_u64() }
+    InkMoeScratch {
+        logits: g.buffer(r64 * e64 * 4u64)?,
+        ids: g.buffer(total_ent * 4u64)?,
+        weights: g.buffer(total_ent * 4u64)?,
+        tiles: g.buffer((1u64 + 3u64 * max_tiles_u64) * 4u64)?,
+        entries: g.buffer(total_ent * 4u64)?,
+        mid: g.buffer(total_ent * n_ff.to_u64() * 4u64)?,
+        gu_down: g.buffer(total_ent * wide * 4u64)?,
+        max_rows: max_rows,
+        n_experts: n_experts,
+        n_used: n_used,
+        n_embd: n_embd,
+        n_ff: n_ff,
+        max_tiles: max_tiles,
+    }
+}
+
+pub fn InkMoeScratch.release(s: InkMoeScratch) needs { GpuSys } {
+    s.logits.release()
+    s.ids.release()
+    s.weights.release()
+    s.tiles.release()
+    s.entries.release()
+    s.mid.release()
+    s.gu_down.release()
+}
+
+@derive(Copy)
+pub struct InkMoe {
+    priv mm: InkMm
+    priv topk: Pipe
+    priv group: Pipe
+    priv situ_split: Pipe
+    priv reduce: Pipe
+    priv gu_r1_iq1_s: Pipe
+    priv gu_r1_iq1_m: Pipe
+    priv gu_r1_iq2_xxs: Pipe
+    priv gu_r1_iq2_xs: Pipe
+    priv gu_r1_iq2_s: Pipe
+    priv gu_r1_iq3_xxs: Pipe
+    priv dn_r1_q2_0: Pipe
+    priv dn_r1_iq4_nl: Pipe
+    priv grp_iq1_s: Pipe
+    priv grp_iq1_m: Pipe
+    priv grp_iq2_xxs: Pipe
+    priv grp_iq2_xs: Pipe
+    priv grp_iq2_s: Pipe
+    priv grp_iq3_xxs: Pipe
+    priv grp_q2_0: Pipe
+    priv grp_iq4_nl: Pipe
+}
+
+pub fn InkMoe.open(g: Gpu, mm: InkMm) -> InkMoe needs { GpuSys } fails { GpuError } {
+    let empty: [u32; 1] = [0u32]
+    InkMoe {
+        mm: mm,
+        topk: g.pipeline("ink_moe_topk", empty)?,
+        group: g.pipeline("ink_moe_group", empty)?,
+        situ_split: g.pipeline("ink_moe_situ_split", empty)?,
+        reduce: g.pipeline("ink_moe_reduce", empty)?,
+        gu_r1_iq1_s: g.pipeline("ink_moe_gate_up_r1_iq1_s", empty)?,
+        gu_r1_iq1_m: g.pipeline("ink_moe_gate_up_r1_iq1_m", empty)?,
+        gu_r1_iq2_xxs: g.pipeline("ink_moe_gate_up_r1_iq2_xxs", empty)?,
+        gu_r1_iq2_xs: g.pipeline("ink_moe_gate_up_r1_iq2_xs", empty)?,
+        gu_r1_iq2_s: g.pipeline("ink_moe_gate_up_r1_iq2_s", empty)?,
+        gu_r1_iq3_xxs: g.pipeline("ink_moe_gate_up_r1_iq3_xxs", empty)?,
+        dn_r1_q2_0: g.pipeline("ink_moe_down_r1_q2_0", empty)?,
+        dn_r1_iq4_nl: g.pipeline("ink_moe_down_r1_iq4_nl", empty)?,
+        grp_iq1_s: g.pipeline("ink_moe_grp_iq1_s", empty)?,
+        grp_iq1_m: g.pipeline("ink_moe_grp_iq1_m", empty)?,
+        grp_iq2_xxs: g.pipeline("ink_moe_grp_iq2_xxs", empty)?,
+        grp_iq2_xs: g.pipeline("ink_moe_grp_iq2_xs", empty)?,
+        grp_iq2_s: g.pipeline("ink_moe_grp_iq2_s", empty)?,
+        grp_iq3_xxs: g.pipeline("ink_moe_grp_iq3_xxs", empty)?,
+        grp_q2_0: g.pipeline("ink_moe_grp_q2_0", empty)?,
+        grp_iq4_nl: g.pipeline("ink_moe_grp_iq4_nl", empty)?,
+    }
+}
+
+priv fn InkMoe.pick_gu_r1(p: InkMoe, ggml_type: u32) -> Pipe fails { GpuError } {
+    match ggml_type {
+        19 => p.gu_r1_iq1_s
+        29 => p.gu_r1_iq1_m
+        16 => p.gu_r1_iq2_xxs
+        17 => p.gu_r1_iq2_xs
+        22 => p.gu_r1_iq2_s
+        18 => p.gu_r1_iq3_xxs
+        _ => fail GpuError { message: "InkMoe: unsupported gate_up ggml_type $ggml_type" }
+    }
+}
+
+priv fn InkMoe.pick_dn_r1(p: InkMoe, ggml_type: u32) -> Pipe fails { GpuError } {
+    match ggml_type {
+        42 => p.dn_r1_q2_0
+        20 => p.dn_r1_iq4_nl
+        _ => fail GpuError { message: "InkMoe: unsupported down ggml_type $ggml_type" }
+    }
+}
+
+priv fn InkMoe.pick_grp_gu(p: InkMoe, ggml_type: u32) -> Pipe fails { GpuError } {
+    match ggml_type {
+        19 => p.grp_iq1_s
+        29 => p.grp_iq1_m
+        16 => p.grp_iq2_xxs
+        17 => p.grp_iq2_xs
+        22 => p.grp_iq2_s
+        18 => p.grp_iq3_xxs
+        _ => fail GpuError { message: "InkMoe: unsupported gate_up ggml_type $ggml_type" }
+    }
+}
+
+priv fn InkMoe.pick_grp_dn(p: InkMoe, ggml_type: u32) -> Pipe fails { GpuError } {
+    match ggml_type {
+        42 => p.grp_q2_0
+        20 => p.grp_iq4_nl
+        _ => fail GpuError { message: "InkMoe: unsupported down ggml_type $ggml_type" }
+    }
+}
+
+/// Package-private single-row MoE stages (used by `InkMoe.enc` for `n_rows == 1` and stage timing tests).
+fn InkMoe.enc_r1_router_choice(p: InkMoe, e: Enc, mw: InkMoeWeights, sc: InkMoeScratch, x: At) needs { GpuSys } fails { GpuError } {
+    p.mm.enc(e, mw.router_buf, mw.router, x, At { buf: sc.logits, off: 0 }, 1u32)?
+    e.barrier()?
+    let has_bias_u: u32 = if mw.has_bias { 1u32 } else { 0u32 }
+    let bias_at = if mw.has_bias { mw.bias } else { At { buf: sc.logits, off: 0 } }
+    e.pipe(p.topk)?
+    e.buf(0, sc.logits, 0)?
+    e.buf(1, bias_at.buf, bias_at.off)?
+    e.buf(2, sc.ids, 0)?
+    e.buf(3, sc.weights, 0)?
+    e.params(4, [1u32, mw.n_experts, mw.n_used, has_bias_u, mw.weight_scale.to_bits()])?
+    e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+fn InkMoe.enc_r1_gate_up(p: InkMoe, e: Enc, mw: InkMoeWeights, sc: InkMoeScratch, x: At) needs { GpuSys } fails { GpuError } {
+    let n_embd = mw.router.n_in
+    let n_ff = mw.down.n_in
+    e.pipe(p.pick_gu_r1(mw.gate_up.ggml_type)?)?
+    e.buf(0, mw.gate_up_buf, mw.gate_up.off)?
+    e.buf(1, x.buf, x.off)?
+    e.buf(2, sc.ids, 0)?
+    e.buf(3, sc.mid, 0)?
+    e.params(4, [n_embd, n_ff, mw.gate_up.row_bytes, mw.n_experts, mw.n_used, mw.situ_beta.to_bits(), mw.situ_linear_beta.to_bits()])?
+    e.dispatch([(n_ff + 31) / 32, 1u32, mw.n_used], [128u32, 1u32, 1u32])?
+}
+
+fn InkMoe.enc_r1_down_sum(p: InkMoe, e: Enc, mw: InkMoeWeights, sc: InkMoeScratch, y: At) needs { GpuSys } fails { GpuError } {
+    let n_embd = mw.router.n_in
+    let n_ff = mw.down.n_in
+    let dt = mw.down.ggml_type
+    if dt == 42 {
+        e.pipe(p.dn_r1_q2_0)?
+        e.buf(0, mw.down_buf, mw.down.off)?
+        e.buf(1, sc.mid, 0)?
+        e.buf(2, sc.ids, 0)?
+        e.buf(3, sc.weights, 0)?
+        e.buf(4, y.buf, y.off)?
+        e.params(5, [n_ff, n_embd, mw.down.row_bytes, mw.n_experts, mw.n_used])?
+        e.dispatch([(n_embd + 15) / 16, 1u32, 1u32], [32u32, 1u32, 1u32])?
+        return
+    }
+    e.pipe(p.pick_dn_r1(dt)?)?
+    e.buf(0, mw.down_buf, mw.down.off)?
+    e.buf(1, sc.mid, 0)?
+    e.buf(2, sc.ids, 0)?
+    e.buf(3, sc.gu_down, 0)?
+    e.params(4, [n_ff, n_embd, mw.down.row_bytes, mw.n_experts, mw.n_used])?
+    e.dispatch([(n_embd + 15) / 16, 1u32, mw.n_used], [64u32, 1u32, 1u32])?
+    e.barrier()?
+    e.pipe(p.reduce)?
+    e.buf(0, sc.gu_down, 0)?
+    e.buf(1, sc.weights, 0)?
+    e.buf(2, y.buf, y.off)?
+    e.params(3, [1u32, n_embd, mw.n_used])?
+    e.dispatch([(n_embd / 4 + 63) / 64, 1u32, 1u32], [64u32, 1u32, 1u32])?
+}
+
+/// Encodes Inkling 2 routed MoE:
+/// `p = sigmoid(x @ router^T)`; top-`n_used` of `p + bias`; `weight = p / (sum p + 1e-20) * weight_scale`;
+/// `gate_up` (`[2*n_ff]` per expert: gate first, up second) -> SiTU -> `down` -> weighted sum into `y`.
+/// `n_rows == 1` executes all `n_used` experts in one dispatch per stage with no CPU readback.
+/// `n_rows == 2..512` groups rows by expert so each expert's weights are read once per 32-row tile.
+/// Emits all internal barriers; caller emits a trailing barrier before reading `y`.
+pub fn InkMoe.enc(p: InkMoe, e: Enc, mw: InkMoeWeights, sc: InkMoeScratch, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    if n_rows == 0 || n_rows > sc.max_rows { fail GpuError { message: "InkMoe: n_rows $n_rows out of range 1..${sc.max_rows}" } }
+    if mw.n_experts == 0 || mw.n_experts > sc.n_experts { fail GpuError { message: "InkMoe: n_experts ${mw.n_experts} exceeds scratch ${sc.n_experts}" } }
+    if mw.n_used == 0 || mw.n_used > sc.n_used || mw.n_used > mw.n_experts { fail GpuError { message: "InkMoe: invalid n_used ${mw.n_used}" } }
+    if mw.router.ggml_type != 0 { fail GpuError { message: "InkMoe: router must be F32 (type 0), got ${mw.router.ggml_type}" } }
+    if !std.f32.is_finite(mw.weight_scale) || !std.f32.is_finite(mw.situ_beta) || mw.situ_beta <= 0.0f32 ||
+       !std.f32.is_finite(mw.situ_linear_beta) || mw.situ_linear_beta <= 0.0f32 {
+        fail GpuError { message: "InkMoe: invalid scaling/activation parameters" }
+    }
+    let n_embd = mw.router.n_in
+    let n_ff = mw.down.n_in
+    if n_embd == 0 || n_embd % 256 != 0 || n_embd > sc.n_embd { fail GpuError { message: "InkMoe: invalid n_embd $n_embd" } }
+    if n_ff == 0 || n_ff % 64 != 0 || n_ff > sc.n_ff { fail GpuError { message: "InkMoe: invalid n_ff $n_ff" } }
+    if mw.router.n_out != mw.n_experts { fail GpuError { message: "InkMoe: router n_out ${mw.router.n_out} != n_experts ${mw.n_experts}" } }
+    if mw.gate_up.n_in != n_embd || mw.gate_up.n_out != 2u32 * n_ff {
+        fail GpuError { message: "InkMoe: gate_up shape mismatch (${mw.gate_up.n_in}x${mw.gate_up.n_out}, expected ${n_embd}x${2u32 * n_ff})" }
+    }
+    if mw.down.n_out != n_embd {
+        fail GpuError { message: "InkMoe: down shape mismatch (${mw.down.n_in}x${mw.down.n_out}, expected ${n_ff}x${n_embd})" }
+    }
+    if mw.router.row_bytes != ink_row_bytes(0, n_embd)? { fail GpuError { message: "InkMoe: bad router row_bytes" } }
+    if mw.gate_up.row_bytes != ink_row_bytes(mw.gate_up.ggml_type, n_embd)? { fail GpuError { message: "InkMoe: bad gate_up row_bytes" } }
+    if mw.down.row_bytes != ink_row_bytes(mw.down.ggml_type, n_ff)? { fail GpuError { message: "InkMoe: bad down row_bytes" } }
+
+    if n_rows == 1 {
+        p.enc_r1_router_choice(e, mw, sc, x)?
+        e.barrier()?
+        p.enc_r1_gate_up(e, mw, sc, x)?
+        e.barrier()?
+        p.enc_r1_down_sum(e, mw, sc, y)?
+        return
+    }
+
+    // 1. Router logits: [n_rows, n_experts] = x @ router^T
+    p.mm.enc(e, mw.router_buf, mw.router, x, At { buf: sc.logits, off: 0 }, n_rows)?
+    e.barrier()?
+
+    // 2. Sigmoid + bias + top-k + renorm * weight_scale -> sc.ids, sc.weights
+    let has_bias_u: u32 = if mw.has_bias { 1u32 } else { 0u32 }
+    let bias_at = if mw.has_bias { mw.bias } else { At { buf: sc.logits, off: 0 } }
+    e.pipe(p.topk)?
+    e.buf(0, sc.logits, 0)?
+    e.buf(1, bias_at.buf, bias_at.off)?
+    e.buf(2, sc.ids, 0)?
+    e.buf(3, sc.weights, 0)?
+    e.params(4, [n_rows, mw.n_experts, mw.n_used, has_bias_u, mw.weight_scale.to_bits()])?
+    e.dispatch([n_rows, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // 3b. Multi-row: group (row, slot) entries by expert ID into 32-row tiles
+    let total_ent = n_rows * mw.n_used
+    let grid_tiles_raw = mw.n_experts + total_ent / 32 + 1
+    let grid_tiles = if grid_tiles_raw < total_ent { grid_tiles_raw } else { total_ent }
+    let max_tiles = if grid_tiles <= sc.max_tiles { grid_tiles } else { sc.max_tiles }
+    e.pipe(p.group)?
+    e.buf(0, sc.ids, 0)?
+    e.buf(1, sc.tiles, 0)?
+    e.buf(2, sc.entries, 0)?
+    e.params(3, [n_rows, mw.n_experts, mw.n_used, max_tiles])?
+    e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // 4b. Grouped gate_up -> sc.gu_down [total_ent, 2*n_ff]
+    let two_ff = 2u32 * n_ff
+    e.pipe(p.pick_grp_gu(mw.gate_up.ggml_type)?)?
+    e.buf(0, mw.gate_up_buf, mw.gate_up.off)?
+    e.buf(1, x.buf, x.off)?
+    e.buf(2, sc.tiles, 0)?
+    e.buf(3, sc.entries, 0)?
+    e.buf(4, sc.gu_down, 0)?
+    e.params(5, [n_embd, two_ff, mw.gate_up.row_bytes, mw.n_experts, mw.n_used, 0u32])?
+    e.dispatch([(two_ff + 63) / 64, max_tiles, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // 5b. Split-row SiTU -> sc.mid [total_ent, n_ff]
+    e.pipe(p.situ_split)?
+    e.buf(0, sc.gu_down, 0)?
+    e.buf(1, sc.mid, 0)?
+    e.params(2, [total_ent, n_ff, mw.situ_beta.to_bits(), mw.situ_linear_beta.to_bits()])?
+    e.dispatch([(n_ff / 4 + 255) / 256, total_ent, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // 6b. Grouped down -> sc.gu_down [total_ent, n_embd]
+    e.pipe(p.pick_grp_dn(mw.down.ggml_type)?)?
+    e.buf(0, mw.down_buf, mw.down.off)?
+    e.buf(1, sc.mid, 0)?
+    e.buf(2, sc.tiles, 0)?
+    e.buf(3, sc.entries, 0)?
+    e.buf(4, sc.gu_down, 0)?
+    e.params(5, [n_ff, n_embd, mw.down.row_bytes, mw.n_experts, mw.n_used, 1u32])?
+    e.dispatch([(n_embd + 63) / 64, max_tiles, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // 5. Weighted sum across chosen experts -> y
+    e.pipe(p.reduce)?
+    e.buf(0, sc.gu_down, 0)?
+    e.buf(1, sc.weights, 0)?
+    e.buf(2, y.buf, y.off)?
+    e.params(3, [n_rows, n_embd, mw.n_used])?
+    e.dispatch([(n_embd / 4 + 255) / 256, n_rows, 1u32], [256u32, 1u32, 1u32])?
+}

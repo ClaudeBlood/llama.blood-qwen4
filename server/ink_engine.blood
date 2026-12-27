@@ -1,0 +1,426 @@
+/// Inkling 2 (`inkling2_loop`) single-agent backend for `llama-blood-server`.
+/// Runs one request at a time while others wait in line, reuses prompt-end checkpoints
+/// (`InkGraph.prefill_prompt`) and exact answer-end live state, parses model output by token IDs,
+/// cancels within one token on disconnect, recovers cleanly after GPU errors, and reports measured timings.
+namespace llama_blood_server
+
+@derive(Copy, Eq)
+pub enum InkReqPhase {
+    Idle
+    Prefill
+    Decode
+}
+
+@derive(Copy, Eq)
+priv enum InkPlan {
+    ContinueLive
+    UsePrefillPrompt
+    RollbackChunked
+    FreshChunked
+}
+
+pub struct InkBackend {
+    pub gr: bcpp.InkGraph
+    pub model: bcpp.InkModel
+    pub eog: Vec<u32>
+    pub ans_ids: bcpp.InkAnswerIds
+    pub active_id: u64
+    pub phase: InkReqPhase
+    priv plan: InkPlan
+    priv plan_started: bool
+    priv prefill_at: u64
+    priv cached_tokens: u64
+    priv computed_tokens: u64
+    priv prompt_ns: u64
+    priv decode_ns: u64
+    priv pending_tok: u32
+    priv parser: bcpp.InkAnswerParser
+    priv stop_filter: Filter
+    /// Mirrors `gr.snap_tokens` (prompt-end checkpoint tokens).
+    pub snap_tokens: Vec<u32>
+    /// True when `gr.history_tokens` / `gr.pos` are clean and valid for forward continuation.
+    pub live_valid: bool
+}
+
+priv fn ink_starts_with(tokens: [u32], prefix: [u32]) -> bool {
+    if prefix.is_empty() || tokens.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if tokens[i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// Opens an `inkling2_loop` model once and initializes `InkGraph` + `Host`.
+pub fn open_ink_engine(
+    path: str, ctx: u32, agents: u32, template: str, no_think: bool, kv_dir: str,
+) -> (Host, InkBackend, u32) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    if agents > 1u32 {
+        fail bcpp.GpuError { message: "inkling2_loop serves one request at a time; --agents above 1 does not apply (got $agents)" }
+    }
+    if !kv_dir.is_empty() {
+        fail bcpp.GpuError { message: "inkling2_loop uses its built-in conversation checkpoint; --kv-cache-dir does not apply" }
+    }
+    if ctx == 0u32 || ctx > bcpp.INK_MAX_CTX {
+        fail bcpp.GpuError { message: "inkling2_loop --ctx must be from 1 to ${bcpp.INK_MAX_CTX}, got $ctx" }
+    }
+
+    let g = bcpp.Gpu.open()?
+    let m = bcpp.InkModel.open(g, path)?
+    let prep = try {
+        let tok = bcpp.Tokenizer.from_head(m.head)?
+        tok.check_model(m.config.n_vocab_unpadded)?
+        let style = if template != "" {
+            bcpp.chat_style_for(m.head, template)?
+        } else {
+            bcpp.ChatStyle.Inkling2
+        }
+        let trained = m.config.context_length
+        let most = if trained > 0u32 { std.num.min(ctx, trained) } else { ctx }
+        let gr = bcpp.InkGraph.open(g, m, most)?
+        let eog = bcpp.ink_eog_tokens(m.head, tok)
+        let eog_res = try { gr.set_eog(eog)? }
+        if eog_res is .Err(err) {
+            gr.release()
+            fail bcpp.GpuError { message: err.message.clone() }
+        }
+        let widest: u64 = 1
+        for t in tok.vocab { widest = std.num.max(widest, t.len()) }
+        let ans_ids = bcpp.InkAnswerIds.from_tokenizer(tok)
+        let dflt_sp = bcpp.ink_file_sample_defaults(m.head)
+        let host = Host {
+            tok: move tok,
+            style: style,
+            model: model_name(path),
+            no_think: no_think,
+            ctx: most,
+            widest: widest,
+            default_sp: .Some(dflt_sp),
+        }
+        (move host, move gr, move eog, ans_ids, most)
+    }
+    if prep is .Err(err) {
+        m.release()
+        fail bcpp.GpuError { message: err.message.clone() }
+    }
+    let (host, gr, eog, ans_ids, most) = prep?
+    let backend = InkBackend {
+        gr: move gr,
+        model: move m,
+        eog: move eog,
+        ans_ids: ans_ids,
+        active_id: 0u64,
+        phase: InkReqPhase.Idle,
+        plan: InkPlan.FreshChunked,
+        plan_started: false,
+        prefill_at: 0u64,
+        cached_tokens: 0u64,
+        computed_tokens: 0u64,
+        prompt_ns: 0u64,
+        decode_ns: 0u64,
+        pending_tok: 0u32,
+        parser: bcpp.InkAnswerParser.new(ans_ids),
+        stop_filter: Filter.new([], ToolStyle.Off, []),
+        snap_tokens: [],
+        live_valid: false,
+    }
+    (move host, move backend, most)
+}
+
+pub fn InkBackend.release(mut ink: InkBackend) needs { bcpp.GpuSys } {
+    ink.gr.release()
+    ink.model.release()
+}
+
+/// Called when a client disconnects or a request is removed.
+pub fn InkBackend.drop(mut ink: InkBackend, id: u64) {
+    if ink.active_id == id {
+        ink.active_id = 0u64
+        ink.phase = InkReqPhase.Idle
+        ink.plan_started = false
+    }
+}
+
+priv fn ink_find_gen(gens: [Gen], id: u64) -> Option<u64> {
+    for i in 0u64..gens.len() {
+        if gens[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn InkBackend.start_next(mut ink: InkBackend, mut gens: Vec<Gen>) -> Option<u64> {
+    let idx: Option<u64> = .None
+    for i in 0u64..gens.len() {
+        if gens[i].phase == Phase.Waiting {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = idx else { return .None }
+
+    gens[i].phase = Phase.Running
+    ink.active_id = gens[i].id
+    ink.phase = InkReqPhase.Prefill
+    ink.plan_started = false
+    ink.prefill_at = 0u64
+    ink.cached_tokens = 0u64
+    ink.computed_tokens = 0u64
+    ink.prompt_ns = 0u64
+    ink.decode_ns = 0u64
+    ink.pending_tok = 0u32
+    ink.parser = bcpp.InkAnswerParser.new(ink.ans_ids)
+    ink.stop_filter = Filter.new(gens[i].filter.stops(), ToolStyle.Off, [])
+
+    let p = gens[i].prompt.view_of()
+    let max_c = ink.gr.max_chunk.to_u64()
+    let live_len = ink.gr.pos.to_u64()
+    if ink.live_valid && live_len > 0u64 && ink.gr.history_tokens.len() == live_len
+        && p.len() > live_len && ink_starts_with(p, ink.gr.history_tokens)
+    {
+        // Next prompt repeats the exact last prompt + exact last answer!
+        ink.plan = InkPlan.ContinueLive
+        ink.cached_tokens = live_len
+        ink.prefill_at = live_len
+    } else if ink.gr.snap_valid && ink.gr.snap_len > 0u32
+        && p.len() >= ink.gr.snap_len.to_u64()
+        && ink_starts_with(p, ink.snap_tokens)
+        && ink.gr.can_rollback_to_checkpoint()
+    {
+        let rem = p.len() - ink.gr.snap_len.to_u64()
+        if rem <= max_c {
+            ink.plan = InkPlan.UsePrefillPrompt
+        } else {
+            ink.plan = InkPlan.RollbackChunked
+            ink.cached_tokens = ink.gr.snap_len.to_u64()
+            ink.prefill_at = ink.gr.snap_len.to_u64()
+        }
+    } else if p.len() <= max_c {
+        ink.plan = InkPlan.UsePrefillPrompt
+    } else {
+        ink.plan = InkPlan.FreshChunked
+        ink.cached_tokens = 0u64
+        ink.prefill_at = 0u64
+    }
+    gens[i].reply.cached_tokens = ink.cached_tokens
+    .Some(i)
+}
+
+priv fn InkBackend.flush_stops(mut ink: InkBackend, mut g: Gen) {
+    let rest = ink.stop_filter.finish()
+    for ev in rest { g.reply.event(ev) }
+    ink.stop_filter = Filter.new(g.filter.stops(), ToolStyle.Off, [])
+}
+
+priv fn InkBackend.emit_events(mut ink: InkBackend, mut g: Gen, evs: [bcpp.InkAnswerEvent]) -> Option<str> {
+    for ev in evs {
+        match ev {
+            .Thinking(s) => {
+                ink.flush_stops(mut g)
+                g.reply.thinking_text(s)
+            }
+            .Text(s) => {
+                let fevs = ink.stop_filter.push(s)
+                for fe in fevs { g.reply.event(fe) }
+                if ink.stop_filter.hit.clone() is .Some(hit) {
+                    return .Some(hit)
+                }
+            }
+            .ToolCall { name, arguments } => {
+                ink.flush_stops(mut g)
+                g.reply.event(Ev.Call { name: name.clone(), args: arguments.clone() })
+            }
+        }
+    }
+    .None
+}
+
+priv fn InkBackend.finish_gen(mut ink: InkBackend, mut g: Gen, move why: Finish) {
+    let tail = ink.parser.finish()
+    let stop_hit = ink.emit_events(mut g, tail)
+    ink.flush_stops(mut g)
+    let final_why = match move why {
+        .Error(msg) => Finish.Error(move msg)
+        other => if stop_hit is .Some(s) { Finish.StopString(s) } else { move other }
+    }
+    g.reply.cached_tokens = ink.cached_tokens
+    g.reply.timings = .Some(Timings {
+        cache_n: ink.cached_tokens,
+        prompt_n: ink.computed_tokens,
+        prompt_ns: ink.prompt_ns,
+        predicted_n: g.reply.made,
+        predicted_ns: ink.decode_ns,
+    })
+    g.reply.end(final_why)
+    g.phase = Phase.Done
+    ink.active_id = 0u64
+    ink.phase = InkReqPhase.Idle
+    ink.plan_started = false
+}
+
+priv fn InkBackend.accept_token(mut ink: InkBackend, mut g: Gen, tok: bcpp.Tokenizer, t: u32) {
+    if ink.eog.contains(t) || tok.is_eog(t) {
+        let evs = ink.parser.push(t, tok.token_bytes(t))
+        let hit = ink.emit_events(mut g, evs)
+        if hit is .Some(s) {
+            ink.finish_gen(mut g, Finish.StopString(s))
+        } else {
+            ink.finish_gen(mut g, Finish.Stop)
+        }
+        return
+    }
+    g.reply.made += 1u64
+    ink.pending_tok = t
+    let evs = ink.parser.push(t, tok.token_bytes(t))
+    if ink.emit_events(mut g, evs) is .Some(hit) {
+        ink.finish_gen(mut g, Finish.StopString(hit))
+        return
+    }
+    if ink.parser.done {
+        ink.finish_gen(mut g, Finish.Stop)
+        return
+    }
+    if g.reply.made >= g.limit.to_u64() || ink.gr.pos >= ink.gr.ctx_len {
+        ink.finish_gen(mut g, Finish.Length)
+    }
+}
+
+priv fn InkBackend.pick_token(mut ink: InkBackend, mut g: Gen, am: u32) -> u32 needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    if g.sampler is .Some(_) {
+        let row = ink.gr.logits_row()?
+        return draw(mut g, mut row)?
+    }
+    am
+}
+
+priv fn InkBackend.step_prefill(mut ink: InkBackend, mut g: Gen, tok: bcpp.Tokenizer) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let need_logits = g.sampler is .Some(_)
+    let p = g.prompt.view_of()
+    let max_c = ink.gr.max_chunk.to_u64()
+
+    if ink.plan == InkPlan.UsePrefillPrompt {
+        let t0 = std.perf.now_ns()
+        let (reused, comp, am) = ink.gr.prefill_prompt(p, need_logits, false)?
+        let t1 = std.perf.now_ns()
+        ink.cached_tokens = reused.to_u64()
+        ink.computed_tokens = comp.to_u64()
+        ink.prompt_ns += t1 - t0
+        g.reply.cached_tokens = ink.cached_tokens
+        ink.snap_tokens = g.prompt.clone()
+        ink.live_valid = true
+        let td0 = std.perf.now_ns()
+        let first = ink.pick_token(mut g, am)?
+        let td1 = std.perf.now_ns()
+        ink.decode_ns += td1 - td0
+        ink.phase = InkReqPhase.Decode
+        ink.accept_token(mut g, tok, first)
+        return
+    }
+
+    if !ink.plan_started {
+        ink.plan_started = true
+        match ink.plan {
+            .ContinueLive => {}
+            .RollbackChunked => {
+                ink.gr.rollback_to_checkpoint()?
+                ink.prefill_at = ink.gr.pos.to_u64()
+                ink.cached_tokens = ink.gr.pos.to_u64()
+                g.reply.cached_tokens = ink.cached_tokens
+            }
+            .FreshChunked => {
+                ink.gr.reset()?
+                ink.prefill_at = 0u64
+                ink.cached_tokens = 0u64
+                g.reply.cached_tokens = 0u64
+            }
+            .UsePrefillPrompt => {}
+        }
+    }
+
+    let end = std.num.min(p.len(), ink.prefill_at + max_c)
+    let is_last = end == p.len()
+    let t0 = std.perf.now_ns()
+    let _ = ink.gr.forward_chunked(p[ink.prefill_at..end], ink.gr.max_chunk, is_last, is_last && need_logits)?
+    let t1 = std.perf.now_ns()
+    ink.prompt_ns += t1 - t0
+    ink.computed_tokens += end - ink.prefill_at
+    ink.prefill_at = end
+    ink.live_valid = true
+
+    if is_last {
+        let am = ink.gr.read_argmax()?
+        ink.gr.save_checkpoint(need_logits, am)?
+        ink.snap_tokens = g.prompt.clone()
+        let td0 = std.perf.now_ns()
+        let first = ink.pick_token(mut g, am)?
+        let td1 = std.perf.now_ns()
+        ink.decode_ns += td1 - td0
+        ink.phase = InkReqPhase.Decode
+        ink.accept_token(mut g, tok, first)
+    }
+}
+
+priv fn InkBackend.step_decode(mut ink: InkBackend, mut g: Gen, tok: bcpp.Tokenizer) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    if ink.gr.pos >= ink.gr.ctx_len {
+        ink.finish_gen(mut g, Finish.Length)
+        return
+    }
+    let need_logits = g.sampler is .Some(_)
+    let t0 = std.perf.now_ns()
+    let am = if need_logits {
+        ink.gr.step_logits(ink.pending_tok)?
+    } else {
+        ink.gr.step_greedy(ink.pending_tok, false)?
+    }
+    let next = ink.pick_token(mut g, am)?
+    let t1 = std.perf.now_ns()
+    ink.decode_ns += t1 - t0
+    ink.live_valid = true
+    ink.accept_token(mut g, tok, next)
+}
+
+/// Resets graph state after a GPU error so the next request starts clean.
+pub fn InkBackend.recover_error(mut ink: InkBackend, mut gens: Vec<Gen>, message: str) needs { bcpp.GpuSys } {
+    if ink.active_id != 0u64 {
+        if ink_find_gen(gens, ink.active_id) is .Some(i) {
+            if gens[i].phase == Phase.Running {
+                ink.finish_gen(mut gens[i], Finish.Error(message.clone()))
+            }
+        }
+    }
+    ink.active_id = 0u64
+    ink.phase = InkReqPhase.Idle
+    ink.plan_started = false
+    ink.live_valid = false
+    ink.snap_tokens.clear()
+    ink.gr.clear_checkpoint()
+    let _ = try ink.gr.reset()
+}
+
+/// Advances the active Inkling request by one prefill chunk or one decode token.
+pub fn InkBackend.step(mut ink: InkBackend, mut gens: Vec<Gen>, tok: bcpp.Tokenizer) -> bool needs { bcpp.GpuSys, std.sys.Fs } {
+    let idx: Option<u64> = if ink.phase == InkReqPhase.Idle {
+        ink.start_next(mut gens)
+    } else {
+        let f = ink_find_gen(gens, ink.active_id)
+        if f is .None {
+            ink.active_id = 0u64
+            ink.phase = InkReqPhase.Idle
+            ink.plan_started = false
+            ink.start_next(mut gens)
+        } else {
+            f
+        }
+    }
+    let .Some(i) = idx else { return false }
+
+    let res = try {
+        match ink.phase {
+            .Prefill => ink.step_prefill(mut gens[i], tok)?
+            .Decode => ink.step_decode(mut gens[i], tok)?
+            .Idle => {}
+        }
+    }
+    if res is .Err(err) {
+        ink.recover_error(mut gens, err.message)
+    }
+    true
+}

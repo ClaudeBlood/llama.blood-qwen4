@@ -1,0 +1,31 @@
+{
+ "tensor": "blk.6.loop_ffn_ctrl_down.weight",
+ "ggml_type": 0,
+ "n_in": 4608,
+ "n_out": 64,
+ "rows": 5,
+ "row_bytes": 18432,
+ "files": {
+  "w": {
+   "file": "w.bin",
+   "shape": [
+    64,
+    18432
+   ]
+  },
+  "x": {
+   "file": "x.f32",
+   "shape": [
+    5,
+    4608
+   ]
+  },
+  "y": {
+   "file": "y.f32",
+   "shape": [
+    5,
+    64
+   ]
+  }
+ }
+}

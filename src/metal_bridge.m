@@ -29,6 +29,12 @@ static const char bc_msl[] = {
 #embed "kernels/q4_attn.metal"
     ,
 #embed "kernels/q4_mtp.metal"
+    ,
+#embed "kernels/ink_quants.metal"
+    ,
+#embed "kernels/ink_mixer.metal"
+    ,
+#embed "kernels/ink_attn.metal"
     , 0};
 
 static _Thread_local char bc_err[2048];

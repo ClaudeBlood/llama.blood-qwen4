@@ -1,0 +1,31 @@
+{
+ "tensor": "blk.0.attn_q.weight",
+ "ggml_type": 12,
+ "n_in": 2304,
+ "n_out": 256,
+ "rows": 5,
+ "row_bytes": 1296,
+ "files": {
+  "w": {
+   "file": "w.bin",
+   "shape": [
+    256,
+    1296
+   ]
+  },
+  "x": {
+   "file": "x.f32",
+   "shape": [
+    5,
+    2304
+   ]
+  },
+  "y": {
+   "file": "y.f32",
+   "shape": [
+    5,
+    256
+   ]
+  }
+ }
+}

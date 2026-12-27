@@ -1,0 +1,82 @@
+{
+ "slot": 5,
+ "first_row": 1092,
+ "files": {
+  "q": {
+   "file": "q.f32",
+   "shape": [
+    8,
+    3072
+   ]
+  },
+  "k": {
+   "file": "k.f32",
+   "shape": [
+    1100,
+    1024
+   ]
+  },
+  "v": {
+   "file": "v.f32",
+   "shape": [
+    1100,
+    1024
+   ]
+  },
+  "r": {
+   "file": "r.f32",
+   "shape": [
+    8,
+    384
+   ]
+  },
+  "sink": {
+   "file": "sink.f32",
+   "shape": [
+    8,
+    24
+   ]
+  },
+  "gate": {
+   "file": "gate.f32",
+   "shape": [
+    8,
+    3072
+   ]
+  },
+  "q_clip": {
+   "file": "q_clip.f32",
+   "shape": [
+    24,
+    128
+   ]
+  },
+  "rel_clip": {
+   "file": "rel_clip.f32",
+   "shape": [
+    24,
+    16
+   ]
+  },
+  "rel_bias": {
+   "file": "rel_bias.f32",
+   "shape": [
+    1024,
+    16
+   ]
+  },
+  "full": {
+   "file": "full.u32",
+   "shape": [
+    1
+   ]
+  },
+  "y": {
+   "file": "y.f32",
+   "shape": [
+    8,
+    3072
+   ]
+  }
+ }
+}

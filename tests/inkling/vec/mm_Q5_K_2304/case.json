@@ -1,0 +1,31 @@
+{
+ "tensor": "output.weight",
+ "ggml_type": 13,
+ "n_in": 2304,
+ "n_out": 256,
+ "rows": 5,
+ "row_bytes": 1584,
+ "files": {
+  "w": {
+   "file": "w.bin",
+   "shape": [
+    256,
+    1584
+   ]
+  },
+  "x": {
+   "file": "x.f32",
+   "shape": [
+    5,
+    2304
+   ]
+  },
+  "y": {
+   "file": "y.f32",
+   "shape": [
+    5,
+    256
+   ]
+  }
+ }
+}

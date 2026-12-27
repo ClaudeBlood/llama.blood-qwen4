@@ -25,7 +25,8 @@ Tokens per second while writing. MacBook Pro with a plain M4 and 16 GB, macOS 15
 - llama.cpp here is Actual Computer's fork (`80766f59`), because it runs this architecture. Other builds may do better.
 - **Reading a prompt** of 512 tokens: about 317 tok/s here, 337 to 360 for llama.cpp without drafting.
 - The gain comes from Metal kernels written for this model's shapes and from fewer barriers between them. It is not a comparison of Blood with C++.
-- One Mac, one model file, short answers. Nothing else has been measured.
+- The table is from one Mac, one model file and short answers.
+- It also runs on an M4 Mac mini with 16 GB: 31 to 54 tok/s in a few short chats, not compared with llama.cpp there. That was with [huihui-ai's abliterated version](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF) of the same file, which loads without changes.
 
 Drafting never changed an answer on these texts. Answers and speeds are in `bench/results/qwen4/`. To measure it yourself:
 
@@ -47,13 +48,19 @@ blood build bcpp.main --release -o blood_cpp
 ./blood_cpp q4-run --model models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf --prompt "Why is the sky blue?" --n 400
 ```
 
+To chat, with follow-up questions:
+
+```sh
+python3 tools/chat.py models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
+```
+
 `--draft 0` turns drafting off, `--raw` skips the chat format, `--effort off|low|high|xhigh` sets how long it thinks, `--temp` turns on sampling (and drafting off).
 
 ## What it does not do
 
 - The HTTP server and the shared-prompt agents of llama.blood have not been tried with Qwen4.
 - Only Metal. The CUDA side is unchanged from llama.blood and does not know Qwen4.
-- Only the `UD-IQ1_S` file has been run from start to end. Weight formats that it does not contain may be missing.
+- Only `UD-IQ1_S` files have been run from start to end. Weight formats that it does not contain may be missing.
 - No drafting while sampling. The context is 8,192 tokens by default, and longer ones have not been measured.
 - `UD-IQ1_S` is a very small version of the model: expect worse answers than from bigger ones.
 

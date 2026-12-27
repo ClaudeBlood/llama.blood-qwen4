@@ -1590,6 +1590,10 @@ priv fn Q4Graph.enc_moe_layer(gr: Q4Graph, e: Enc, ly: Q4Layer, n: u32, fuse_hc_
     let gs = q4_type_slot(ly.ffn_gate_exps.ggml_type)?
     let us = q4_type_slot(ly.ffn_up_exps.ggml_type)?
     let ds = q4_type_slot(ly.ffn_down_exps.ggml_type)?
+    let use_sb_iq = q4_moe_can_sb_iq(
+        n, n_exp, n_used,
+        ly.ffn_gate_exps.ggml_type, ly.ffn_up_exps.ggml_type, ly.ffn_down_exps.ggml_type, sc.max_tiles,
+    )
 
     // Stage 1 (concurrent): router + shared gate + shared up (all read `x`)
     gr.mat(e, ly.ffn_gate_inp, x, q4_at(sc.logits, 0), n)?
@@ -1597,13 +1601,17 @@ priv fn Q4Graph.enc_moe_layer(gr: Q4Graph, e: Enc, ly: Q4Layer, n: u32, fuse_hc_
     gr.mat(e, ly.ffn_up_shexp, x, sh_up, n)?
     e.barrier()?
 
-    // Stage 2 (concurrent): router top-k + shared SwiGLU
-    e.pipe(cp.topk)?
-    e.buf(0, sc.logits, 0)?
-    e.buf(1, sc.ids, 0)?
-    e.buf(2, sc.weights, 0)?
-    e.params(3, [n, n_exp, n_used])?
-    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    // Stage 2 (concurrent): router top-k (+ bucketed grouping when use_sb_iq) + shared SwiGLU
+    if use_sb_iq {
+        gr.moe.enc_topk_group_sb(e, sc, n, n_exp, n_used)?
+    } else {
+        e.pipe(cp.topk)?
+        e.buf(0, sc.logits, 0)?
+        e.buf(1, sc.ids, 0)?
+        e.buf(2, sc.weights, 0)?
+        e.params(3, [n, n_exp, n_used])?
+        e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    }
 
     let sh_total = n * n_ff_sh
     e.pipe(cp.swiglu)?
@@ -1665,6 +1673,42 @@ priv fn Q4Graph.enc_moe_layer(gr: Q4Graph, e: Enc, ly: Q4Layer, n: u32, fuse_hc_
         e.buf(3, sc.down_out, 0)?
         e.params(4, [n_ff, n_embd, ly.ffn_down_exps.row_bytes, n_exp, n_used, 1u32])?
         e.dispatch([dn_gx, 1u32, n_used], [64u32, 1u32, 1u32])?
+        e.barrier()?
+    } else if use_sb_iq {
+        // Stage 3 (concurrent): bucketed zero-spill IQ routed gate+up + shared down
+        if ly.ffn_gate_exps.ggml_type == ly.ffn_up_exps.ggml_type {
+            gr.moe.enc_gu_sb_iq(
+                e, w_gate, ly.ffn_gate_exps.off, w_up, ly.ffn_up_exps.off,
+                ly.ffn_gate_exps.ggml_type, ly.ffn_gate_exps.row_bytes,
+                n_embd, n_ff, n_exp, n_used, n, sc, x, q4_at(sc.gate_out, 0),
+            )?
+            gr.mat(e, ly.ffn_down_shexp, sh_gate, sh_down, n)?
+            e.barrier()?
+        } else {
+            gr.moe.enc_mat_sb_iq(
+                e, w_gate, ly.ffn_gate_exps.off, ly.ffn_gate_exps.ggml_type, ly.ffn_gate_exps.row_bytes,
+                n_embd, n_ff, n_exp, n_used, n, 0u32, sc, x, q4_at(sc.gate_out, 0),
+            )?
+            gr.moe.enc_mat_sb_iq(
+                e, w_up, ly.ffn_up_exps.off, ly.ffn_up_exps.ggml_type, ly.ffn_up_exps.row_bytes,
+                n_embd, n_ff, n_exp, n_used, n, 0u32, sc, x, q4_at(sc.up_out, 0),
+            )?
+            gr.mat(e, ly.ffn_down_shexp, sh_gate, sh_down, n)?
+            e.barrier()?
+            let total_mid = n * n_used * n_ff
+            e.pipe(cp.swiglu)?
+            e.buf(0, sc.gate_out, 0)?
+            e.buf(1, sc.up_out, 0)?
+            e.buf(2, sc.gate_out, 0)?
+            e.params(3, [total_mid, 1u32, 0u32])?
+            e.dispatch([(total_mid / 4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            e.barrier()?
+        }
+        // Stage 4: bucketed zero-spill IQ routed down
+        gr.moe.enc_mat_sb_iq(
+            e, w_down, ly.ffn_down_exps.off, ly.ffn_down_exps.ggml_type, ly.ffn_down_exps.row_bytes,
+            n_ff, n_embd, n_exp, n_used, n, 1u32, sc, q4_at(sc.gate_out, 0), q4_at(sc.down_out, 0),
+        )?
         e.barrier()?
     } else if n >= 2u32 && n <= 5u32 {
         // Small-batch (2..5 rows): group by expert and run fused small-batch GEMV (reads each active expert ONCE).
@@ -1936,6 +1980,278 @@ priv fn Q4Graph.enc_head(gr: Q4Graph, e: Enc) needs { GpuSys } fails { GpuError 
     gr.enc_head_n(e, 1u32, gr.weights.output_hc_down, gr.weights.output_hc_up, false)?
 }
 
+/// Builds the 17-word parameter block for `q4_mtp_prep` (modes 0..3).
+priv fn q4_mtp_prep_params(
+    n_rows: u32,
+    n_embd: u32,
+    hc: u32,
+    eps_bits: u32,
+    mode: u32,
+    emb_type: u32,
+    row_bytes: u32,
+    n_vocab: u32,
+    check_stop: u32,
+    eog: [u32],
+) -> [u32; 17] {
+    let p: [u32; 17] = [
+        n_rows, n_embd, hc, eps_bits, mode, emb_type, row_bytes, n_vocab, check_stop,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    ]
+    let ne = if eog.len() < 8u64 { eog.len() } else { 8u64 }
+    for i in 0u64..ne {
+        p[9u64 + i] = eog[i]
+    }
+    p
+}
+
+/// Maximum rows of `token_embd` mapped onto the GPU when `token_embd` lives on CPU (`Q4_WIN_CPU`).
+/// Covers the full 151k base Qwen vocab (~166.6 MiB for IQ4_NL, saving 106.2 MiB of wired RAM vs full 248k);
+/// rare tokens `>= mapped_rows` cleanly trigger GPU stop (`reason = 5`) and fall back to CPU `pread`.
+priv const Q4_MTP_EMB_MAP_ROWS: u32 = 151_680u32
+
+/// Lazily initializes GPU `token_embd` prefix mmap (demand-paged, NOT added to residency set) and
+/// the fast low-register `q4_mtp_output_q4_K` pipeline once per `Q4Graph`.
+/// Stores `[mapped_rows, magic, flags]` in unused `gr.argmax_buf[4084..4096)`.
+/// Returns `(has_gpu_emb, has_fast_output, mapped_rows)`.
+priv fn Q4Graph.ensure_mtp_chain_ready(mut gr: Q4Graph) -> (bool, bool, u32) needs { GpuSys } fails { GpuError } {
+    let hdr: [u8; 12] = [0u8; 12]
+    gr.argmax_buf.read(4084u64, mut hdr)?
+    let magic = std.bytes.load_u32_le(hdr, 4u64)
+    if magic == 0x5134_4348u32 {
+        let mapped_rows = std.bytes.load_u32_le(hdr, 0u64)
+        let flags = std.bytes.load_u32_le(hdr, 8u64)
+        return ((flags & 1u32) != 0u32, (flags & 2u32) != 0u32, mapped_rows)
+    }
+
+    let te = gr.token_embd
+    let ty_ok = te.ggml_type == 20u32 || te.ggml_type == 0u32 || te.ggml_type == 1u32 || te.ggml_type == 30u32
+    let has_gpu_emb = false
+    let mapped_rows = 0u32
+    if ty_ok && te.n_in > 0u32 && te.n_out > 0u32 && te.byte_len > 0u64 {
+        if te.win != Q4_WIN_CPU && te.win.to_u64() < gr.windows.len() {
+            has_gpu_emb = true
+            mapped_rows = te.n_out
+        } else if te.win == Q4_WIN_CPU {
+            let page = gr.g.info(5u32)
+            let max_buf = gr.g.info(0u32)
+            let want_rows = if te.n_out < Q4_MTP_EMB_MAP_ROWS { te.n_out } else { Q4_MTP_EMB_MAP_ROWS }
+            let want_bytes = want_rows.to_u64() * te.row_bytes.to_u64()
+            if page > 0u64 && want_bytes > 0u64 && want_bytes <= te.byte_len {
+                let aligned_off = (te.file_off / page) * page
+                let delta = te.file_off - aligned_off
+                let aligned_len = delta + want_bytes
+                if aligned_len >= want_bytes && aligned_len <= max_buf {
+                    match try gr.g.map_file_range(gr.model_path, aligned_off, aligned_len) {
+                        .Ok(buf) => {
+                            let win_idx = gr.windows.len().to_u32()
+                            gr.windows.push(Q4Window { buf: buf, file_off: aligned_off, len: aligned_len })
+                            // Push to conv_f32_bufs so Q4Graph.release() unmaps it without leaking.
+                            gr.conv_f32_bufs.push(buf)
+                            gr.token_embd.win = win_idx
+                            gr.token_embd.off = delta
+                            has_gpu_emb = true
+                            mapped_rows = want_rows
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let has_fast_out = false
+    let empty_c: [u32; 1] = [0u32]
+    match try gr.g.pipeline("q4_mtp_output_q4_K", empty_c) {
+        .Ok(p) => {
+            gr.copy_f32_pipe = p
+            has_fast_out = true
+        }
+        .Err(_) => {}
+    }
+
+    let flags = (if has_gpu_emb { 1u32 } else { 0u32 }) | (if has_fast_out { 2u32 } else { 0u32 })
+    let out: Vec<u8> = Vec.with_capacity<u8>(12u64)
+    out.push_u32_le(mapped_rows)
+    out.push_u32_le(0x5134_4348u32)
+    out.push_u32_le(flags)
+    gr.argmax_buf.write(4084u64, out)?
+    (has_gpu_emb, has_fast_out, mapped_rows)
+}
+
+/// Encodes one chained MTP step into `e` using GPU `token_embd` lookup (when `use_gpu_emb`) or
+/// pre-uploaded raw f32 embeddings (when `!use_gpu_emb`), optional early-out (`check_stop`) when the
+/// prior GPU step already triggered stop, concurrent `h_cur -> gr.mtp_h_cur` copy (zero barrier),
+/// fast `q4_mtp_output_q4_K` (when `output.weight` is Q4_K), and GPU chain-state update in `gr.argmax_buf + 3904`.
+priv fn Q4Graph.enc_mtp_step_chained(
+    mut gr: Q4Graph,
+    e: Enc,
+    tok_ids_at: At,
+    h_in_at: At,
+    n: u32,
+    step: u32,
+    cont_thresh: f32,
+    keep_thresh: f32,
+    ignore_eos: bool,
+    check_stop: bool,
+    use_gpu_emb: bool,
+    mapped_rows: u32,
+    use_fast_output: bool,
+) needs { GpuSys } fails { GpuError } {
+    let .Some(mtp) = gr.weights.mtp else {
+        fail GpuError { message: "q4_graph: MTP block is not available on this model" }
+    }
+    let .Some(mcache) = gr.mtp_cache else {
+        fail GpuError { message: "q4_graph: MTP attention cache not allocated" }
+    }
+    if n == 0u32 || n > gr.mtp_chunk {
+        fail GpuError { message: "q4_graph: MTP batch size $n out of range 1..${gr.mtp_chunk}" }
+    }
+    let c = gr.config
+    let hc = c.hc_mult
+    let ne = c.n_embd
+    let eps = c.norm_eps
+    let ly = mtp.layer
+    let te = gr.token_embd
+    let emb_at = te.at(gr.windows)?
+    let chk = if check_stop { 1u32 } else { 0u32 }
+    let prep_mode = if use_gpu_emb { 1u32 } else { 0u32 }
+
+    // 1. Fused GPU token_embd lookup (mode 1) or raw f32 (mode 0) + whole-row hnorm + enorm -> eh_in [n * hc, 2 * n_embd].
+    let enorm_at = mtp.enorm.at(gr.windows)?
+    let hnorm_at = mtp.hnorm.at(gr.windows)?
+    let empty_eog: [u32; 0] = []
+    e.pipe(gr.mtp_prep_pipe)?
+    e.buf(0, tok_ids_at.buf, tok_ids_at.off)?
+    e.buf(1, h_in_at.buf, h_in_at.off)?
+    e.buf(2, enorm_at.buf, enorm_at.off)?
+    e.buf(3, hnorm_at.buf, hnorm_at.off)?
+    e.buf(4, gr.mtp_eh_in, 0)?
+    e.buf(5, emb_at.buf, emb_at.off)?
+    e.buf(6, gr.argmax_buf, 3904u64)?
+    e.params(7, q4_mtp_prep_params(n, ne, hc, eps.to_bits(), prep_mode, te.ggml_type, te.row_bytes, mapped_rows, chk, empty_eog))?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // 2. eh_proj: [n * hc, 2 * n_embd] -> gr.h [n, hc, n_embd].
+    gr.mat(e, mtp.eh_proj, q4_at(gr.mtp_eh_in, 0), q4_at(gr.h, 0), n * hc)?
+    e.barrier()?
+
+    // 3. Attention HC norm + pre-mix + QSA into gr.mtp_cache.
+    gr.hybrid.enc_hc_norm(e, q4_at(gr.h, 0), ly.hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), n, ne, hc, eps)?
+    e.barrier()?
+    gr.enc_hc_pre(e, ly.hc_attn_down_inject, ly.hc_attn_down, ly.hc_attn_inject, ly.hc_attn_up, n)?
+
+    let cache = mcache
+    gr.enc_qsa_with_cache(e, ly, mut cache, n)?
+    gr.mtp_cache = .Some(cache)
+
+    // 4. Crop to last row `n - 1` for attn_output, FFN/MoE, h_mtp, and MTP head.
+    let last_idx = (n - 1u32).to_u64()
+    let mix_c_stride = c.heads.to_u64() * c.val_dim.to_u64() * 4u64
+    let mix_c_in = q4_at(gr.mix_c, last_idx * mix_c_stride)
+    let h_cur = q4_at(gr.h, last_idx * hc.to_u64() * ne.to_u64() * 4u64)
+    let inj_cur = q4_at(gr.hc_inject, last_idx * hc.to_u64() * 4u64)
+
+    gr.mat(e, ly.attn_output, mix_c_in, q4_at(gr.block_out, 0), 1u32)?
+    e.barrier()?
+
+    gr.hybrid.enc_hc_combine_norm(e, h_cur, q4_at(gr.block_out, 0), inj_cur, ly.hc_ffn_norm.at(gr.windows)?, q4_at(gr.xn, 0), 1u32, ne, hc, eps)?
+    e.barrier()?
+    gr.enc_hc_pre(e, ly.hc_ffn_down_inject, ly.hc_ffn_down, ly.hc_ffn_inject, ly.hc_ffn_up, 1u32)?
+
+    // MoE + in-place HC combine into `h_cur` (= h_mtp) + MTP head norm into `gr.xn[0]`.
+    gr.enc_moe_layer(e, ly, 1u32, true, h_cur, mtp.hc_head_norm.at(gr.windows)?)?
+
+    // 5. Copy `h_cur` -> `gr.mtp_h_cur` CONCURRENTLY with MTP head HC down (zero barrier needed!).
+    //    Skipped if `check_stop && chain_state->stopped != 0` so a discarded speculative step preserves `mtp_h_cur`.
+    let n_f4 = (hc * ne) / 4u32
+    e.pipe(gr.mtp_prep_pipe)?
+    e.buf(0, h_cur.buf, h_cur.off)?
+    e.buf(1, h_cur.buf, h_cur.off)?
+    e.buf(2, h_cur.buf, h_cur.off)?
+    e.buf(3, h_cur.buf, h_cur.off)?
+    e.buf(4, gr.mtp_h_cur, 0)?
+    e.buf(5, h_cur.buf, h_cur.off)?
+    e.buf(6, gr.argmax_buf, 3904u64)?
+    e.params(7, q4_mtp_prep_params(n_f4, 0u32, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32, chk, empty_eog))?
+    e.dispatch([(n_f4 + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+
+    // 6. MTP HC head (n_inject = 0) -> gr.mixed[0].
+    if mtp.hc_head_down.ggml_type == 8u32 && mtp.hc_head_down.win != Q4_WIN_CPU {
+        let w_od = gr.windows[mtp.hc_head_down.win.to_u64()].buf
+        e.pipe(gr.hc_down_q8_0_pipe)?
+        e.buf(0, w_od, mtp.hc_head_down.off)?
+        e.buf(1, gr.xn, 0)?
+        e.buf(2, gr.hc_lo, 0)?
+        e.buf(3, gr.hc_lo, 0)?
+        e.params(4, [mtp.hc_head_down.n_in, mtp.hc_head_down.n_out, mtp.hc_head_down.row_bytes, hc, c.hc_low_rank, 0u32])?
+        e.dispatch([(mtp.hc_head_down.n_out + 1) / 2, 1u32, 1u32], [128u32, 1u32, 1u32])?
+        e.barrier()?
+    } else {
+        gr.mat(e, mtp.hc_head_down, q4_at(gr.xn, 0), q4_at(gr.hc_raw, 0), 1u32)?
+        e.barrier()?
+        gr.hybrid.enc_hc_low(e, q4_at(gr.hc_raw, 0), q4_at(gr.hc_lo, 0), q4_at(gr.hc_lo, 0), 1u32, hc, c.hc_low_rank, 0u32)?
+        e.barrier()?
+    }
+    if mtp.hc_head_up.ggml_type == 12u32 && c.hc_low_rank == 256u32 && hc == 4u32 && mtp.hc_head_up.win != Q4_WIN_CPU {
+        let w_ou = gr.windows[mtp.hc_head_up.win.to_u64()].buf
+        e.pipe(gr.hc_up_q4_k_pipe)?
+        e.buf(0, w_ou, mtp.hc_head_up.off)?
+        e.buf(1, gr.hc_lo, 0)?
+        e.buf(2, gr.xn, 0)?
+        e.buf(3, gr.mixed, 0)?
+        e.params(4, [mtp.hc_head_up.n_in, ne, mtp.hc_head_up.row_bytes, hc])?
+        e.dispatch([(ne + 3) / 4, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        e.barrier()?
+    } else {
+        gr.mat(e, mtp.hc_head_up, q4_at(gr.hc_lo, 0), q4_at(gr.mix_a, 0), 1u32)?
+        e.barrier()?
+        gr.hybrid.enc_hc_mix(e, q4_at(gr.xn, 0), q4_at(gr.mix_a, 0), q4_at(gr.mixed, 0), 1u32, ne, hc)?
+        e.barrier()?
+    }
+
+    // 7. Output projection + partial argmax+softmax (fast 4-lane/sb uint4 Q4_K with instant stop early-out).
+    //    Each step `0..3` writes its own logits row `step` so 1-ahead pipelining never clobbers a prior row.
+    let ow = gr.weights.output
+    let logits_off = (step & 3u32).to_u64() * c.n_vocab.to_u64() * 4u64
+    let n_parts: u32 = 64u32
+    if use_fast_output && ow.ggml_type == 12u32 && ow.win != Q4_WIN_CPU {
+        let w_out = gr.windows[ow.win.to_u64()].buf
+        e.pipe(gr.copy_f32_pipe)?
+        e.buf(0, w_out, ow.off)?
+        e.buf(1, gr.mixed, 0)?
+        e.buf(2, gr.logits, logits_off)?
+        e.buf(3, gr.argmax_buf, 3904u64)?
+        e.params(4, [ow.n_in, ow.n_out, ow.row_bytes, chk])?
+        e.dispatch([(ow.n_out + 7u32) / 8u32, 1u32, 1u32], [128u32, 1u32, 1u32])?
+    } else {
+        gr.mat(e, ow, q4_at(gr.mixed, 0), q4_at(gr.logits, logits_off), 1u32)?
+    }
+    e.barrier()?
+    e.pipe(gr.argmax_prob_part_pipe)?
+    e.buf(0, gr.logits, logits_off)?
+    e.buf(1, gr.argmax_buf, 64u64)?
+    e.buf(2, gr.argmax_buf, 1344u64)?
+    e.buf(3, gr.argmax_buf, 2624u64)?
+    e.params(4, [c.n_vocab, n_parts, 1u32])?
+    e.dispatch([n_parts, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // 8. Final argmax+softmax reduction + GPU Q4MtpChainState update (mode 3 of q4_mtp_prep).
+    let n_eog = if gr.eog.len() < 8u64 { gr.eog.len().to_u32() } else { 8u32 }
+    let ign = if ignore_eos { 1u32 } else { 0u32 }
+    e.pipe(gr.mtp_prep_pipe)?
+    e.buf(0, gr.argmax_buf, 64u64)?
+    e.buf(1, gr.argmax_buf, 1344u64)?
+    e.buf(2, gr.argmax_buf, 2624u64)?
+    e.buf(3, gr.argmax_buf, 0u64)?
+    e.buf(4, gr.argmax_buf, 32u64)?
+    e.buf(5, gr.argmax_buf, 0u64)?
+    e.buf(6, gr.argmax_buf, 3904u64)?
+    e.params(7, q4_mtp_prep_params(n_parts, step, ign, keep_thresh.to_bits(), 3u32, n_eog, cont_thresh.to_bits(), mapped_rows, chk, gr.eog))?
+    e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
 /// Encodes the Qwen4 MTP block (`config.layers`, block 40 on Qwen4-35B).
 /// Ported from `llama.cpp/src/models/qwen4exp.cpp` (llama.cpp, MIT), `llama_model_qwen4exp::graph_mtp` (lines 604-697).
 /// Reads `n` rows (`1..gr.mtp_chunk`) from `tok_emb_at` `[n, n_embd]` and `h_in_at` `[n, hc * n_embd]`,
@@ -1967,15 +2283,20 @@ priv fn Q4Graph.enc_mtp_forward(
     let ly = mtp.layer
 
     // 1. Whole-row hnorm [hc * n_embd], enorm [n_embd] repeated across hc, concat -> eh_in [n * hc, 2 * n_embd].
+    let (has_gpu_emb, _, _) = gr.ensure_mtp_chain_ready()?
+    let emb_bind = if has_gpu_emb { gr.token_embd.at(gr.windows)? } else { tok_emb_at }
     let enorm_at = mtp.enorm.at(gr.windows)?
     let hnorm_at = mtp.hnorm.at(gr.windows)?
+    let empty_eog: [u32; 0] = []
     e.pipe(gr.mtp_prep_pipe)?
     e.buf(0, tok_emb_at.buf, tok_emb_at.off)?
     e.buf(1, h_in_at.buf, h_in_at.off)?
     e.buf(2, enorm_at.buf, enorm_at.off)?
     e.buf(3, hnorm_at.buf, hnorm_at.off)?
     e.buf(4, gr.mtp_eh_in, 0)?
-    e.params(5, [n, ne, hc, eps.to_bits()])?
+    e.buf(5, emb_bind.buf, emb_bind.off)?
+    e.buf(6, gr.argmax_buf, 3904u64)?
+    e.params(7, q4_mtp_prep_params(n, ne, hc, eps.to_bits(), 0u32, 0u32, 0u32, c.n_vocab, 0u32, empty_eog))?
     e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
     e.barrier()?
 
@@ -2014,8 +2335,17 @@ priv fn Q4Graph.enc_mtp_forward(
     gr.enc_moe_layer(e, ly, 1u32, true, h_cur, mtp.hc_head_norm.at(gr.windows)?)?
 
     if save_h_cur {
-        gr.enc_copy_f32(e, h_cur, q4_at(gr.mtp_h_cur, 0), hc * ne)?
-        e.barrier()?
+        let n_f4 = (hc * ne) / 4u32
+        e.pipe(gr.mtp_prep_pipe)?
+        e.buf(0, h_cur.buf, h_cur.off)?
+        e.buf(1, h_cur.buf, h_cur.off)?
+        e.buf(2, h_cur.buf, h_cur.off)?
+        e.buf(3, h_cur.buf, h_cur.off)?
+        e.buf(4, gr.mtp_h_cur, 0)?
+        e.buf(5, h_cur.buf, h_cur.off)?
+        e.buf(6, gr.argmax_buf, 3904u64)?
+        e.params(7, q4_mtp_prep_params(n_f4, 0u32, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32, 0u32, empty_eog))?
+        e.dispatch([(n_f4 + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
     }
     if need_logits {
         gr.enc_head_n(e, 1u32, mtp.hc_head_down, mtp.hc_head_up, true)?
@@ -3578,8 +3908,98 @@ pub fn Q4Graph.prefill_prompt_mtp(mut gr: Q4Graph, tokens: [u32], ignore_eos: bo
     (0u32, total.to_u32(), first_tok)
 }
 
+priv fn Q4Graph.mtp_cache_truncate_to(mut gr: Q4Graph, want_len: u32) fails { GpuError } {
+    if gr.mtp_cache is .Some(mc) {
+        let mut_mc = mc
+        if mut_mc.len > want_len {
+            mut_mc.truncate(want_len)?
+        }
+        gr.mtp_cache = .Some(mut_mc)
+    }
+}
+
+priv fn Q4Graph.mtp_upload_u32s(mut gr: Q4Graph, ids: [u32]) needs { GpuSys } fails { GpuError } {
+    gr.host_io.clear()
+    let need = ids.len() * 4u64
+    if gr.host_io.cap() < need {
+        gr.host_io = Vec.with_capacity<u8>(need)
+    }
+    for id in ids { gr.host_io.push_u32_le(id) }
+    gr.mtp_tok_emb.write(0, gr.host_io)?
+}
+
+priv fn Q4Graph.mtp_reset_chain_state(gr: Q4Graph, cum_prob: f32, last_tok: u32, step_id_slot: u32, slot_tok: u32) needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    raw.push_u32_le(0u32)                 // stopped = 0
+    raw.push_u32_le(cum_prob.to_bits())   // cum_prob
+    raw.push_u32_le(last_tok)             // last_tok
+    raw.push_u32_le(0u32)                 // n_done
+    for i in 0u32..4u32 {
+        raw.push_u32_le(if i == step_id_slot { slot_tok } else { 0u32 })
+    }
+    for _ in 0u32..8u32 { raw.push_u32_le(0u32) }
+    gr.argmax_buf.write(3904u64, raw)?
+}
+
+priv fn Q4Graph.mtp_read_chain_step(gr: Q4Graph, step: u32) -> (u32, f32) needs { GpuSys } fails { GpuError } {
+    let raw: [u8; 64] = [0u8; 64]
+    gr.argmax_buf.read(3904u64, mut raw)?
+    let off_id = 16u64 + (step & 3u32).to_u64() * 4u64
+    let off_p = 32u64 + (step & 3u32).to_u64() * 4u64
+    (std.bytes.load_u32_le(raw, off_id), f32.from_bits(std.bytes.load_u32_le(raw, off_p)))
+}
+
+/// CPU-fallback sequential draft loop (used only if `token_embd` cannot be mapped on GPU or for extra steps > 4).
+priv fn Q4Graph.mtp_draft_cpu_tail(
+    mut gr: Q4Graph,
+    mut drafts: Vec<u32>,
+    mut probs: Vec<f32>,
+    mut mtp_gpu_ns: u64,
+    start_j: u32,
+    limit: u32,
+    init_cum_p: f32,
+    init_prev_d: u32,
+    cont_thresh: [f32; 4],
+    keep_thresh: [f32; 4],
+    adaptive: bool,
+    ignore_eos: bool,
+) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let cum_p = init_cum_p
+    let prev_d = init_prev_d
+    let j = start_j
+    while j < limit {
+        let idx = if j < 4u32 { j.to_u64() } else { 3u64 }
+        if !ignore_eos && gr.eog.contains(prev_d) { break }
+        if cum_p < cont_thresh[idx] { break }
+        if gr.mtp_cache_len() >= gr.ctx_len { break }
+        let emb_j = gr.read_embed([prev_d])?
+        gr.upload_f32_to(gr.mtp_tok_emb, 0, emb_j)?
+        let ej = gr.g.begin()?
+        gr.enc_mtp_forward(ej, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_cur, 0), 1u32, true, true)?
+        ej.submit()?
+        let spj = ej.wait()?
+        mtp_gpu_ns += spj.end_ns - spj.start_ns
+
+        let (ids_j, ps_j) = gr.read_argmax_prob(1u32)?
+        let dj = if ignore_eos && gr.eog.contains(ids_j[0]) { gr.best_non_eog_at(0u64)? } else { ids_j[0] }
+        let pj = ps_j[0]
+        cum_p = cum_p * pj
+        if adaptive && cum_p < keep_thresh[idx] {
+            probs.push(pj)
+            let want_len = gr.mtp_cache_len() - 1u32
+            gr.mtp_cache_truncate_to(want_len)?
+            break
+        }
+        drafts.push(dj)
+        probs.push(pj)
+        prev_d = dj
+        j += 1u32
+    }
+}
+
 /// Runs MTP to draft `1..max_draft` tokens starting from `gr.pending_mtp_toks` (syncing `gr.mtp_cache`
 /// with exact trunk hidden states on draft 1, then chaining `gr.mtp_h_cur` for drafts `2..max_draft`).
+/// Uses 1-ahead GPU pipelining + GPU `token_embd` lookup so consecutive guesses run back-to-back without CPU gaps.
 /// Stops early if cumulative top-1 softmax probability drops below `min_cum_prob`, if context limit
 /// would be exceeded by the verify batch, or if an EOG token is drafted (when `!ignore_eos`).
 pub fn Q4Graph.mtp_draft(
@@ -3597,49 +4017,150 @@ pub fn Q4Graph.mtp_draft(
         return ([], [], 0u64)
     }
 
+    let (has_gpu_emb, has_fast_out, mapped_rows) = gr.ensure_mtp_chain_ready()?
     let drafts: Vec<u32> = Vec.with_capacity<u32>(limit.to_u64())
     let probs: Vec<f32> = Vec.with_capacity<f32>(limit.to_u64())
     let mtp_gpu_ns: u64 = 0u64
 
-    // Draft 1: sync all pending `(H, tok)` pairs into `gr.mtp_cache`, produce `h_mtp` + `(d_1, p_1)`.
+    if !has_gpu_emb {
+        // Fallback path when token_embd cannot be mapped on GPU.
+        let m = gr.pending_mtp_toks.len().to_u32()
+        let emb0 = gr.read_embed(gr.pending_mtp_toks)?
+        gr.upload_f32_to(gr.mtp_tok_emb, 0, emb0)?
+        let e0 = gr.g.begin()?
+        gr.enc_mtp_forward(e0, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_in, 0), m, true, true)?
+        e0.submit()?
+        let sp0 = e0.wait()?
+        mtp_gpu_ns += sp0.end_ns - sp0.start_ns
+        gr.pending_mtp_toks.clear()
+        let (ids0, ps0) = gr.read_argmax_prob(1u32)?
+        let d0 = if ignore_eos && gr.eog.contains(ids0[0]) { gr.best_non_eog_at(0u64)? } else { ids0[0] }
+        let p0 = ps0[0]
+        drafts.push(d0)
+        probs.push(p0)
+        gr.mtp_draft_cpu_tail(mut drafts, mut probs, mut mtp_gpu_ns, 1u32, limit, p0, d0, [min_cum_prob; 4], [0.0f32; 4], false, ignore_eos)?
+        gr.last_mtp_ns = mtp_gpu_ns
+        return (drafts, probs, mtp_gpu_ns)
+    }
+
+    let c0 = gr.mtp_cache_len()
     let m = gr.pending_mtp_toks.len().to_u32()
-    let emb0 = gr.read_embed(gr.pending_mtp_toks)?
-    gr.upload_f32_to(gr.mtp_tok_emb, 0, emb0)?
-    let e0 = gr.g.begin()?
-    gr.enc_mtp_forward(e0, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_in, 0), m, true, true)?
-    e0.submit()?
-    let sp0 = e0.wait()?
-    mtp_gpu_ns += sp0.end_ns - sp0.start_ns
+    let c_after_0 = c0 + m
+    let ctx_cap = if gr.ctx_len >= c_after_0 { 1u32 + (gr.ctx_len - c_after_0) } else { 1u32 }
+    let pipe_max = if limit < ctx_cap { limit } else { ctx_cap }
+    let chain_steps = if pipe_max < 4u32 { pipe_max } else { 4u32 }
+
+    let step0_gpu_emb = true
+    for pt in gr.pending_mtp_toks {
+        if pt >= mapped_rows { step0_gpu_emb = false }
+    }
+    gr.mtp_reset_chain_state(1.0f32, 0u32, 0u32, 0u32)?
+    if step0_gpu_emb {
+        gr.mtp_upload_u32s(gr.pending_mtp_toks)?
+    } else {
+        let emb0 = gr.read_embed(gr.pending_mtp_toks)?
+        gr.upload_f32_to(gr.mtp_tok_emb, 0, emb0)?
+    }
     gr.pending_mtp_toks.clear()
 
-    let (ids0, ps0) = gr.read_argmax_prob(1u32)?
-    let d0 = if ignore_eos && gr.eog.contains(ids0[0]) { gr.best_non_eog_at(0u64)? } else { ids0[0] }
-    let p0 = ps0[0]
-    drafts.push(d0)
-    probs.push(p0)
+    // Submit step 0, and pre-encode step 1 ahead when likely to continue (saves GPU gaps without wasting work on early stops).
+    let cur_e = gr.g.begin()?
+    gr.enc_mtp_step_chained(cur_e, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_in, 0), m, 0u32, min_cum_prob, 0.0f32, ignore_eos, false, step0_gpu_emb, mapped_rows, has_fast_out)?
+    cur_e.submit()?
 
-    let cum_p = p0
-    let prev_d = d0
-    let j = 1u32
-    while j < limit {
-        if !ignore_eos && gr.eog.contains(prev_d) { break }
-        if cum_p < min_cum_prob { break }
-        if gr.mtp_cache_len() >= gr.ctx_len { break }
-        let emb_j = gr.read_embed([prev_d])?
-        gr.upload_f32_to(gr.mtp_tok_emb, 0, emb_j)?
-        let ej = gr.g.begin()?
-        gr.enc_mtp_forward(ej, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_cur, 0), 1u32, true, true)?
-        ej.submit()?
-        let spj = ej.wait()?
-        mtp_gpu_ns += spj.end_ns - spj.start_ns
+    let next_opt: Option<Enc> = .None
+    if chain_steps >= 2u32 && min_cum_prob <= 0.50f32 {
+        let e1_res = try {
+            let e1 = gr.g.begin()?
+            gr.enc_mtp_step_chained(e1, q4_at(gr.argmax_buf, 3904u64 + 16u64), q4_at(gr.mtp_h_cur, 0), 1u32, 1u32, min_cum_prob, 0.0f32, ignore_eos, true, true, mapped_rows, has_fast_out)?
+            e1.submit()?
+            e1
+        }
+        match move e1_res {
+            .Ok(e1) => { next_opt = .Some(e1) }
+            .Err(err) => {
+                let _ = try cur_e.wait()
+                fail err
+            }
+        }
+    }
 
-        let (ids_j, ps_j) = gr.read_argmax_prob(1u32)?
-        let dj = if ignore_eos && gr.eog.contains(ids_j[0]) { gr.best_non_eog_at(0u64)? } else { ids_j[0] }
-        let pj = ps_j[0]
-        drafts.push(dj)
+    let cum_p = 1.0f32
+    let j = 0u32
+    while j < chain_steps {
+        let sp = cur_e.wait()?
+        mtp_gpu_ns += sp.end_ns - sp.start_ns
+        let (dj_raw, pj) = gr.mtp_read_chain_step(j)?
+
+        // Rare edge case: ignore_eos=true and raw argmax was EOG -> pick best non-EOG and re-chain tail cleanly.
+        if ignore_eos && gr.eog.contains(dj_raw) {
+            if next_opt is .Some(ne) {
+                let sp_drop = ne.wait()?
+                mtp_gpu_ns += sp_drop.end_ns - sp_drop.start_ns
+                next_opt = .None
+            }
+            gr.mtp_cache_truncate_to(c_after_0 + j)?
+            let dj = gr.best_non_eog_at(j.to_u64())?
+            drafts.push(dj)
+            probs.push(pj)
+            cum_p = cum_p * pj
+            gr.mtp_draft_cpu_tail(mut drafts, mut probs, mut mtp_gpu_ns, j + 1u32, limit, cum_p, dj, [min_cum_prob; 4], [0.0f32; 4], false, ignore_eos)?
+            gr.last_mtp_ns = mtp_gpu_ns
+            return (drafts, probs, mtp_gpu_ns)
+        }
+
+        drafts.push(dj_raw)
         probs.push(pj)
         cum_p = cum_p * pj
-        prev_d = dj
+
+        let stop_here = (!ignore_eos && gr.eog.contains(dj_raw)) || (cum_p < min_cum_prob) || (j + 1u32 >= chain_steps) || (dj_raw >= mapped_rows)
+        if stop_here {
+            if next_opt is .Some(ne) {
+                let sp_drop = ne.wait()?
+                mtp_gpu_ns += sp_drop.end_ns - sp_drop.start_ns
+                next_opt = .None
+            }
+            gr.mtp_cache_truncate_to(c_after_0 + j)?
+            if !(!ignore_eos && gr.eog.contains(dj_raw)) && !(cum_p < min_cum_prob) && (j + 1u32 < limit) {
+                gr.mtp_draft_cpu_tail(mut drafts, mut probs, mut mtp_gpu_ns, j + 1u32, limit, cum_p, dj_raw, [min_cum_prob; 4], [0.0f32; 4], false, ignore_eos)?
+            }
+            break
+        }
+
+        // Advance pipeline to step `j + 1` (either already running in `next_opt` or submitted now),
+        // and pre-encode step `j + 2` ahead when `cum_p` has comfortable margin above `min_cum_prob`.
+        match next_opt {
+            .Some(ne_cur) => {
+                cur_e = ne_cur
+                next_opt = .None
+            }
+            .None => {
+                let s_cur = j + 1u32
+                let tok_off_cur = 3904u64 + 16u64 + j.to_u64() * 4u64
+                let ec = gr.g.begin()?
+                gr.enc_mtp_step_chained(ec, q4_at(gr.argmax_buf, tok_off_cur), q4_at(gr.mtp_h_cur, 0), 1u32, s_cur, min_cum_prob, 0.0f32, ignore_eos, false, true, mapped_rows, has_fast_out)?
+                ec.submit()?
+                cur_e = ec
+            }
+        }
+        let pre_next = min_cum_prob <= 0.0f32 || cum_p >= min_cum_prob * 1.45f32
+        if pre_next && j + 2u32 < chain_steps {
+            let s_next = j + 2u32
+            let tok_off = 3904u64 + 16u64 + (s_next - 1u32).to_u64() * 4u64
+            let en_res = try {
+                let en = gr.g.begin()?
+                gr.enc_mtp_step_chained(en, q4_at(gr.argmax_buf, tok_off), q4_at(gr.mtp_h_cur, 0), 1u32, s_next, min_cum_prob, 0.0f32, ignore_eos, true, true, mapped_rows, has_fast_out)?
+                en.submit()?
+                en
+            }
+            match move en_res {
+                .Ok(en) => { next_opt = .Some(en) }
+                .Err(err) => {
+                    let _ = try cur_e.wait()
+                    fail err
+                }
+            }
+        }
         j += 1u32
     }
 
@@ -3648,14 +4169,16 @@ pub fn Q4Graph.mtp_draft(
 }
 
 /// Adaptive MTP drafting helper used by `Q4DraftCtrl`:
-/// - Runs draft 1 (syncing `pending_mtp_toks` into `gr.mtp_cache`). If `p_1 < keep_thresh`, returns `([], [p_1], gpu_ns)`
-///   without chaining further drafts so the caller can take the fast `B = 1` plain decode path.
-/// - Otherwise chains up to `max_draft` while `cum_p >= cont_thresh`, dropping any tail draft whose `cum_p < keep_thresh`.
+/// - Runs draft 1 (syncing `pending_mtp_toks` into `gr.mtp_cache`). If `p_1 < keep_thresh[0]`, returns `([], [p_1], gpu_ns)`
+///   with `gr.mtp_cache` truncated back to exact post-sync length so the caller can take the fast `B = 1` plain path.
+/// - Otherwise chains up to `max_draft` using 1-ahead GPU pipelining. Guess `j` (0-based) is started only while
+///   `cum_p >= cont_thresh[j]` and kept only if `cum_p >= keep_thresh[j]`; `gr.mtp_cache` is truncated cleanly.
+/// - `probs` also holds the probability of a dropped last guess, so `probs.len()` equals the guesses whose result was read.
 pub fn Q4Graph.mtp_draft_adaptive(
     mut gr: Q4Graph,
     max_draft: u32,
-    cont_thresh: f32,
-    keep_thresh: f32,
+    cont_thresh: [f32; 4],
+    keep_thresh: [f32; 4],
     ignore_eos: bool,
 ) -> (Vec<u32>, Vec<f32>, u64) needs { GpuSys, std.sys.Fs } fails { GpuError } {
     if !gr.has_mtp || !gr.mtp_ready || max_draft == 0u32 {
@@ -3667,10 +4190,236 @@ pub fn Q4Graph.mtp_draft_adaptive(
         return ([], [], 0u64)
     }
 
+    let (has_gpu_emb, has_fast_out, mapped_rows) = gr.ensure_mtp_chain_ready()?
     let drafts: Vec<u32> = Vec.with_capacity<u32>(limit.to_u64())
     let probs: Vec<f32> = Vec.with_capacity<f32>(limit.to_u64())
     let mtp_gpu_ns: u64 = 0u64
 
+    if !has_gpu_emb {
+        let m = gr.pending_mtp_toks.len().to_u32()
+        let emb0 = gr.read_embed(gr.pending_mtp_toks)?
+        gr.upload_f32_to(gr.mtp_tok_emb, 0, emb0)?
+        let e0 = gr.g.begin()?
+        gr.enc_mtp_forward(e0, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_in, 0), m, true, true)?
+        e0.submit()?
+        let sp0 = e0.wait()?
+        mtp_gpu_ns += sp0.end_ns - sp0.start_ns
+        gr.pending_mtp_toks.clear()
+        let (ids0, ps0) = gr.read_argmax_prob(1u32)?
+        let d0 = if ignore_eos && gr.eog.contains(ids0[0]) { gr.best_non_eog_at(0u64)? } else { ids0[0] }
+        let p0 = ps0[0]
+        probs.push(p0)
+        if p0 < keep_thresh[0] {
+            gr.last_mtp_ns = mtp_gpu_ns
+            return (drafts, probs, mtp_gpu_ns)
+        }
+        drafts.push(d0)
+        gr.mtp_draft_cpu_tail(mut drafts, mut probs, mut mtp_gpu_ns, 1u32, limit, p0, d0, cont_thresh, keep_thresh, true, ignore_eos)?
+        gr.last_mtp_ns = mtp_gpu_ns
+        return (drafts, probs, mtp_gpu_ns)
+    }
+
+    let c0 = gr.mtp_cache_len()
+    let m = gr.pending_mtp_toks.len().to_u32()
+    let c_after_0 = c0 + m
+    let ctx_cap = if gr.ctx_len >= c_after_0 { 1u32 + (gr.ctx_len - c_after_0) } else { 1u32 }
+    let pipe_max = if limit < ctx_cap { limit } else { ctx_cap }
+    let chain_steps = if pipe_max < 4u32 { pipe_max } else { 4u32 }
+
+    let step0_gpu_emb = true
+    for pt in gr.pending_mtp_toks {
+        if pt >= mapped_rows { step0_gpu_emb = false }
+    }
+    gr.mtp_reset_chain_state(1.0f32, 0u32, 0u32, 0u32)?
+    if step0_gpu_emb {
+        gr.mtp_upload_u32s(gr.pending_mtp_toks)?
+    } else {
+        let emb0 = gr.read_embed(gr.pending_mtp_toks)?
+        gr.upload_f32_to(gr.mtp_tok_emb, 0, emb0)?
+    }
+    gr.pending_mtp_toks.clear()
+
+    // Submit step 0, and pre-encode step 1 ahead when `cont_thresh` indicates a predictable regime
+    // (saves inter-guess GPU gaps without wasting block-40 work on low-confidence early stops).
+    let cur_e = gr.g.begin()?
+    gr.enc_mtp_step_chained(cur_e, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_in, 0), m, 0u32, cont_thresh[1], keep_thresh[0], ignore_eos, false, step0_gpu_emb, mapped_rows, has_fast_out)?
+    cur_e.submit()?
+
+    let next_opt: Option<Enc> = .None
+    if chain_steps >= 2u32 && cont_thresh[1] <= 0.50f32 {
+        let e1_res = try {
+            let e1 = gr.g.begin()?
+            gr.enc_mtp_step_chained(e1, q4_at(gr.argmax_buf, 3904u64 + 16u64), q4_at(gr.mtp_h_cur, 0), 1u32, 1u32, cont_thresh[2], keep_thresh[1], ignore_eos, true, true, mapped_rows, has_fast_out)?
+            e1.submit()?
+            e1
+        }
+        match move e1_res {
+            .Ok(e1) => { next_opt = .Some(e1) }
+            .Err(err) => {
+                let _ = try cur_e.wait()
+                fail err
+            }
+        }
+    }
+
+    let cum_p = 1.0f32
+    let j = 0u32
+    while j < chain_steps {
+        let sp = cur_e.wait()?
+        mtp_gpu_ns += sp.end_ns - sp.start_ns
+        let (dj_raw, pj) = gr.mtp_read_chain_step(j)?
+        // Limit for starting the guess after this one.
+        let cont_next = cont_thresh[if j < 3u32 { (j + 1u32).to_u64() } else { 3u64 }]
+
+        // Rare edge case: ignore_eos=true and raw argmax was EOG -> pick best non-EOG and finish tail cleanly.
+        if ignore_eos && gr.eog.contains(dj_raw) {
+            if next_opt is .Some(ne) {
+                let sp_drop = ne.wait()?
+                mtp_gpu_ns += sp_drop.end_ns - sp_drop.start_ns
+                next_opt = .None
+            }
+            let dj = gr.best_non_eog_at(j.to_u64())?
+            if j == 0u32 {
+                probs.push(pj)
+                if pj < keep_thresh[0] {
+                    gr.mtp_cache_truncate_to(c_after_0)?
+                    gr.last_mtp_ns = mtp_gpu_ns
+                    return (drafts, probs, mtp_gpu_ns)
+                }
+                drafts.push(dj)
+                cum_p = pj
+            } else {
+                cum_p = cum_p * pj
+                probs.push(pj)
+            if cum_p < keep_thresh[j.to_u64()] {
+                    gr.mtp_cache_truncate_to(c_after_0 + (drafts.len().to_u32() - 1u32))?
+                    gr.last_mtp_ns = mtp_gpu_ns
+                    return (drafts, probs, mtp_gpu_ns)
+                }
+                drafts.push(dj)
+            }
+            gr.mtp_cache_truncate_to(c_after_0 + j)?
+            gr.mtp_draft_cpu_tail(mut drafts, mut probs, mut mtp_gpu_ns, j + 1u32, limit, cum_p, dj, cont_thresh, keep_thresh, true, ignore_eos)?
+            gr.last_mtp_ns = mtp_gpu_ns
+            return (drafts, probs, mtp_gpu_ns)
+        }
+
+        // --- Stopping conditions (keep easy to find for policy tuning) ---
+        if j == 0u32 {
+            probs.push(pj)
+            if pj < keep_thresh[0] {
+                if next_opt is .Some(ne) {
+                    let sp_drop = ne.wait()?
+                    mtp_gpu_ns += sp_drop.end_ns - sp_drop.start_ns
+                    next_opt = .None
+                }
+                gr.mtp_cache_truncate_to(c_after_0)?
+                gr.last_mtp_ns = mtp_gpu_ns
+                return (drafts, probs, mtp_gpu_ns)
+            }
+            drafts.push(dj_raw)
+            cum_p = pj
+        } else {
+            cum_p = cum_p * pj
+            probs.push(pj)
+            if cum_p < keep_thresh[j.to_u64()] {
+                if next_opt is .Some(ne) {
+                    let sp_drop = ne.wait()?
+                    mtp_gpu_ns += sp_drop.end_ns - sp_drop.start_ns
+                    next_opt = .None
+                }
+                gr.mtp_cache_truncate_to(c_after_0 + (drafts.len().to_u32() - 1u32))?
+                gr.last_mtp_ns = mtp_gpu_ns
+                return (drafts, probs, mtp_gpu_ns)
+            }
+            drafts.push(dj_raw)
+        }
+
+        let stop_after = (!ignore_eos && gr.eog.contains(dj_raw)) || (cum_p < cont_next) || (j + 1u32 >= chain_steps) || (dj_raw >= mapped_rows)
+        if stop_after {
+            if next_opt is .Some(ne) {
+                let sp_drop = ne.wait()?
+                mtp_gpu_ns += sp_drop.end_ns - sp_drop.start_ns
+                next_opt = .None
+            }
+            gr.mtp_cache_truncate_to(c_after_0 + (drafts.len().to_u32() - 1u32))?
+            if !(!ignore_eos && gr.eog.contains(dj_raw)) && !(cum_p < cont_next) && (j + 1u32 < limit) {
+                gr.mtp_draft_cpu_tail(mut drafts, mut probs, mut mtp_gpu_ns, j + 1u32, limit, cum_p, dj_raw, cont_thresh, keep_thresh, true, ignore_eos)?
+            }
+            break
+        }
+        // --- End stopping conditions ---
+
+        // Advance pipeline to step `j + 1` (either already running in `next_opt` or submitted now),
+        // and pre-encode step `j + 2` ahead when `cum_p` has comfortable margin above `cont_thresh`.
+        match next_opt {
+            .Some(ne_cur) => {
+                cur_e = ne_cur
+                next_opt = .None
+            }
+            .None => {
+                let s_cur = j + 1u32
+                let tok_off_cur = 3904u64 + 16u64 + j.to_u64() * 4u64
+                let ec = gr.g.begin()?
+                gr.enc_mtp_step_chained(ec, q4_at(gr.argmax_buf, tok_off_cur), q4_at(gr.mtp_h_cur, 0), 1u32, s_cur, cont_thresh[if s_cur < 3u32 { (s_cur + 1u32).to_u64() } else { 3u64 }], keep_thresh[s_cur.to_u64()], ignore_eos, false, true, mapped_rows, has_fast_out)?
+                ec.submit()?
+                cur_e = ec
+            }
+        }
+        // Worth it when guess `j + 2` is likely to be wanted: a wasted one costs about twice what the gap costs.
+        let cont_2 = cont_thresh[if j < 2u32 { (j + 2u32).to_u64() } else { 3u64 }]
+        let margin_a = cont_2 * 1.45f32
+        let margin_b = 0.5f32 + 0.5f32 * cont_2
+        let pre_next = cont_2 <= 0.0f32 || cum_p >= (if margin_a < margin_b { margin_a } else { margin_b })
+        if pre_next && j + 2u32 < chain_steps {
+            let s_next = j + 2u32
+            let tok_off = 3904u64 + 16u64 + (s_next - 1u32).to_u64() * 4u64
+            let en_res = try {
+                let en = gr.g.begin()?
+                gr.enc_mtp_step_chained(en, q4_at(gr.argmax_buf, tok_off), q4_at(gr.mtp_h_cur, 0), 1u32, s_next, cont_thresh[if s_next < 3u32 { (s_next + 1u32).to_u64() } else { 3u64 }], keep_thresh[s_next.to_u64()], ignore_eos, true, true, mapped_rows, has_fast_out)?
+                en.submit()?
+                en
+            }
+            match move en_res {
+                .Ok(en) => { next_opt = .Some(en) }
+                .Err(err) => {
+                    let _ = try cur_e.wait()
+                    fail err
+                }
+            }
+        }
+        j += 1u32
+    }
+
+    gr.last_mtp_ns = mtp_gpu_ns
+    (drafts, probs, mtp_gpu_ns)
+}
+
+/// Returns the number of queued `(H, tok)` entries waiting to be synced into `gr.mtp_cache`.
+pub fn Q4Graph.mtp_pending_len(gr: Q4Graph) -> u32 {
+    gr.pending_mtp_toks.len().to_u32()
+}
+
+/// Sequential CPU-embed MTP reference path (pre-chaining baseline) for parity verification.
+pub fn Q4Graph.mtp_draft_cpu_ref(
+    mut gr: Q4Graph,
+    max_draft: u32,
+    cont_thresh: f32,
+    keep_thresh: f32,
+    adaptive: bool,
+    ignore_eos: bool,
+) -> (Vec<u32>, Vec<f32>, u32) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let drafts: Vec<u32> = []
+    let probs: Vec<f32> = []
+    if !gr.has_mtp || !gr.mtp_ready || max_draft == 0u32 {
+        return (drafts, probs, gr.mtp_cache_len())
+    }
+    let avail = if gr.ctx_len > gr.pos + 1u32 { gr.ctx_len - gr.pos - 1u32 } else { 0u32 }
+    let limit = if max_draft < avail { max_draft } else { avail }
+    if limit == 0u32 || gr.pending_mtp_toks.is_empty() {
+        return (drafts, probs, gr.mtp_cache_len())
+    }
+    let mtp_gpu_ns: u64 = 0u64
     let m = gr.pending_mtp_toks.len().to_u32()
     let emb0 = gr.read_embed(gr.pending_mtp_toks)?
     gr.upload_f32_to(gr.mtp_tok_emb, 0, emb0)?
@@ -3684,43 +4433,27 @@ pub fn Q4Graph.mtp_draft_adaptive(
     let (ids0, ps0) = gr.read_argmax_prob(1u32)?
     let d0 = if ignore_eos && gr.eog.contains(ids0[0]) { gr.best_non_eog_at(0u64)? } else { ids0[0] }
     let p0 = ps0[0]
-    probs.push(p0)
-    if p0 < keep_thresh {
-        gr.last_mtp_ns = mtp_gpu_ns
-        return (drafts, probs, mtp_gpu_ns)
-    }
-    drafts.push(d0)
-
-    let cum_p = p0
-    let prev_d = d0
-    let j = 1u32
-    while j < limit {
-        if !ignore_eos && gr.eog.contains(prev_d) { break }
-        if cum_p < cont_thresh { break }
-        if gr.mtp_cache_len() >= gr.ctx_len { break }
-        let emb_j = gr.read_embed([prev_d])?
-        gr.upload_f32_to(gr.mtp_tok_emb, 0, emb_j)?
-        let ej = gr.g.begin()?
-        gr.enc_mtp_forward(ej, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_cur, 0), 1u32, true, true)?
-        ej.submit()?
-        let spj = ej.wait()?
-        mtp_gpu_ns += spj.end_ns - spj.start_ns
-
-        let (ids_j, ps_j) = gr.read_argmax_prob(1u32)?
-        let dj = if ignore_eos && gr.eog.contains(ids_j[0]) { gr.best_non_eog_at(0u64)? } else { ids_j[0] }
-        let pj = ps_j[0]
-        cum_p = cum_p * pj
-        if cum_p < keep_thresh {
-            break
+    if adaptive {
+        probs.push(p0)
+        if p0 < keep_thresh {
+            return (drafts, probs, gr.mtp_cache_len())
         }
-        drafts.push(dj)
-        probs.push(pj)
-        prev_d = dj
-        j += 1u32
+        drafts.push(d0)
+    } else {
+        drafts.push(d0)
+        probs.push(p0)
     }
+    gr.mtp_draft_cpu_tail(mut drafts, mut probs, mut mtp_gpu_ns, 1u32, limit, p0, d0, [cont_thresh; 4], [keep_thresh; 4], adaptive, ignore_eos)?
+    (drafts, probs, gr.mtp_cache_len())
+}
 
-    gr.last_mtp_ns = mtp_gpu_ns
-    (drafts, probs, mtp_gpu_ns)
+/// Caps the GPU-mapped `token_embd` row limit (for testing out-of-prefix CPU fallback cleanly).
+pub fn Q4Graph.mtp_set_emb_map_limit(mut gr: Q4Graph, max_rows: u32) needs { GpuSys } fails { GpuError } {
+    let (_, _, cur) = gr.ensure_mtp_chain_ready()?
+    let capped = if max_rows < cur { max_rows } else { cur }
+    let raw: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    raw.push_u32_le(capped)
+    gr.argmax_buf.write(4084u64, raw)?
 }
 
 /// Runs a plain single-token overlapped decode step (0 ms MTP overhead) while recording `(H, next_tok)`

@@ -648,6 +648,15 @@ pub fn q4_bench_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.
                 let sum_gpu = pb.hc_ns + pb.gdn_mm_ns + pb.gdn_kern_ns + pb.qsa_mm_ns + pb.qsa_kern_ns + pb.ple_ns + pb.moe_routed_ns + pb.moe_shared_ns + pb.head_ns
                 q4_out("  profile (1 decode tok @ pos ${gr.pos - 1}): gpu_sum ${q4_ms(sum_gpu)} ms\n")?
                 q4_out("    hc=${q4_ms(pb.hc_ns)}ms gdn_mm=${q4_ms(pb.gdn_mm_ns)}ms gdn_kern=${q4_ms(pb.gdn_kern_ns)}ms qsa_mm=${q4_ms(pb.qsa_mm_ns)}ms qsa_kern=${q4_ms(pb.qsa_kern_ns)}ms ple=${q4_ms(pb.ple_ns)}ms moe_routed=${q4_ms(pb.moe_routed_ns)}ms moe_shared=${q4_ms(pb.moe_shared_ns)}ms head=${q4_ms(pb.head_ns)}ms ssd_emb=${q4_ms(pb.ssd_embed_ns)}ms ssd_ple=${q4_ms(pb.ssd_ple_ns)}ms cpu=${q4_ms(pb.cpu_ns)}ms\n")?
+                // Small batches, as in checking guesses. Different token ids, so the experts differ more than in ordinary text.
+                let nv = m.config.n_vocab
+                let ids: Vec<u32> = [cur, 727u32 % nv, 1393u32 % nv, 1590u32 % nv, 198u32 % nv]
+                for b in 1u64..6u64 {
+                    if gr.pos + b.to_u32() > gr.ctx_len { break }
+                    let bb = gr.profile_batch(ids[0..b])?
+                    let bs = bb.hc_ns + bb.gdn_mm_ns + bb.gdn_kern_ns + bb.qsa_mm_ns + bb.qsa_kern_ns + bb.ple_ns + bb.moe_routed_ns + bb.moe_shared_ns + bb.head_ns
+                    q4_out("  batch $b: gpu_sum ${q4_ms(bs)} | hc ${q4_ms(bb.hc_ns)} gdn_mm ${q4_ms(bb.gdn_mm_ns)} gdn_kern ${q4_ms(bb.gdn_kern_ns)} qsa_mm ${q4_ms(bb.qsa_mm_ns)} qsa_kern ${q4_ms(bb.qsa_kern_ns)} ple ${q4_ms(bb.ple_ns)} moe ${q4_ms(bb.moe_routed_ns)} head(1 row) ${q4_ms(bb.head_ns)} ms\n")?
+                }
             }
         }
         gr.release()

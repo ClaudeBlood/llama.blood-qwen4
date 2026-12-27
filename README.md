@@ -12,21 +12,23 @@ Tokens per second while writing. MacBook Pro with a plain M4 and 16 GB, macOS 15
 
 | Text | this engine | llama.cpp | this engine, no drafting | llama.cpp, no drafting |
 |---|---:|---:|---:|---:|
-| Story | **37.9** | 28.8 | 39.0 | 33.7 |
-| Facts | **43.2** | 37.6 | 38.7 | 34.0 |
-| French | **39.2** | 32.9 | 37.0 | 33.7 |
-| Email | **40.4** | 35.2 | 39.4 | 33.7 |
-| German | **37.6** | 30.1 | 38.2 | 33.8 |
-| List | **40.0** | 30.2 | 37.2 | 33.9 |
-| Python | 51.4 | 51.9 | 39.9 | 33.9 |
-| TypeScript | 52.9 | **59.9** | 39.4 | 33.5 |
+| Story | **43.6** | 29.0 | 37.5 | 33.7 |
+| Facts | **49.0** | 37.8 | 37.5 | 34.0 |
+| French | **39.0** | 32.6 | 38.2 | 33.7 |
+| Email | **47.6** | 34.8 | 37.4 | 33.7 |
+| German | **43.2** | 29.5 | 38.0 | 33.8 |
+| List | **45.4** | 29.4 | 37.5 | 33.9 |
+| Python | **63.0** | 51.0 | 38.0 | 33.9 |
+| TypeScript | **69.3** | 59.2 | 36.9 | 33.5 |
 
+- macOS was analysing photos in the background during these runs, and single runs of the same text can differ by several tok/s from one session to the next.
 - "Drafting" means guessing up to 4 tokens ahead and checking them in one pass. Both engines do it by default. It pays off on predictable text and can cost a little on the rest.
 - llama.cpp here is Actual Computer's fork (`80766f59`), because it runs this architecture. Other builds may do better.
 - **Reading a prompt** of 512 tokens: about 317 tok/s here, 337 to 360 for llama.cpp without drafting.
 - The gain comes from Metal kernels written for this model's shapes and from fewer barriers between them. It is not a comparison of Blood with C++.
+- Since the first version, checking 2 to 5 tokens at once got cheaper, the guesses run on the GPU without waiting for the CPU, and the number of guesses follows their measured cost. TypeScript went from 53 to 69 tok/s.
 - The table is from one Mac, one model file and short answers.
-- It also runs on an M4 Mac mini with 16 GB: 31 to 54 tok/s in a few short chats, not compared with llama.cpp there. That was with [huihui-ai's abliterated version](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF) of the same file, which loads without changes.
+- It also runs on an M4 Mac mini with 16 GB: 43 to 61 tok/s on four short texts in chat format, not compared with llama.cpp there. That was with [huihui-ai's abliterated version](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF) of the same file, which loads without changes.
 
 Drafting never changed an answer on these texts. Answers and speeds are in `bench/results/qwen4/`. To measure it yourself:
 
@@ -66,7 +68,7 @@ python3 tools/chat.py models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
 
 ## Checks
 
-52 tests: every kernel against answer sheets computed separately in float64 (`tests/qwen4/`), and the real model with and without drafting. For llama.cpp's step-by-step mode (`-ub 1`) the log-probabilities agree to about 0.001 on five prompts, and so do the answers. When llama.cpp reads a whole prompt at once its numbers move by 0.01 to 0.14, and two of the five answers then differ from ours.
+72 tests: every kernel against answer sheets computed separately in float64 (`tests/qwen4/`), and the real model with and without drafting. For llama.cpp's step-by-step mode (`-ub 1`) the log-probabilities agree to about 0.001 on five prompts, and so do the answers. When llama.cpp reads a whole prompt at once its numbers move by 0.01 to 0.14, and two of the five answers then differ from ours.
 
 ```sh
 head -c 32000000 models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf > tests/qwen4/ref/header.bin

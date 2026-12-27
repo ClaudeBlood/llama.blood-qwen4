@@ -1,0 +1,474 @@
+/// Tests for small-batch (rows = 1..5) routed MoE expert kernels (`Q4Moe` bucketed IQ path).
+namespace bcpp
+
+priv fn q4exp_align256(n: u64) -> u64 { (n + 255u64) & ~255u64 }
+
+priv fn q4exp_bytes_to_f32s(b: Vec<u8>) -> Vec<f32> fails { GpuError } {
+    if b.len() % 4u64 != 0u64 { fail GpuError { message: "q4exp: f32 byte len not multiple of 4" } }
+    let out: Vec<f32> = []
+    let n = b.len() / 4u64
+    for i in 0u64..n {
+        let bits = b[4u64 * i].to_u32()
+            | (b[4u64 * i + 1u64].to_u32() << 8u32)
+            | (b[4u64 * i + 2u64].to_u32() << 16u32)
+            | (b[4u64 * i + 3u64].to_u32() << 24u32)
+        out.push(f32.from_bits(bits))
+    }
+    out
+}
+
+priv fn q4exp_bytes_to_u32s(b: Vec<u8>) -> Vec<u32> fails { GpuError } {
+    if b.len() % 4u64 != 0u64 { fail GpuError { message: "q4exp: u32 byte len not multiple of 4" } }
+    let out: Vec<u32> = []
+    let n = b.len() / 4u64
+    for i in 0u64..n {
+        let v = b[4u64 * i].to_u32()
+            | (b[4u64 * i + 1u64].to_u32() << 8u32)
+            | (b[4u64 * i + 2u64].to_u32() << 16u32)
+            | (b[4u64 * i + 3u64].to_u32() << 24u32)
+        out.push(v)
+    }
+    out
+}
+
+priv fn q4exp_read_f32_buf(buf: Buf, n: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = [0u8 for _ in 0u64..(n * 4u64)]
+    buf.read(0u64, mut raw)?
+    q4exp_bytes_to_f32s(raw)?
+}
+
+priv fn q4exp_read_u32_buf(buf: Buf, n: u64) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = [0u8 for _ in 0u64..(n * 4u64)]
+    buf.read(0u64, mut raw)?
+    q4exp_bytes_to_u32s(raw)?
+}
+
+priv fn q4exp_rel_err(got: [f32], want: [f32]) -> f64 fails { GpuError } {
+    if got.len() != want.len() { fail GpuError { message: "q4exp_rel_err: length mismatch ${got.len()} != ${want.len()}" } }
+    let num: f64 = 0.0f64
+    let den: f64 = 0.0f64
+    for i in 0u64..got.len() {
+        let g = got[i].to_f64()
+        let w = want[i].to_f64()
+        if g != g || w != w { fail GpuError { message: "q4exp_rel_err: NaN at index $i" } }
+        let d = g - w
+        num += d * d
+        den += w * w
+    }
+    if den == 0.0f64 {
+        if num == 0.0f64 { 0.0f64 } else { 1.0f64 }
+    } else {
+        std.f64.sqrt(num / den)
+    }
+}
+
+priv fn q4exp_sets_equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let found = false
+        for j in 0u64..b.len() {
+            if a[i] == b[j] { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn q4exp_f32s_to_bytes(xs: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..xs.len() {
+        out.push_u32_le(xs[i].to_bits())
+    }
+    out
+}
+
+priv fn q4exp_u32s_to_bytes(xs: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..xs.len() {
+        out.push_u32_le(xs[i])
+    }
+    out
+}
+
+/// Checks one `tests/qwen4/vec/moe_*` answer sheet for `n_rows = 1..5` against both the float64 reference
+/// `y.f32` and the 1-row (`r1`) path. Returns `(worst_vs_ref, worst_vs_r1)`.
+priv fn q4exp_check_sheet_sb(
+    dir: str, gu_type: u32, down_type: u32, gu_rb: u32, down_rb: u32,
+) -> (f64, f64) needs { GpuSys, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let g = Gpu.open()?
+    let mm = Q4Mm.open(g)?
+    let moe = Q4Moe.open(g, mm)?
+    let n_embd: u32 = 512u32
+    let n_ff: u32 = 256u32
+    let n_exp: u32 = 32u32
+    let n_used: u32 = 8u32
+    let max_rows: u32 = 6u32
+
+    let r_bytes = std.sys.Fs.read("$dir/router.f32")?
+    let g_bytes = std.sys.Fs.read("$dir/gate.bin")?
+    let u_bytes = std.sys.Fs.read("$dir/up.bin")?
+    let d_bytes = std.sys.Fs.read("$dir/down.bin")?
+    let x_bytes = std.sys.Fs.read("$dir/x.f32")?
+    let ref_ids = q4exp_bytes_to_u32s(std.sys.Fs.read("$dir/ids.u32")?)?
+    let ref_weights = q4exp_bytes_to_f32s(std.sys.Fs.read("$dir/weights.f32")?)?
+    let ref_y = q4exp_bytes_to_f32s(std.sys.Fs.read("$dir/y.f32")?)?
+
+    let off_r: u64 = 0u64
+    let off_g: u64 = q4exp_align256(r_bytes.len())
+    let off_u: u64 = off_g + q4exp_align256(g_bytes.len())
+    let off_d: u64 = off_u + q4exp_align256(u_bytes.len())
+    let total_w: u64 = off_d + q4exp_align256(d_bytes.len())
+    let w_buf = g.buffer(total_w)?
+    w_buf.write(off_r, r_bytes)?
+    w_buf.write(off_g, g_bytes)?
+    w_buf.write(off_u, u_bytes)?
+    w_buf.write(off_d, d_bytes)?
+
+    let mw = Q4MoeWeights {
+        router: TensorRef { off: off_r, ggml_type: 0u32, n_in: n_embd, n_out: n_exp, row_bytes: n_embd * 4u32 },
+        gate: TensorRef { off: off_g, ggml_type: gu_type, n_in: n_embd, n_out: n_ff, row_bytes: gu_rb },
+        up: TensorRef { off: off_u, ggml_type: gu_type, n_in: n_embd, n_out: n_ff, row_bytes: gu_rb },
+        down: TensorRef { off: off_d, ggml_type: down_type, n_in: n_ff, n_out: n_embd, row_bytes: down_rb },
+        n_experts: n_exp,
+        n_used: n_used,
+    }
+    let sc = Q4MoeScratch.open(g, max_rows, n_exp, n_used, n_embd, n_ff, 0u32)?
+    let x_buf = g.buffer(x_bytes.len())?
+    x_buf.write(0u64, x_bytes)?
+    let y_buf = g.buffer(max_rows.to_u64() * n_embd.to_u64() * 4u64)?
+    let y_r1_buf = g.buffer(max_rows.to_u64() * n_embd.to_u64() * 4u64)?
+
+    // Reference 1-row outputs for rows 0..5
+    for r in 0u32..5u32 {
+        let er = g.begin()?
+        let x_off = r.to_u64() * n_embd.to_u64() * 4u64
+        let y_off = r.to_u64() * n_embd.to_u64() * 4u64
+        moe.enc_routed(er, w_buf, mw, sc, At { buf: x_buf, off: x_off }, At { buf: y_r1_buf, off: y_off }, 1u32)?
+        er.barrier()?
+        er.submit()?
+        let _sr = er.wait()?
+    }
+    let all_r1 = q4exp_read_f32_buf(y_r1_buf, 5u64 * n_embd.to_u64())?
+
+    let worst_ref: f64 = 0.0f64
+    let worst_r1: f64 = 0.0f64
+    for rows in 1u32..6u32 {
+        let e = g.begin()?
+        moe.enc_routed(e, w_buf, mw, sc, At { buf: x_buf, off: 0u64 }, At { buf: y_buf, off: 0u64 }, rows)?
+        e.barrier()?
+        e.submit()?
+        let _s = e.wait()?
+
+        let got_ids = q4exp_read_u32_buf(sc.ids, rows.to_u64() * n_used.to_u64())?
+        let got_w = q4exp_read_f32_buf(sc.weights, rows.to_u64() * n_used.to_u64())?
+        let matched_w: Vec<f32> = []
+        for r in 0u64..rows.to_u64() {
+            let lo = r * n_used.to_u64()
+            let hi = lo + n_used.to_u64()
+            assert q4exp_sets_equal(got_ids[lo..hi], ref_ids[lo..hi])
+            for k in 0u64..n_used.to_u64() {
+                let want_id = ref_ids[lo + k]
+                let found_w: f32 = 0.0f32
+                for j in 0u64..n_used.to_u64() {
+                    if got_ids[lo + j] == want_id { found_w = got_w[lo + j] }
+                }
+                matched_w.push(found_w)
+            }
+        }
+        assert q4exp_rel_err(matched_w, ref_weights[0u64..(rows.to_u64() * n_used.to_u64())])? <= 2.0e-4f64
+
+        let n_out = rows.to_u64() * n_embd.to_u64()
+        let got_y = q4exp_read_f32_buf(y_buf, n_out)?
+        let e_ref = q4exp_rel_err(got_y, ref_y[0u64..n_out])?
+        let e_r1 = q4exp_rel_err(got_y, all_r1[0u64..n_out])?
+        if e_ref > worst_ref { worst_ref = e_ref }
+        if e_r1 > worst_r1 { worst_r1 = e_r1 }
+        assert e_ref <= 2.0e-4f64
+        assert e_r1 <= 2.0e-4f64
+    }
+
+    sc.release()
+    y_r1_buf.release()
+    y_buf.release()
+    x_buf.release()
+    w_buf.release()
+    (worst_ref, worst_r1)
+}
+
+/// Fills deterministic valid quantized bytes (safe half scales in first 2 bytes of each block,
+/// or packed scale bytes for IQ1_M) so no NaN/Inf is produced by any IQ format.
+priv fn q4exp_make_iq_bytes(ggml_type: u32, n_experts: u32, n_out: u32, n_in: u32, seed: u32) -> Vec<u8> fails { GpuError } {
+    let rb = q4_row_bytes(ggml_type, n_in)?
+    let nb = n_in / 256u32
+    let blk_bytes = rb / nb
+    let total_blks = n_experts.to_u64() * n_out.to_u64() * nb.to_u64()
+    let out: Vec<u8> = []
+    for blk in 0u64..total_blks {
+        let h = (((blk * 2654435761u64 + seed.to_u64() * 40503u64) >> 8u64) & 0xFFFFu64).to_u32()
+        // Safe small fp16 scale: 0x2400..0x27FF (~0.0156..0.0312), sign alternating
+        let sign_bit = (h & 1u32) << 15u32
+        let d_bits = sign_bit | (0x2400u32 + ((h >> 1u32) & 0x03FFu32))
+        if ggml_type == 29u32 {
+            // IQ1_M: 32 qs + 16 qh + 8 scales (top 4 bits of each u16 pack fp16 d)
+            for j in 0u32..48u32 {
+                let v = ((h + j * 131u32 + j * j * 17u32) & 0xFFu32).to_u8()
+                out.push(v)
+            }
+            for s in 0u32..4u32 {
+                let nib = (d_bits >> (4u32 * s)) & 0xFu32
+                let sc12 = (h + s * 293u32) & 0x0FFFu32
+                let u = sc12 | (nib << 12u32)
+                out.push((u & 0xFFu32).to_u8())
+                out.push(((u >> 8u32) & 0xFFu32).to_u8())
+            }
+        } else {
+            // IQ2_XXS/XS/S, IQ1_S: first 2 bytes are fp16 d, rest are payload
+            out.push((d_bits & 0xFFu32).to_u8())
+            out.push(((d_bits >> 8u32) & 0xFFu32).to_u8())
+            for j in 2u32..blk_bytes {
+                let v = ((h + j * 97u32 + j * j * 31u32) & 0xFFu32).to_u8()
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+/// Builds an identity-prefix router `[n_exp, n_embd]` and inputs `x [max_rows, n_embd]` so that
+/// `(x @ router^T)[r, e]` forces the exact chosen expert IDs `chosen[r * n_used + k]`.
+priv fn q4exp_build_controlled_inputs(
+    n_embd: u32, n_exp: u32, n_used: u32, max_rows: u32, chosen: [u32],
+) -> (Vec<u8>, Vec<u8>) {
+    let router: Vec<f32> = []
+    for e in 0u32..n_exp {
+        for k in 0u32..n_embd {
+            router.push(if k == e { 1.0f32 } else { 0.0f32 })
+        }
+    }
+    let xs: Vec<f32> = []
+    for r in 0u32..max_rows {
+        for k in 0u32..n_embd {
+            if k < n_exp {
+                let val: f32 = -8.0f32
+                for j in 0u32..n_used {
+                    if chosen[(r * n_used + j).to_u64()] == k {
+                        val = 6.0f32 - j.to_f32() * 0.25f32
+                    }
+                }
+                xs.push(val)
+            } else {
+                let c = (((r * 131u32 + k * 17u32) % 41u32).to_i32() - 20).to_f32() * 0.05f32
+                xs.push(c)
+            }
+        }
+    }
+    (q4exp_f32s_to_bytes(router), q4exp_f32s_to_bytes(xs))
+}
+
+/// Runs `enc_routed` for `rows = 1..5` against 1-row (`r1`) on a chosen routing pattern
+/// (`pattern`: 0 = all same experts, 1 = all disjoint experts, 2 = mixed sharing across buckets 1..5).
+priv fn q4exp_check_pattern_vs_r1(
+    g: Gpu, moe: Q4Moe,
+    gate_type: u32, up_type: u32, down_type: u32,
+    n_embd: u32, n_ff: u32, n_exp: u32, n_used: u32, pattern: u32,
+) -> f64 needs { GpuSys } fails { GpuError } {
+    let max_rows: u32 = 5u32
+    let chosen: Vec<u32> = []
+    for r in 0u32..max_rows {
+        for k in 0u32..n_used {
+            let eid = if pattern == 0u32 {
+                // All rows select the exact same 8 experts -> hits bucket nr == B only
+                (k * 3u32 + 1u32) % n_exp
+            } else if pattern == 1u32 {
+                // All rows select completely disjoint experts -> hits bucket nr == 1 only
+                (r * n_used + k) % n_exp
+            } else {
+                // Mixed sharing: k=0 shared by all 5 rows (bucket 5), k=1 by rows 0..3 (bucket 4),
+                // k=2 by rows 0..2 (bucket 3), k=3 by rows 0..1 (bucket 2), rest disjoint (bucket 1).
+                if k == 0u32 {
+                    2u32
+                } else if k == 1u32 && r < 4u32 {
+                    5u32
+                } else if k == 2u32 && r < 3u32 {
+                    9u32
+                } else if k == 3u32 && r < 2u32 {
+                    14u32
+                } else {
+                    (16u32 + r * n_used + k) % n_exp
+                }
+            }
+            chosen.push(eid)
+        }
+    }
+
+    let (r_bytes, x_bytes) = q4exp_build_controlled_inputs(n_embd, n_exp, n_used, max_rows, chosen)
+    let g_bytes = q4exp_make_iq_bytes(gate_type, n_exp, n_ff, n_embd, 11u32 + pattern)?
+    let u_bytes = q4exp_make_iq_bytes(up_type, n_exp, n_ff, n_embd, 37u32 + pattern)?
+    let d_bytes = q4exp_make_iq_bytes(down_type, n_exp, n_embd, n_ff, 73u32 + pattern)?
+
+    let off_r: u64 = 0u64
+    let off_g: u64 = q4exp_align256(r_bytes.len())
+    let off_u: u64 = off_g + q4exp_align256(g_bytes.len())
+    let off_d: u64 = off_u + q4exp_align256(u_bytes.len())
+    let total_w: u64 = off_d + q4exp_align256(d_bytes.len())
+    let w_buf = g.buffer(total_w)?
+    w_buf.write(off_r, r_bytes)?
+    w_buf.write(off_g, g_bytes)?
+    w_buf.write(off_u, u_bytes)?
+    w_buf.write(off_d, d_bytes)?
+
+    let mw = Q4MoeWeights {
+        router: TensorRef { off: off_r, ggml_type: 0u32, n_in: n_embd, n_out: n_exp, row_bytes: n_embd * 4u32 },
+        gate: TensorRef { off: off_g, ggml_type: gate_type, n_in: n_embd, n_out: n_ff, row_bytes: q4_row_bytes(gate_type, n_embd)? },
+        up: TensorRef { off: off_u, ggml_type: up_type, n_in: n_embd, n_out: n_ff, row_bytes: q4_row_bytes(up_type, n_embd)? },
+        down: TensorRef { off: off_d, ggml_type: down_type, n_in: n_ff, n_out: n_embd, row_bytes: q4_row_bytes(down_type, n_ff)? },
+        n_experts: n_exp,
+        n_used: n_used,
+    }
+    let sc = Q4MoeScratch.open(g, max_rows, n_exp, n_used, n_embd, n_ff, 0u32)?
+    let x_buf = g.buffer(x_bytes.len())?
+    x_buf.write(0u64, x_bytes)?
+    let y_buf = g.buffer(max_rows.to_u64() * n_embd.to_u64() * 4u64)?
+    let y_r1_buf = g.buffer(max_rows.to_u64() * n_embd.to_u64() * 4u64)?
+
+    for r in 0u32..max_rows {
+        let er = g.begin()?
+        let x_off = r.to_u64() * n_embd.to_u64() * 4u64
+        let y_off = r.to_u64() * n_embd.to_u64() * 4u64
+        moe.enc_routed(er, w_buf, mw, sc, At { buf: x_buf, off: x_off }, At { buf: y_r1_buf, off: y_off }, 1u32)?
+        er.barrier()?
+        er.submit()?
+        let _sr = er.wait()?
+    }
+    let ref_r1 = q4exp_read_f32_buf(y_r1_buf, max_rows.to_u64() * n_embd.to_u64())?
+
+    let worst: f64 = 0.0f64
+    for rows in 1u32..6u32 {
+        let e = g.begin()?
+        moe.enc_routed(e, w_buf, mw, sc, At { buf: x_buf, off: 0u64 }, At { buf: y_buf, off: 0u64 }, rows)?
+        e.barrier()?
+        e.submit()?
+        let _s = e.wait()?
+
+        let got_ids = q4exp_read_u32_buf(sc.ids, rows.to_u64() * n_used.to_u64())?
+        for r in 0u64..rows.to_u64() {
+            let lo = r * n_used.to_u64()
+            let hi = lo + n_used.to_u64()
+            assert q4exp_sets_equal(got_ids[lo..hi], chosen[lo..hi])
+        }
+
+        let n_out = rows.to_u64() * n_embd.to_u64()
+        let got_y = q4exp_read_f32_buf(y_buf, n_out)?
+        let err = q4exp_rel_err(got_y, ref_r1[0u64..n_out])?
+        if err > worst { worst = err }
+        assert err <= 1.0e-4f64
+    }
+
+    sc.release()
+    y_r1_buf.release()
+    y_buf.release()
+    x_buf.release()
+    w_buf.release()
+    worst
+}
+
+test "q4 experts all 3 sheets rows 1..5 vs ref and r1" {
+    provide { GpuSys, std.sys.SystemFs } {
+        let (ra, ba) = q4exp_check_sheet_sb("tests/qwen4/vec/moe_iq1s_iq2xxs", 19u32, 16u32, 100u32, 66u32)?
+        assert ra <= 2.0e-4f64 && ba <= 2.0e-4f64
+        let (rb, bb) = q4exp_check_sheet_sb("tests/qwen4/vec/moe_iq1m_iq2s", 29u32, 22u32, 112u32, 82u32)?
+        assert rb <= 2.0e-4f64 && bb <= 2.0e-4f64
+        let (rc, bc) = q4exp_check_sheet_sb("tests/qwen4/vec/moe_iq2xxs_iq2xs", 16u32, 17u32, 132u32, 74u32)?
+        assert rc <= 2.0e-4f64 && bc <= 2.0e-4f64
+    }
+}
+
+test "q4 experts routing patterns all-same all-diff mixed iq1s iq2xxs" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let mm = Q4Mm.open(g)?
+        let moe = Q4Moe.open(g, mm)?
+        // Qwen4-like n_ff=512 down path (n_in=512 half-warp in mat_sb1) + n_embd=1024
+        for pat in 0u32..3u32 {
+            let err = q4exp_check_pattern_vs_r1(g, moe, 19u32, 19u32, 16u32, 1024u32, 512u32, 64u32, 8u32, pat)?
+            assert err <= 1.0e-4f64
+        }
+    }
+}
+
+test "q4 experts routing patterns iq1m iq2s iq2xs and mixed gate-up" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let mm = Q4Mm.open(g)?
+        let moe = Q4Moe.open(g, mm)?
+        // IQ1_M gate/up + IQ2_S down, n_ff=512 (exercises n_in=512 down path)
+        for pat in 0u32..3u32 {
+            let e1 = q4exp_check_pattern_vs_r1(g, moe, 29u32, 29u32, 22u32, 512u32, 512u32, 64u32, 8u32, pat)?
+            assert e1 <= 1.0e-4f64
+        }
+        // IQ2_XS gate/up + IQ2_XS down, n_ff=256 (exercises general n_in!=512 down path)
+        for pat in 0u32..3u32 {
+            let e2 = q4exp_check_pattern_vs_r1(g, moe, 17u32, 17u32, 17u32, 512u32, 256u32, 64u32, 8u32, pat)?
+            assert e2 <= 1.0e-4f64
+        }
+        // Mixed gate != up types (IQ1_S gate + IQ2_XXS up + IQ2_S down) exercises enc_mat_sb_iq with src_by_entry=0
+        let e3 = q4exp_check_pattern_vs_r1(g, moe, 19u32, 16u32, 22u32, 512u32, 256u32, 64u32, 8u32, 2u32)?
+        assert e3 <= 1.0e-4f64
+    }
+}
+
+test "q4 experts direct enc_group_sb and bucket layout" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let mm = Q4Mm.open(g)?
+        let moe = Q4Moe.open(g, mm)?
+        let sc = Q4MoeScratch.open(g, 5u32, 64u32, 4u32, 512u32, 256u32, 0u32)?
+        // 5 rows x 4 experts:
+        // expert 1 -> 5 rows (bucket 5)
+        // expert 2 -> 4 rows (bucket 4)
+        // expert 3 -> 3 rows (bucket 3)
+        // expert 4 -> 2 rows (bucket 2)
+        // experts 10..15 -> 1 row each (6 tiles in bucket 1)
+        let ids: Vec<u32> = [
+            1u32, 2u32, 3u32, 4u32,
+            1u32, 2u32, 3u32, 4u32,
+            1u32, 2u32, 3u32, 10u32,
+            1u32, 2u32, 11u32, 12u32,
+            1u32, 13u32, 14u32, 15u32,
+        ]
+        sc.ids.write(0u64, q4exp_u32s_to_bytes(ids))?
+        let e = g.begin()?
+        moe.enc_group_sb(e, sc, 5u32, 64u32, 4u32)?
+        e.barrier()?
+        e.submit()?
+        let _s = e.wait()?
+
+        let tiles = q4exp_read_u32_buf(sc.tiles, 26u64)?
+        // Bucket counts: b1=6, b2=1, b3=1, b4=1, b5=1 -> prefix [0, 6, 7, 8, 9, 10]
+        assert tiles[0] == 0u32
+        assert tiles[1] == 6u32
+        assert tiles[2] == 7u32
+        assert tiles[3] == 8u32
+        assert tiles[4] == 9u32
+        assert tiles[5] == 10u32
+        // Check expert IDs in buckets 2..5
+        assert tiles[6u64 + 2u64 * 6u64] == 4u32
+        assert tiles[6u64 + 2u64 * 7u64] == 3u32
+        assert tiles[6u64 + 2u64 * 8u64] == 2u32
+        assert tiles[6u64 + 2u64 * 9u64] == 1u32
+        sc.release()
+    }
+}
+
+test "q4 experts bounds and validation" {
+    provide { GpuSys } {
+        assert q4_moe_is_iq(16u32) && q4_moe_is_iq(17u32) && q4_moe_is_iq(22u32) && q4_moe_is_iq(19u32) && q4_moe_is_iq(29u32)
+        assert !q4_moe_is_iq(0u32) && !q4_moe_is_iq(8u32) && !q4_moe_is_iq(12u32) && !q4_moe_is_iq(13u32)
+        assert !q4_moe_can_sb_iq(1u32, 256u32, 8u32, 19u32, 19u32, 16u32, 260u32)
+        assert q4_moe_can_sb_iq(2u32, 256u32, 8u32, 19u32, 19u32, 16u32, 260u32)
+        assert q4_moe_can_sb_iq(5u32, 256u32, 8u32, 19u32, 19u32, 16u32, 260u32)
+        assert !q4_moe_can_sb_iq(6u32, 256u32, 8u32, 19u32, 19u32, 16u32, 260u32)
+        assert !q4_moe_can_sb_iq(4u32, 256u32, 8u32, 12u32, 19u32, 16u32, 260u32)
+        assert !q4_moe_can_sb_iq(5u32, 256u32, 8u32, 19u32, 19u32, 16u32, 10u32)
+    }
+}

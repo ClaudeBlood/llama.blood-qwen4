@@ -1,57 +1,57 @@
 {
  "story": {
   "tok_s": [
-   37.9,
-   37.9
+   43.3,
+   44.0
   ],
   "text": " there lived a young boy named Jack. Jack was a curious and adventurous soul, always eager to explore the world beyond his village. One day, as he was wandering along the beach, he stumbled upon an old, weathered map. It was filled with strange symbols and markings, but Jack's excitement knew no bounds. He believed that this map held the key to a hidden treasure.\n\nWith the map in hand, Jack set off on a thrilling adventure. He followed the clues and navigated through dense forests, treacherous mountains, and mysterious caves. Along the way, he encountered many challenges and obstacles, but his determination never w\n"
  },
  "typescript": {
   "tok_s": [
-   52.2,
-   53.5
+   66.8,
+   71.8
   ],
   "text": "  const result: string[] = [];\n  let current = \"\";\n  let inQuotes = false;\n\n  for (let i = 0; i < line.length; i++) {\n    const char = line[i];\n\n    if (char === '\"') {\n      inQuotes = !inQuotes;\n    } else if (char === \",\" && !inQuotes) {\n      result.push(current);\n      current = \"\";\n    } else {\n      current += char;\n    }\n  }\n\n  result.push(current);\n  return result;\n}\n\n// Example usage\nconst\n"
  },
  "facts": {
   "tok_s": [
-   43.1,
-   43.2
+   48.3,
+   49.7
   ],
   "text": ":\n(A) Nationalism Imperialism and Alliances (B) Nationalism Imperialism and Militarism (C) Nationalism Imperialism and Militarism (D) Nationalism Imperialism and Militarism\n\nB. Nationalism, Imperialism, and Militarism.\n\nThe three main causes of the First World War are commonly identified as nationalism, imperialism, and militarism. These factors created the underlying tensions and alliances that led to the outbreak of the war in 1914. Nationalism fostered ethnic and political rivalries, imperialism drove competition for colonies and resources, and militarism involved the arms race and aggressive military post\n"
  },
  "french": {
   "tok_s": [
-   39.0,
+   38.5,
    39.4
   ],
   "text": "\n- Faire fondre le beurre à feu moyen dans une marmite.\n- Ajouter les oignons émincés et laisser-les fondre à feu moyen pendant 15 minutes.\n- Ajouter la farine et mélanger pendant 2 minutes.\n- Ajouter le vin blanc et laisser-le s'évaporer pendant 2 minutes.\n- Ajouter le bouillon de poulet et le thym.\n- Porter à ébullition et laisser mijoter pendant 30 minutes.\n- Ajouter le vinaigre et le sel.\n- Servir avec des croûtons de pain frites.\nLa\n"
  },
  "email": {
   "tok_s": [
-   40.5,
-   40.2
+   47.1,
+   48.1
   ],
   "text": " I understand how uncomfortable it must be, especially during the cold winter months. I apologize for the inconvenience this has caused you.\n\nI have forwarded your request to our maintenance team, and they will be coming to your apartment as soon as possible to fix the heater. In the meantime, I recommend using a portable heater or a blanket to keep warm.\n\nIf you have any other questions or concerns, please don't hesitate to contact me. I am here to help you in any way I can.\n\nThank you for your understanding and cooperation.\n\nBest regards,\n\n[Your Name]\nProperty Manager\n[Property Management Company]\n\n"
  },
  "python": {
   "tok_s": [
-   51.5,
-   51.3
+   61.5,
+   64.5
   ],
   "text": "        self.path = path\n        self.conn = sqlite3.connect(path)\n        self._init_db()\n\n    def _init_db(self):\n        with self.conn:\n            self.conn.execute(\n                \"\"\"CREATE TABLE IF NOT EXISTS notes (\n                    id INTEGER PRIMARY KEY AUTOINCREMENT,\n                    title TEXT,\n                    content TEXT,\n                    created_at TEXT\n                )\"\"\"\n            )\n\n    def add_note(self, title, content, created_at):\n        with self.conn:\n            self.conn.execute(\n                \"INSERT INTO notes (title, content, created_at) VALUES (?, ?, ?)\",\n"
  },
  "german": {
   "tok_s": [
-   37.9,
-   37.4
+   42.9,
+   43.6
   ],
   "text": " der Zeitraum, über den die Daten gemessen werden.\nWetter ist das, was Sie jeden Tag sehen, wenn Sie nach draußen schauen.\nKlima ist das, was Sie in einem bestimmten Ort im Laufe der Zeit erwarten.\nKlimatologie ist die Wissenschaft, die sich mit Klimadaten befasst.\nKlimatologen erforschen die Klimaveränderungen, die die Erde in den letzten tausenden Jahren durchgemacht hat.\nKlimatologen erforschen auch die Klimaveränderungen, die in den letzten 100 Jahren stattgefunden haben.\nKlimatologen erfors\n"
  },
  "list": {
   "tok_s": [
-   40.3,
-   39.7
+   45.4,
+   45.4
   ],
   "text": " The octopus's brain is distributed throughout its body, with a central brain and smaller ganglia in each arm, enabling independent thought and action.\n2. Octopuses possess a three-chambered heart, with two pumping blood to the gills and one to the body.\n3. Octopuses have a short-term memory, but their long-term memory is exceptional, allowing them to remember complex tasks and navigate intricate mazes.\n4. Octopuses can change color and texture to blend into their surroundings, a skill known as camouflage.\n5. Octopuses have a unique circulatory system, with their blood\n"
  }

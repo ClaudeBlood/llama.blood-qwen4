@@ -8,6 +8,305 @@ namespace bcpp
 pub const Q4_DEFAULT_DRAFT: u32 = 4u32
 pub const Q4_MAX_DRAFT: u32 = 4u32
 
+/// Default base single-token GPU cost (ms) and dimensionless prior ratios relative to `B = 1`.
+priv const Q4_DEFAULT_BASE_MS: f32 = 25.0f32
+priv const Q4_PRIOR_V_RATIO: [f32; 5] = [1.00f32, 1.32f32, 1.60f32, 1.88f32, 2.16f32]
+priv const Q4_PRIOR_MTP_RATIO: f32 = 0.155f32
+priv const Q4_PRIOR_RB_RATIO: f32 = 0.062f32
+
+/// Sliding-window trimmed-mean estimator (window 7) for online latency learning with outlier immunity.
+@derive(Copy)
+pub struct Q4RobustStat {
+    pub samples: [f32; 7]
+    pub count: u32
+    pub head: u32
+}
+
+pub fn Q4RobustStat.empty() -> Q4RobustStat {
+    Q4RobustStat { samples: [0.0f32; 7], count: 0u32, head: 0u32 }
+}
+
+pub fn Q4RobustStat.push(mut st: Q4RobustStat, ms: f32) {
+    if !std.f32.is_finite(ms) || ms <= 0.0f32 { return }
+    st.samples[st.head.to_u64()] = ms
+    st.head = (st.head + 1u32) % 7u32
+    if st.count < 1_000_000u32 { st.count += 1u32 }
+}
+
+pub fn Q4RobustStat.estimate(st: Q4RobustStat, fallback: f32) -> f32 {
+    if st.count == 0u32 { return fallback }
+    let n = if st.count < 7u32 { st.count.to_u64() } else { 7u64 }
+    let s: [f32; 7] = [0.0f32; 7]
+    for i in 0u64..n { s[i] = st.samples[i] }
+    // Insertion sort ascending on `s[0..n]`.
+    for i in 1u64..n {
+        let key = s[i]
+        let j = i
+        while j > 0u64 && s[j - 1u64] > key {
+            s[j] = s[j - 1u64]
+            j -= 1u64
+        }
+        s[j] = key
+    }
+    if n == 1u64 { return s[0] }
+    if n == 2u64 {
+        return if s[1] > s[0] * 2.0f32 { s[0] } else { (s[0] + s[1]) * 0.5f32 }
+    }
+    if n == 3u64 { return s[1] }
+    if n == 4u64 {
+        return if s[3] > s[1] * 2.0f32 { s[1] } else { (s[1] + s[2]) * 0.5f32 }
+    }
+    if n == 5u64 { return (s[1] + s[2] + s[3]) / 3.0f32 }
+    if n == 6u64 { return (s[2] + s[3]) * 0.5f32 }
+    (s[2] + s[3] + s[4]) / 3.0f32
+}
+
+/// Snapshot of GPU costs (ms) used by the pure per-depth drafting policy.
+@derive(Copy)
+pub struct Q4DraftCosts {
+    /// Verify GPU time (ms) for batch sizes `B = 1..=5` (`verify_ms[b - 1]`; index 0 is plain `B = 1`).
+    pub verify_ms: [f32; 5]
+    /// Marginal GPU cost (ms) of one MTP draft step.
+    pub mtp_ms: f32
+    /// GPU cost (ms) of rollback replay on partial acceptance (`acc < k`).
+    pub rollback_ms: f32
+}
+
+/// Online GPU cost learner across verify batch sizes `B = 1..=5`, MTP draft steps, and rollbacks.
+@derive(Copy)
+pub struct Q4CostLearner {
+    pub verify: [Q4RobustStat; 5]
+    pub mtp: Q4RobustStat
+    pub rollback: Q4RobustStat
+}
+
+pub fn Q4CostLearner.new() -> Q4CostLearner {
+    Q4CostLearner {
+        verify: [Q4RobustStat.empty(); 5],
+        mtp: Q4RobustStat.empty(),
+        rollback: Q4RobustStat.empty(),
+    }
+}
+
+pub fn Q4CostLearner.record_verify_ns(mut l: Q4CostLearner, batch_size: u32, gpu_ns: u64) {
+    if batch_size < 1u32 || batch_size > 5u32 || gpu_ns == 0u64 { return }
+    let idx = (batch_size - 1u32).to_u64()
+    l.verify[idx].push(gpu_ns.to_f32() / 1_000_000.0f32)
+}
+
+pub fn Q4CostLearner.record_plain_ns(mut l: Q4CostLearner, gpu_ns: u64) {
+    l.record_verify_ns(1u32, gpu_ns)
+}
+
+pub fn Q4CostLearner.record_mtp_ns(mut l: Q4CostLearner, n_guesses: u32, gpu_ns: u64) {
+    if n_guesses == 0u32 || gpu_ns == 0u64 { return }
+    let per_guess_ms = (gpu_ns.to_f32() / 1_000_000.0f32) / n_guesses.to_f32()
+    l.mtp.push(per_guess_ms)
+}
+
+pub fn Q4CostLearner.record_rollback_ns(mut l: Q4CostLearner, gpu_ns: u64) {
+    if gpu_ns == 0u64 { return }
+    l.rollback.push(gpu_ns.to_f32() / 1_000_000.0f32)
+}
+
+pub fn Q4CostLearner.snapshot(l: Q4CostLearner) -> Q4DraftCosts {
+    // Anchor machine scale `base_ms` to the lowest observed verify batch size (preferring `B = 1`).
+    let base_ms = Q4_DEFAULT_BASE_MS
+    let found_base = false
+    for i in 0u64..5u64 {
+        if l.verify[i].count > 0u32 {
+            base_ms = l.verify[i].estimate(Q4_DEFAULT_BASE_MS) / Q4_PRIOR_V_RATIO[i]
+            found_base = true
+            break
+        }
+    }
+    if !found_base && l.mtp.count > 0u32 {
+        base_ms = l.mtp.estimate(Q4_DEFAULT_BASE_MS * Q4_PRIOR_MTP_RATIO) / Q4_PRIOR_MTP_RATIO
+    }
+    if !std.f32.is_finite(base_ms) || base_ms < 0.01f32 { base_ms = 0.01f32 }
+
+    let v: [f32; 5] = [0.0f32; 5]
+    for i in 0u64..5u64 {
+        if l.verify[i].count > 0u32 {
+            v[i] = l.verify[i].estimate(base_ms * Q4_PRIOR_V_RATIO[i])
+        }
+    }
+    for i in 0u64..5u64 {
+        if l.verify[i].count > 0u32 { continue }
+        let lo = 99u64
+        for j in 0u64..i { if l.verify[j].count > 0u32 { lo = j } }
+        let hi = 99u64
+        for j in (i + 1u64)..5u64 {
+            if l.verify[j].count > 0u32 { hi = j; break }
+        }
+        if lo < 5u64 && hi < 5u64 {
+            let t = (i - lo).to_f32() / (hi - lo).to_f32()
+            v[i] = v[lo] + (v[hi] - v[lo]) * t
+        } else if lo < 5u64 {
+            v[i] = v[lo] + base_ms * (Q4_PRIOR_V_RATIO[i] - Q4_PRIOR_V_RATIO[lo])
+        } else {
+            v[i] = base_ms * Q4_PRIOR_V_RATIO[i]
+        }
+    }
+
+    let mtp_ms = l.mtp.estimate(base_ms * Q4_PRIOR_MTP_RATIO)
+    let rb_ms = l.rollback.estimate(base_ms * Q4_PRIOR_RB_RATIO)
+    Q4DraftCosts { verify_ms: v, mtp_ms: mtp_ms, rollback_ms: rb_ms }
+}
+
+/// Sentinel threshold (> 1.0) meaning a depth cannot pay off even at 100% confidence.
+pub const Q4_THRESH_NEVER: f32 = 2.0f32
+
+/// Maps a required true acceptance probability `p_req in [0, 1)` to a raw cumulative top-1 softmax
+/// threshold via power-law greedy calibration `P_match = (cum_p)^cal_gamma  <=>  cum_p = p_req^(1/cal_gamma)`.
+/// Returns `Q4_THRESH_NEVER` whenever `p_req >= 1.0` (cannot pay off even at 100% certainty).
+priv fn q4_raw_thresh(p_req: f32, cal_gamma: f32) -> f32 {
+    if !std.f32.is_finite(p_req) || p_req >= 1.0f32 { return Q4_THRESH_NEVER }
+    if p_req <= 0.0f32 { return 0.0f32 }
+    let inv_g = 1.0f32 / cal_gamma
+    let raw = std.f32.pow(p_req, inv_g)
+    if !std.f32.is_finite(raw) { return Q4_THRESH_NEVER }
+    std.f32.clamp(raw, 0.0f32, 1.0f32)
+}
+
+/// Pure per-depth decision thresholds `(cont_thresh, keep_thresh)` for depths `j = 0..4`
+/// (adding guess `j + 1`, expanding verify batch from `B = j + 1` to `B = j + 2`).
+///
+/// - `keep_thresh[j]`: minimum raw cumulative probability `cum_p` required AFTER generating guess `j + 1`
+///   to include it in the verify batch (MTP cost is already sunk; extra cost is `Delta_V + Delta_rollback`).
+/// - `cont_thresh[j]`: for `j >= 1`, minimum raw `cum_p` from guesses `1..j` required BEFORE running MTP
+///   step `j` so expected gain `tau * P_j * p_next` exceeds `mtp_ms + Delta_V + P_j * (1 - p_next) * rb`.
+///   For `j == 0`, `cont_thresh[0]` is the break-even raw `p_1` for 1-token drafting to beat plain decode.
+/// - `cal_gamma`: power-law calibration exponent (`P_accept = cum_p^cal_gamma`; `1.0` = already calibrated,
+///   `< 1.0` for greedy argmax where match probability exceeds softmax top-1 probability).
+/// - Safe against zero, negative, NaN, or infinite inputs (never divides by zero).
+pub fn q4_policy_thresholds(
+    costs: Q4DraftCosts,
+    tok_ms: f32,
+    cal_gamma: f32,
+    p_next: f32,
+) -> ([f32; 4], [f32; 4]) {
+    let never_c: [f32; 4] = [Q4_THRESH_NEVER; 4]
+    let never_k: [f32; 4] = [Q4_THRESH_NEVER; 4]
+    if !std.f32.is_finite(tok_ms) || tok_ms <= 1e-6f32 {
+        return (never_c, never_k)
+    }
+    let v1 = if std.f32.is_finite(costs.verify_ms[0]) && costs.verify_ms[0] > 1e-6f32 {
+        costs.verify_ms[0]
+    } else {
+        0.0f32
+    }
+    // Never value a token higher than plain single-token decode cost `V(1)`.
+    let tau = if v1 > 0.0f32 && tok_ms > v1 { v1 } else { tok_ms }
+    let gamma = if std.f32.is_finite(cal_gamma) && cal_gamma > 0.05f32 {
+        std.f32.clamp(cal_gamma, 0.25f32, 2.0f32)
+    } else {
+        1.0f32
+    }
+    let pn = if std.f32.is_finite(p_next) {
+        std.f32.clamp(p_next, 0.0f32, 1.0f32)
+    } else {
+        0.90f32
+    }
+    let mtp = if std.f32.is_finite(costs.mtp_ms) && costs.mtp_ms > 0.0f32 { costs.mtp_ms } else { 0.0f32 }
+    let rb = if std.f32.is_finite(costs.rollback_ms) && costs.rollback_ms > 0.0f32 { costs.rollback_ms } else { 0.0f32 }
+
+    let cont: [f32; 4] = [Q4_THRESH_NEVER; 4]
+    let keep: [f32; 4] = [Q4_THRESH_NEVER; 4]
+
+    for j in 0u64..4u64 {
+        let va = costs.verify_ms[j]
+        let vb = costs.verify_ms[j + 1u64]
+        if !std.f32.is_finite(va) || !std.f32.is_finite(vb) {
+            continue
+        }
+        // Effective token cost at depth j:
+        // - j == 0: global realized `tau` (<= V(1)).
+        // - j == 1: bounded by expected B=2 cost per token `(V(2) + M) / (1 + pn)`.
+        // - j >= 2: we are already in a high-confidence run, so depth j+1 must beat depth j's
+        //   per-token cost `(V(j+1) + j*M) / (j+1)` (prevents expensive 4th/5th rows from slowing fast runs).
+        let tau_j = if j == 1u64 && va > 0.0f32 {
+            let depth_tok_ms = (va + mtp) / (1.0f32 + pn)
+            if depth_tok_ms > 1e-6f32 && depth_tok_ms < tau { depth_tok_ms } else { tau }
+        } else if j >= 2u64 && va > 0.0f32 {
+            let depth_tok_ms = (va + j.to_f32() * mtp) / (j + 1u64).to_f32()
+            if depth_tok_ms > 1e-6f32 && depth_tok_ms < tau { depth_tok_ms } else { tau }
+        } else {
+            tau
+        }
+        let dv = if vb > va { vb - va } else { 0.0f32 }
+
+        // Keep threshold (after MTP step `j` ran):
+        //   j == 0: plain (0 rollback) vs B=2 (rollback prob 1-P) => P > (dv + rb) / (tau_j + rb).
+        //   j >= 1: rollback increases only by (P_j - P_{j+1}) * rb (incremental risk ~0.35 * rb).
+        let rb_w = if j == 0u64 { rb } else { rb * 0.35f32 }
+        let p_keep = (dv + rb_w) / (tau_j + rb_w)
+        keep[j] = q4_raw_thresh(p_keep, gamma)
+
+        // Continue threshold (before MTP step `j` runs).
+        if j == 0u64 {
+            let p_c0 = (mtp + dv + rb) / (tau_j + rb)
+            let c0 = q4_raw_thresh(p_c0, gamma)
+            cont[0] = if c0 < keep[0] { keep[0] } else { c0 }
+        } else {
+            let cont_denom = tau_j * pn - (1.0f32 - pn) * rb
+            if cont_denom > 1e-6f32 {
+                let p_cj = (mtp + dv) / cont_denom
+                let cj = q4_raw_thresh(p_cj, gamma)
+                cont[j] = if cj < keep[j] { keep[j] } else { cj }
+            }
+        }
+    }
+    (cont, keep)
+}
+
+/// Highest profitable draft depth `0..=min(max_draft, 4)` given per-depth thresholds.
+/// Stops before the first depth whose continue or keep threshold exceeds `1.0`.
+pub fn q4_policy_effective_max(max_draft: u32, cont_thresh: [f32; 4], keep_thresh: [f32; 4]) -> u32 {
+    let lim = if max_draft > Q4_MAX_DRAFT { Q4_MAX_DRAFT } else { max_draft }
+    let best: u32 = 0u32
+    for j in 0u64..lim.to_u64() {
+        if cont_thresh[j] > 1.0f32 || keep_thresh[j] > 1.0f32 {
+            break
+        }
+        best = (j + 1u64).to_u32()
+    }
+    best
+}
+
+/// Pure per-depth decision function: returns chosen draft length `0..=min(max_draft, probs.len())`.
+/// Evaluates each depth `j = 0..lim` using the exact same stopping rules as `Q4Graph.mtp_draft_adaptive`.
+pub fn q4_policy_choose_depth(
+    costs: Q4DraftCosts,
+    tok_ms: f32,
+    cal_gamma: f32,
+    p_next: f32,
+    max_draft: u32,
+    probs: [f32],
+) -> u32 {
+    if max_draft == 0u32 || probs.is_empty() { return 0u32 }
+    let (cont, keep) = q4_policy_thresholds(costs, tok_ms, cal_gamma, p_next)
+    let eff = q4_policy_effective_max(max_draft, cont, keep)
+    if eff == 0u32 { return 0u32 }
+    let p0 = probs[0]
+    if !std.f32.is_finite(p0) || p0 < keep[0] { return 0u32 }
+
+    let chosen: u32 = 1u32
+    let cum_p = p0
+    let j: u32 = 1u32
+    while j < eff && j.to_u64() < probs.len() {
+        let idx = j.to_u64()
+        if cum_p < cont[idx] { break }
+        let pj = probs[idx]
+        if !std.f32.is_finite(pj) { break }
+        cum_p = cum_p * pj
+        if cum_p < keep[idx] { break }
+        chosen = j + 1u32
+        j += 1u32
+    }
+    chosen
+}
+
 /// Cumulative statistics for speculative drafting in one generation/benchmark run.
 @derive(Copy)
 pub struct Q4DraftStats {
@@ -34,15 +333,22 @@ pub fn Q4DraftStats.zero() -> Q4DraftStats {
     }
 }
 
-/// Adaptive speculative drafting controller.
+/// Adaptive speculative drafting controller driven by learned GPU costs and per-depth net gain.
 @derive(Copy)
 pub struct Q4DraftCtrl {
     pub max_draft: u32
-    pub ema_acc1: f32
-    pub cal_ratio: f32
+    pub costs: Q4CostLearner
+    pub ewma_time_ms: f32
+    pub ewma_toks: f32
+    pub ewma_step_ok: f32
+    pub ewma_step_trials: f32
+    pub ema_profit: f32
+    pub cal_gamma: f32
+    pub active_tries: u32
     pub cooldown: u32
     pub cooldown_len: u32
-    pub low_streak: u32
+    pub loss_streak: u32
+    pub in_probe: bool
     pub stats: Q4DraftStats
 }
 
@@ -50,12 +356,88 @@ pub fn Q4DraftCtrl.new(max_draft: u32) -> Q4DraftCtrl {
     let clamped = if max_draft > Q4_MAX_DRAFT { Q4_MAX_DRAFT } else { max_draft }
     Q4DraftCtrl {
         max_draft: clamped,
-        ema_acc1: 0.65f32,
-        cal_ratio: 1.0f32,
+        costs: Q4CostLearner.new(),
+        ewma_time_ms: Q4_DEFAULT_BASE_MS,
+        ewma_toks: 1.0f32,
+        ewma_step_ok: 4.5f32,
+        ewma_step_trials: 5.0f32,
+        ema_profit: 0.10f32,
+        cal_gamma: 0.85f32,
+        active_tries: 0u32,
         cooldown: 0u32,
-        cooldown_len: 4u32,
-        low_streak: 0u32,
+        cooldown_len: 6u32,
+        loss_streak: 0u32,
+        in_probe: false,
         stats: Q4DraftStats.zero(),
+    }
+}
+
+/// Current realized time per emitted token (ms/tok), bounded above by plain `V(1)`.
+pub fn Q4DraftCtrl.current_tok_ms(ctrl: Q4DraftCtrl, c: Q4DraftCosts) -> f32 {
+    let v1 = if std.f32.is_finite(c.verify_ms[0]) && c.verify_ms[0] > 0.01f32 {
+        c.verify_ms[0]
+    } else {
+        Q4_DEFAULT_BASE_MS
+    }
+    let raw = if ctrl.ewma_toks > 1e-6f32 { ctrl.ewma_time_ms / ctrl.ewma_toks } else { v1 }
+    if !std.f32.is_finite(raw) || raw <= 0.0f32 { return v1 }
+    std.f32.clamp(raw, 0.05f32 * v1, v1)
+}
+
+/// Expected conditional single-step acceptance probability `p_next` from recent verify rounds.
+pub fn Q4DraftCtrl.expected_p_next(ctrl: Q4DraftCtrl) -> f32 {
+    if ctrl.ewma_step_trials <= 1e-6f32 { return 0.90f32 }
+    let r = ctrl.ewma_step_ok / ctrl.ewma_step_trials
+    if !std.f32.is_finite(r) { return 0.90f32 }
+    std.f32.clamp(r, 0.15f32, 0.99f32)
+}
+
+priv fn Q4DraftCtrl.update_tok_cost(mut ctrl: Q4DraftCtrl, obs_ms: f32, exp_ms: f32, toks: f32) {
+    if !std.f32.is_finite(obs_ms) || obs_ms <= 0.0f32 || toks <= 0.0f32 { return }
+    let ref_ms = if std.f32.is_finite(exp_ms) && exp_ms > 0.01f32 { exp_ms } else { obs_ms }
+    let clamped = std.f32.clamp(obs_ms, ref_ms * 0.25f32, ref_ms * 2.5f32)
+    if ctrl.stats.verify_rounds + ctrl.stats.plain_steps == 0u64 {
+        ctrl.ewma_time_ms = clamped
+        ctrl.ewma_toks = toks
+    } else {
+        ctrl.ewma_time_ms = 0.72f32 * ctrl.ewma_time_ms + 0.28f32 * clamped
+        ctrl.ewma_toks = 0.72f32 * ctrl.ewma_toks + 0.28f32 * toks
+    }
+}
+
+/// Records one drafting round's normalized profit vs plain decode (`keep - round_ms / V(1)`)
+/// and updates cooldown / exponential backoff state (`6 -> 12 -> 24 -> 32` plain steps on hard text).
+pub fn Q4DraftCtrl.record_round_profit(mut ctrl: Q4DraftCtrl, profit: f32, was_probe: bool, got_accept: bool) {
+    if was_probe {
+        if !got_accept || profit <= 0.0f32 {
+            let next_cd = ctrl.cooldown_len * 2u32
+            ctrl.cooldown_len = if next_cd > 32u32 { 32u32 } else { next_cd }
+            ctrl.cooldown = ctrl.cooldown_len
+            ctrl.loss_streak = 0u32
+            ctrl.ema_profit = std.f32.min(ctrl.ema_profit, -0.06f32)
+            return
+        }
+        ctrl.cooldown_len = 6u32
+        ctrl.loss_streak = 0u32
+        ctrl.active_tries = 1u32
+        ctrl.ema_profit = std.f32.max(0.75f32 * ctrl.ema_profit + 0.25f32 * profit, 0.12f32)
+        return
+    }
+
+    if ctrl.active_tries < 1_000_000u32 { ctrl.active_tries += 1u32 }
+    ctrl.ema_profit = 0.84f32 * ctrl.ema_profit + 0.16f32 * profit
+    if profit < 0.0f32 {
+        ctrl.loss_streak += 1u32
+    } else {
+        ctrl.loss_streak = 0u32
+        if profit > 0.10f32 && ctrl.ema_profit > 0.05f32 {
+            ctrl.cooldown_len = 6u32
+        }
+    }
+    if (ctrl.active_tries >= 4u32 && ctrl.ema_profit < -0.05f32) || ctrl.loss_streak >= 4u32 {
+        ctrl.cooldown = ctrl.cooldown_len
+        ctrl.loss_streak = 0u32
+        ctrl.active_tries = 0u32
     }
 }
 
@@ -71,40 +453,106 @@ pub fn Q4DraftCtrl.step_round(
 ) -> (Vec<u32>, bool) needs { GpuSys, std.sys.Fs } fails { GpuError } {
     if !gr.has_mtp || ctrl.max_draft == 0u32 || remaining <= 1u32 || ctrl.cooldown > 0u32 {
         let next_tok = gr.step_plain_sync_mtp(cur_tok, ignore_eos)?
-        if ctrl.cooldown > 0u32 { ctrl.cooldown -= 1u32 }
+        let plain_ns = gr.last_stats.gpu_ns
+        ctrl.costs.record_plain_ns(plain_ns)
+        let c_now = ctrl.costs.snapshot()
+        let plain_ms = if plain_ns > 0u64 { plain_ns.to_f32() / 1_000_000.0f32 } else { c_now.verify_ms[0] }
+        ctrl.update_tok_cost(plain_ms, c_now.verify_ms[0], 1.0f32)
+        if ctrl.cooldown > 0u32 {
+            ctrl.cooldown -= 1u32
+            if ctrl.cooldown == 0u32 { ctrl.in_probe = true }
+        }
         ctrl.stats.plain_steps += 1u64
         let eos = !ignore_eos && gr.is_eog(next_tok)
         return ([next_tok], eos)
     }
 
     let max_k_rem = remaining - 1u32
-    let eff_max = if ctrl.max_draft < max_k_rem { ctrl.max_draft } else { max_k_rem }
+    let user_max = if ctrl.max_draft < max_k_rem { ctrl.max_draft } else { max_k_rem }
+    let was_probe = ctrl.in_probe
+    ctrl.in_probe = false
 
-    // Cost-derived probability thresholds (calibrated by `cal_ratio`):
-    //   - Keep a drafted token in verify batch iff `cal * cum_p >= 0.34` (verify marginal ~8.5 ms / 24.5 ms).
-    //   - Continue drafting another token iff `cal * cum_p >= 0.46` (MTP + verify marginal ~12 ms / 24.5 ms).
-    let cal = ctrl.cal_ratio
-    let keep_raw = 0.34f32 / cal
-    let cont_raw = 0.46f32 / cal
-    let keep_thresh = if keep_raw > 0.85f32 { 0.85f32 } else if keep_raw < 0.22f32 { 0.22f32 } else { keep_raw }
-    let cont_thresh = if cont_raw > 0.90f32 { 0.90f32 } else if cont_raw < 0.30f32 { 0.30f32 } else { cont_raw }
+    let c = ctrl.costs.snapshot()
+    let tok_ms = ctrl.current_tok_ms(c)
+    // Option value: we only pay Delta_V if the next draft passes keep_thresh, so floor expected p_next at 0.75.
+    let p_next_raw = ctrl.expected_p_next()
+    let p_next = if p_next_raw < 0.75f32 { 0.75f32 } else { p_next_raw }
+    let (cont_t, keep_t) = q4_policy_thresholds(c, tok_ms, ctrl.cal_gamma, p_next)
 
-    let (drafts, probs, mtp_ns) = gr.mtp_draft_adaptive(eff_max, cont_thresh, keep_thresh, ignore_eos)?
+    let eff_max = q4_policy_effective_max(user_max, cont_t, keep_t)
+    if !was_probe && eff_max < user_max && ctrl.stats.verify_rounds >= 1u64 {
+        // Single-sample confirmation guard: never permanently lock out depth `next_k` from a single outlier reading.
+        let next_k = eff_max + 1u32
+        let slot = next_k.to_u64()
+        if slot <= 4u64 && ctrl.costs.verify[slot].count == 1u32 {
+            let prev_v = c.verify_ms[slot - 1u64]
+            let prior_step = c.verify_ms[0] * (Q4_PRIOR_V_RATIO[slot] - Q4_PRIOR_V_RATIO[slot - 1u64])
+            let expected_v = prev_v + prior_step
+            if next_k <= 2u32 || c.verify_ms[slot] > expected_v * 1.25f32 {
+                let idx = (next_k - 1u32).to_u64()
+                if cont_t[idx] > 0.85f32 { cont_t[idx] = 0.85f32 }
+                if keep_t[idx] > 0.70f32 { keep_t[idx] = 0.70f32 }
+                eff_max = next_k
+            }
+        }
+    }
+    if eff_max == 0u32 {
+        let next_tok = gr.step_plain_sync_mtp(cur_tok, ignore_eos)?
+        let plain_ns = gr.last_stats.gpu_ns
+        ctrl.costs.record_plain_ns(plain_ns)
+        let plain_ms = if plain_ns > 0u64 { plain_ns.to_f32() / 1_000_000.0f32 } else { c.verify_ms[0] }
+        ctrl.update_tok_cost(plain_ms, c.verify_ms[0], 1.0f32)
+        ctrl.stats.plain_steps += 1u64
+        let eos = !ignore_eos && gr.is_eog(next_tok)
+        return ([next_tok], eos)
+    }
+    if was_probe && eff_max > 1u32 {
+        eff_max = 1u32
+    } else if !was_probe {
+        // Measure each verify batch size `B = 2..=(eff_max + 1)` bottom-up once so per-depth
+        // marginal costs reflect this Mac and kernel build rather than fixed priors.
+        for k_chk in 1u32..(eff_max + 1u32) {
+            if ctrl.costs.verify[k_chk.to_u64()].count == 0u32 {
+                eff_max = k_chk
+                // Only probe unmeasured deep batches (k >= 4) on high-confidence tokens so calibration pays for itself.
+                if k_chk >= 4u32 && cont_t[3] < 0.90f32 {
+                    cont_t[3] = 0.90f32
+                }
+                break
+            }
+        }
+    }
+
+    let t_mtp0 = std.perf.now_ns()
+    let (drafts, probs, mtp_ns) = gr.mtp_draft_adaptive(eff_max, cont_t, keep_t, ignore_eos)?
+    let t_mtp1 = std.perf.now_ns()
     ctrl.stats.mtp_gpu_ns += mtp_ns
+    let n_mtp_steps = probs.len().to_u32()
+    // Include bounded per-guess command-buffer wait overhead (`wall - gpu`, capped at 1.5 ms/step)
+    // so separate CB waits are priced until chained, without letting OS stalls corrupt the learner.
+    let cb_gap = if t_mtp1 > t_mtp0 && (t_mtp1 - t_mtp0) > mtp_ns { (t_mtp1 - t_mtp0) - mtp_ns } else { 0u64 }
+    let max_gap = n_mtp_steps.to_u64() * 1_500_000u64
+    let mtp_eff_ns = mtp_ns + (if cb_gap < max_gap { cb_gap } else { max_gap })
+    if !was_probe && n_mtp_steps > 0u32 {
+        ctrl.costs.record_mtp_ns(n_mtp_steps, mtp_eff_ns)
+    }
 
     if drafts.is_empty() {
         // Draft 1 confidence was too low (or context limit reached): take fast B=1 plain path!
         let next_tok = gr.step_plain_sync_mtp(cur_tok, ignore_eos)?
+        let plain_ns = gr.last_stats.gpu_ns
+        ctrl.costs.record_plain_ns(plain_ns)
+        let c_after = ctrl.costs.snapshot()
+        let v1 = c_after.verify_ms[0]
+        let plain_ms = if plain_ns > 0u64 { plain_ns.to_f32() / 1_000_000.0f32 } else { v1 }
+        let mtp_ms = mtp_eff_ns.to_f32() / 1_000_000.0f32
+        ctrl.update_tok_cost(plain_ms + mtp_ms, v1 + c_after.mtp_ms, 1.0f32)
         ctrl.stats.plain_steps += 1u64
+
         if !probs.is_empty() {
             ctrl.stats.aborted_probes += 1u64
-            let est_p1 = probs[0] * cal
-            ctrl.ema_acc1 = 0.80f32 * ctrl.ema_acc1 + 0.20f32 * est_p1
-            ctrl.low_streak += 1u32
-            if ctrl.low_streak >= 3u32 {
-                ctrl.cooldown = ctrl.cooldown_len
-                if ctrl.cooldown_len < 10u32 { ctrl.cooldown_len += 2u32 }
-            }
+            let loss_frac = if v1 > 0.01f32 { std.f32.min(mtp_ms, v1 * 2.0f32) / v1 } else { 0.16f32 }
+            ctrl.record_round_profit(-loss_frac, was_probe, false)
         }
         let eos = !ignore_eos && gr.is_eog(next_tok)
         return ([next_tok], eos)
@@ -122,35 +570,51 @@ pub fn Q4DraftCtrl.step_round(
     ctrl.stats.verify_gpu_ns += vr.verify_gpu_ns
     ctrl.stats.rollback_gpu_ns += vr.rollback_gpu_ns
 
-    // Update acceptance EMA and probability calibration ratio.
-    let got1 = if vr.accepted >= 1u32 { 1.0f32 } else { 0.0f32 }
-    ctrl.ema_acc1 = 0.80f32 * ctrl.ema_acc1 + 0.20f32 * got1
+    ctrl.costs.record_verify_ns(k + 1u32, vr.verify_gpu_ns)
+    if vr.accepted < k && vr.rollback_gpu_ns > 0u64 {
+        ctrl.costs.record_rollback_ns(vr.rollback_gpu_ns)
+    }
 
+    let c_after = ctrl.costs.snapshot()
+    let v1 = c_after.verify_ms[0]
+    let mtp_ms = mtp_eff_ns.to_f32() / 1_000_000.0f32
+    let ver_ms = vr.verify_gpu_ns.to_f32() / 1_000_000.0f32
+    let rb_ms = vr.rollback_gpu_ns.to_f32() / 1_000_000.0f32
+    let keep_toks = (vr.accepted + 1u32).to_f32()
+    let exp_round_ms = c_after.verify_ms[k.to_u64()]
+        + n_mtp_steps.to_f32() * c_after.mtp_ms
+        + (if vr.accepted < k { c_after.rollback_ms } else { 0.0f32 })
+    let obs_round_ms = mtp_ms + ver_ms + rb_ms
+    ctrl.update_tok_cost(obs_round_ms, exp_round_ms, keep_toks)
+
+    // Update conditional step acceptance `p_next` and probability calibration `cal_ratio`.
+    let step_trials = if vr.accepted < k { vr.accepted + 1u32 } else { k }
+    ctrl.ewma_step_ok = 0.78f32 * ctrl.ewma_step_ok + 0.22f32 * vr.accepted.to_f32()
+    ctrl.ewma_step_trials = 0.78f32 * ctrl.ewma_step_trials + 0.22f32 * step_trials.to_f32()
+
+    // Update power-law greedy calibration `cal_gamma`: P_match = cum_p^cal_gamma.
+    // Higher actual acceptance than predicted -> decrease gamma (raises predicted P_match).
     let exp_acc = 0.0f32
     let cp = 1.0f32
     for i in 0u64..k.to_u64() {
         cp = cp * probs[i]
-        exp_acc += cp
+        if cp > 0.0f32 {
+            exp_acc += std.f32.pow(cp, ctrl.cal_gamma)
+        }
     }
-    if exp_acc > 0.10f32 {
-        let obs_ratio = vr.accepted.to_f32() / exp_acc
-        let clamped_obs = if obs_ratio > 1.60f32 { 1.60f32 } else if obs_ratio < 0.40f32 { 0.40f32 } else { obs_ratio }
-        let next_cal = 0.85f32 * ctrl.cal_ratio + 0.15f32 * clamped_obs
-        ctrl.cal_ratio = if next_cal > 1.35f32 { 1.35f32 } else if next_cal < 0.55f32 { 0.55f32 } else { next_cal }
+    let err = (vr.accepted.to_f32() - exp_acc) / (if k > 1u32 { k.to_f32() } else { 1.0f32 })
+    if std.f32.is_finite(err) {
+        let next_g = ctrl.cal_gamma - 0.10f32 * err
+        ctrl.cal_gamma = std.f32.clamp(next_g, 0.72f32, 1.50f32)
     }
 
-    if vr.accepted == 0u32 {
-        ctrl.low_streak += 1u32
-        if ctrl.low_streak >= 3u32 && ctrl.ema_acc1 < 0.42f32 {
-            ctrl.cooldown = ctrl.cooldown_len
-            if ctrl.cooldown_len < 10u32 { ctrl.cooldown_len += 2u32 }
-        }
+    let clamped_round = if exp_round_ms > 0.01f32 {
+        std.f32.clamp(obs_round_ms, exp_round_ms * 0.25f32, exp_round_ms * 2.5f32)
     } else {
-        ctrl.low_streak = 0u32
-        if vr.accepted >= 2u32 || ctrl.ema_acc1 >= 0.52f32 {
-            ctrl.cooldown_len = 4u32
-        }
+        obs_round_ms
     }
+    let profit = if v1 > 0.01f32 { keep_toks - clamped_round / v1 } else { 0.0f32 }
+    ctrl.record_round_profit(profit, was_probe, vr.accepted >= 1u32)
 
     (vr.tokens, vr.hit_eos)
 }

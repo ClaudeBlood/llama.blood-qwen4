@@ -1,0 +1,259 @@
+/// Unit and parity tests for the learned-cost per-depth speculative drafting policy (`src/q4_draft.blood`).
+namespace bcpp
+
+test "q4 policy: pure per-depth decision with made-up costs" {
+    // 1. Cheap marginal rows + cheap MTP -> goes all the way to 4.
+    let cheap = Q4DraftCosts {
+        verify_ms: [25.0f32, 31.0f32, 37.0f32, 43.0f32, 49.0f32],
+        mtp_ms: 2.5f32,
+        rollback_ms: 1.0f32,
+    }
+    let hi_probs: [f32; 4] = [0.95f32, 0.95f32, 0.95f32, 0.95f32]
+    assert q4_policy_choose_depth(cheap, 14.0f32, 1.0f32, 0.95f32, 4u32, hi_probs) == 4u32
+
+    // `--draft N` upper limit is respected for every N in 0..=4.
+    assert q4_policy_choose_depth(cheap, 14.0f32, 1.0f32, 0.95f32, 0u32, hi_probs) == 0u32
+    assert q4_policy_choose_depth(cheap, 14.0f32, 1.0f32, 0.95f32, 1u32, hi_probs) == 1u32
+    assert q4_policy_choose_depth(cheap, 14.0f32, 1.0f32, 0.95f32, 2u32, hi_probs) == 2u32
+    assert q4_policy_choose_depth(cheap, 14.0f32, 1.0f32, 0.95f32, 3u32, hi_probs) == 3u32
+    assert q4_policy_choose_depth(cheap, 14.0f32, 1.0f32, 0.95f32, 4u32, hi_probs) == 4u32
+
+    // 2. Expensive 5th row (+16 ms) -> stops at 3 even at 98% per-token confidence.
+    let exp5 = Q4DraftCosts {
+        verify_ms: [25.0f32, 32.0f32, 39.0f32, 46.0f32, 62.0f32],
+        mtp_ms: 3.0f32,
+        rollback_ms: 1.5f32,
+    }
+    let very_hi: [f32; 4] = [0.98f32, 0.98f32, 0.98f32, 0.98f32]
+    assert q4_policy_choose_depth(exp5, 15.0f32, 1.0f32, 0.95f32, 4u32, very_hi) == 3u32
+    // Even with aggressive greedy calibration (cal_gamma = 0.4), a depth whose break-even prob >= 1.0 must never be taken.
+    assert q4_policy_choose_depth(exp5, 15.0f32, 0.40f32, 0.95f32, 4u32, very_hi) == 3u32
+
+    // 3. Low confidence on draft 1 -> chooses 0 (plain B=1 path).
+    let low_p: [f32; 4] = [0.20f32, 0.99f32, 0.99f32, 0.99f32]
+    assert q4_policy_choose_depth(cheap, 25.0f32, 1.0f32, 0.90f32, 4u32, low_p) == 0u32
+    assert q4_policy_choose_depth(exp5, 25.0f32, 1.0f32, 0.90f32, 4u32, low_p) == 0u32
+
+    // 4. Every depth 0, 1, 2, 3, 4 can be chosen when `max_draft == 4`.
+    assert q4_policy_choose_depth(cheap, 14.0f32, 1.0f32, 0.95f32, 4u32, [0.30f32, 0.95f32, 0.95f32, 0.95f32]) == 0u32
+    assert q4_policy_choose_depth(cheap, 14.0f32, 1.0f32, 0.95f32, 4u32, [0.55f32, 0.95f32, 0.95f32, 0.95f32]) == 1u32
+    assert q4_policy_choose_depth(cheap, 14.0f32, 1.0f32, 0.95f32, 4u32, [0.90f32, 0.65f32, 0.95f32, 0.95f32]) == 2u32
+    assert q4_policy_choose_depth(cheap, 14.0f32, 1.0f32, 0.95f32, 4u32, [0.95f32, 0.85f32, 0.72f32, 0.95f32]) == 3u32
+    assert q4_policy_choose_depth(cheap, 14.0f32, 1.0f32, 0.95f32, 4u32, [0.95f32, 0.95f32, 0.95f32, 0.95f32]) == 4u32
+
+    // 5. Realistic M4 profile (FACTS.md): 5th row (+12.4 ms + 3.9 ms > 16 ms/tok) never pays;
+    //    4th row (+10.4 ms + 3.9 ms = 14.3 ms) pays only at very high confidence.
+    let m4 = Q4DraftCosts {
+        verify_ms: [24.8f32, 33.0f32, 39.9f32, 50.3f32, 62.7f32],
+        mtp_ms: 3.9f32,
+        rollback_ms: 1.55f32,
+    }
+    assert q4_policy_choose_depth(m4, 16.0f32, 1.0f32, 0.96f32, 4u32, [0.99f32, 0.99f32, 0.99f32, 0.99f32]) == 3u32
+    assert q4_policy_choose_depth(m4, 16.0f32, 1.0f32, 0.90f32, 4u32, [0.92f32, 0.92f32, 0.92f32, 0.92f32]) == 2u32
+    assert q4_policy_choose_depth(m4, 24.8f32, 1.0f32, 0.60f32, 4u32, [0.65f32, 0.65f32, 0.65f32, 0.65f32]) == 1u32
+    assert q4_policy_choose_depth(m4, 24.8f32, 1.0f32, 0.60f32, 4u32, [0.30f32, 0.90f32, 0.90f32, 0.90f32]) == 0u32
+}
+
+test "q4 policy: cost learning with noise, huge outliers, and machine scaling" {
+    let l = Q4CostLearner.new()
+    // Noisy samples around [25, 33, 40, 50, 63] ms, with one massive 500x outlier per slot!
+    let b1_ns: [u64; 6] = [24_600_000u64, 25_200_000, 12_500_000_000, 24_900_000, 25_100_000, 24_800_000]
+    let b2_ns: [u64; 6] = [9_900_000_000u64, 32_800_000, 33_300_000, 32_900_000, 33_100_000, 33_000_000]
+    let b3_ns: [u64; 6] = [39_600_000u64, 40_300_000, 39_900_000, 40_100_000, 39_800_000, 8_000_000_000]
+    let b4_ns: [u64; 5] = [50_400_000u64, 49_800_000, 5_000_000_000, 50_100_000, 49_900_000]
+    let b5_ns: [u64; 5] = [62_500_000u64, 63_200_000, 62_800_000, 15_000_000_000, 62_900_000]
+    for ns in b1_ns { l.record_plain_ns(ns) }
+    for ns in b2_ns { l.record_verify_ns(2u32, ns) }
+    for ns in b3_ns { l.record_verify_ns(3u32, ns) }
+    for ns in b4_ns { l.record_verify_ns(4u32, ns) }
+    for ns in b5_ns { l.record_verify_ns(5u32, ns) }
+
+    // MTP samples with varying guess counts (1..4) and one huge 2000 ms outlier.
+    l.record_mtp_ns(1u32, 3_850_000u64)
+    l.record_mtp_ns(2u32, 7_900_000u64)
+    l.record_mtp_ns(3u32, 6_000_000_000u64)
+    l.record_mtp_ns(4u32, 15_500_000u64)
+    l.record_mtp_ns(2u32, 7_760_000u64)
+    l.record_mtp_ns(3u32, 11_760_000u64)
+
+    // Rollback samples with one huge 500 ms outlier.
+    l.record_rollback_ns(1_520_000u64)
+    l.record_rollback_ns(500_000_000u64)
+    l.record_rollback_ns(1_580_000u64)
+    l.record_rollback_ns(1_540_000u64)
+    l.record_rollback_ns(1_560_000u64)
+
+    let c = l.snapshot()
+    assert std.f32.abs(c.verify_ms[0] - 24.95f32) < 0.6f32
+    assert std.f32.abs(c.verify_ms[1] - 33.0f32) < 0.6f32
+    assert std.f32.abs(c.verify_ms[2] - 40.0f32) < 0.6f32
+    assert std.f32.abs(c.verify_ms[3] - 50.0f32) < 0.6f32
+    assert std.f32.abs(c.verify_ms[4] - 62.9f32) < 0.6f32
+    assert std.f32.abs(c.mtp_ms - 3.90f32) < 0.15f32
+    assert std.f32.abs(c.rollback_ms - 1.55f32) < 0.10f32
+
+    // Machine-speed rescaling: a 4x faster Mac measuring only B=2 at 6.6 ms rescales all unmeasured slots!
+    let fast = Q4CostLearner.new()
+    fast.record_verify_ns(2u32, 6_600_000u64)
+    let cf = fast.snapshot()
+    assert std.f32.abs(cf.verify_ms[0] - 5.0f32) < 0.1f32
+    assert std.f32.abs(cf.verify_ms[1] - 6.6f32) < 0.1f32
+    assert cf.verify_ms[2] > cf.verify_ms[1] && cf.verify_ms[2] < 9.0f32
+    assert cf.mtp_ms > 0.5f32 && cf.mtp_ms < 1.2f32
+
+    // Linear interpolation between measured B=1 (10 ms) and B=5 (30 ms) -> B=3 is 20 ms.
+    let interp = Q4CostLearner.new()
+    interp.record_plain_ns(10_000_000u64)
+    interp.record_verify_ns(5u32, 30_000_000u64)
+    let ci = interp.snapshot()
+    assert std.f32.abs(ci.verify_ms[1] - 15.0f32) < 0.1f32
+    assert std.f32.abs(ci.verify_ms[2] - 20.0f32) < 0.1f32
+    assert std.f32.abs(ci.verify_ms[3] - 25.0f32) < 0.1f32
+}
+
+test "q4 policy: no division by zero and finite output on degenerate inputs" {
+    let z = Q4DraftCosts {
+        verify_ms: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        mtp_ms: 0.0f32,
+        rollback_ms: 0.0f32,
+    }
+    let bad = Q4DraftCosts {
+        verify_ms: [std.f32.NAN, -1.0f32, std.f32.INFINITY, 0.0f32, -5.0f32],
+        mtp_ms: std.f32.NAN,
+        rollback_ms: -2.0f32,
+    }
+    let nonmono = Q4DraftCosts {
+        verify_ms: [50.0f32, 30.0f32, 20.0f32, 10.0f32, 5.0f32],
+        mtp_ms: 1.0f32,
+        rollback_ms: 0.0f32,
+    }
+
+    // Zero, negative, NaN, Inf token costs must return finite thresholds and depth 0.
+    let bad_taus: [f32; 5] = [0.0f32, -10.0f32, std.f32.NAN, std.f32.INFINITY, 1e-12f32]
+    for tau in bad_taus {
+        let (ct, kt) = q4_policy_thresholds(z, tau, 0.0f32, 0.0f32)
+        for j in 0u64..4u64 {
+            assert std.f32.is_finite(ct[j])
+            assert std.f32.is_finite(kt[j])
+        }
+        assert q4_policy_choose_depth(z, tau, 0.0f32, 0.0f32, 4u32, [0.99f32, 0.99f32]) == 0u32
+    }
+
+    // NaN/Inf costs and bad calibration / p_next / probs must never trap or produce NaN.
+    let (ct2, kt2) = q4_policy_thresholds(bad, 20.0f32, std.f32.NAN, std.f32.NAN)
+    for j in 0u64..4u64 {
+        assert std.f32.is_finite(ct2[j])
+        assert std.f32.is_finite(kt2[j])
+    }
+    assert q4_policy_choose_depth(bad, 20.0f32, -1.0f32, -0.5f32, 4u32, [std.f32.NAN, 0.9f32]) == 0u32
+    assert q4_policy_choose_depth(nonmono, 20.0f32, 1.0f32, 0.9f32, 4u32, []) == 0u32
+    let d_nm = q4_policy_choose_depth(nonmono, 20.0f32, 1.0f32, 0.9f32, 4u32, [0.95f32, 0.95f32, 0.95f32, 0.95f32])
+    assert d_nm <= 4u32
+
+    // Learner ignores invalid batch sizes, zero guess counts, and zero durations cleanly.
+    let l = Q4CostLearner.new()
+    l.record_verify_ns(0u32, 10_000_000u64)
+    l.record_verify_ns(6u32, 10_000_000u64)
+    l.record_verify_ns(2u32, 0u64)
+    l.record_mtp_ns(0u32, 10_000_000u64)
+    l.record_mtp_ns(2u32, 0u64)
+    l.record_rollback_ns(0u64)
+    let snap = l.snapshot()
+    for i in 0u64..5u64 { assert std.f32.is_finite(snap.verify_ms[i]) && snap.verify_ms[i] > 0.0f32 }
+    assert std.f32.is_finite(snap.mtp_ms) && snap.mtp_ms > 0.0f32
+    assert std.f32.is_finite(snap.rollback_ms) && snap.rollback_ms > 0.0f32
+}
+
+test "q4 policy: hard-text backoff rests longer on failures and resets on recovery" {
+    let ctrl = Q4DraftCtrl.new(4u32)
+    // One single unlucky rejected guess must NOT immediately trigger cooldown.
+    ctrl.record_round_profit(-0.50f32, false, false)
+    assert ctrl.cooldown == 0u32
+
+    // Sustained losses trigger initial 6-step cooldown.
+    ctrl.record_round_profit(-0.50f32, false, false)
+    ctrl.record_round_profit(-0.16f32, false, false)
+    ctrl.record_round_profit(-0.16f32, false, false)
+    assert ctrl.cooldown == 6u32
+
+    // Failed wake-up probes double rest length: 6 -> 12 -> 24 -> 32 (capped at 32).
+    ctrl.cooldown = 0u32
+    ctrl.record_round_profit(-0.16f32, true, false)
+    assert ctrl.cooldown == 12u32
+    ctrl.cooldown = 0u32
+    ctrl.record_round_profit(-0.16f32, true, false)
+    assert ctrl.cooldown == 24u32
+    ctrl.cooldown = 0u32
+    ctrl.record_round_profit(-0.16f32, true, false)
+    assert ctrl.cooldown == 32u32
+    ctrl.cooldown = 0u32
+    ctrl.record_round_profit(-0.16f32, true, false)
+    assert ctrl.cooldown == 32u32
+
+    // A successful wake-up probe immediately exits backoff and resets cooldown_len to 6.
+    ctrl.cooldown = 0u32
+    ctrl.record_round_profit(0.50f32, true, true)
+    assert ctrl.cooldown == 0u32
+    assert ctrl.cooldown_len == 6u32
+    assert ctrl.ema_profit > 0.0f32
+}
+
+test "q4 policy: synthetic exact answer parity across draft 0..4" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-policy-par")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        let res = try {
+            let gr = Q4Graph.open(g, m, 96u32)?
+            let run_res = try {
+                let prompt: Vec<u32> = [3u32, 11, 5, 19, 2, 31, 40, 12]
+                let n_gen = 48u32
+
+                let (_, _, p0) = gr.prefill_prompt(prompt)?
+                let cur0 = if gr.is_eog(p0) { gr.best_non_eog_at(0u64)? } else { p0 }
+                let plain: Vec<u32> = [cur0]
+                while plain.len() < n_gen.to_u64() {
+                    cur0 = gr.step_ex(cur0, true)?
+                    plain.push(cur0)
+                }
+
+                for dn in 0u32..5u32 {
+                    let (_, _, s0) = gr.prefill_prompt_mtp(prompt, true)?
+                    let out: Vec<u32> = [s0]
+                    let scur = s0
+                    let ctrl = Q4DraftCtrl.new(dn)
+                    while out.len() < n_gen.to_u64() {
+                        let rem = n_gen - out.len().to_u32()
+                        let (emitted, _) = ctrl.step_round(mut gr, scur, rem, true)?
+                        for t in emitted {
+                            if out.len() < n_gen.to_u64() { out.push(t) }
+                        }
+                        scur = emitted[emitted.len() - 1u64]
+                    }
+                    assert out.len() == plain.len()
+                    for i in 0u64..plain.len() {
+                        if out[i] != plain[i] {
+                            std.test.fail_msg("policy draft=$dn parity[$i]: got=${out[i]} want=${plain[i]}")
+                        }
+                    }
+                    if dn == 0u32 {
+                        assert ctrl.stats.guesses_made == 0u64
+                    }
+                    let learned = ctrl.costs.snapshot()
+                    assert std.f32.is_finite(learned.verify_ms[0]) && learned.verify_ms[0] > 0.0f32
+                }
+            }
+            gr.release()
+            run_res?
+        }
+        m.release()
+        res?
+    }
+}

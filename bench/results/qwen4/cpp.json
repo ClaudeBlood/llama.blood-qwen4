@@ -2,56 +2,56 @@
  "story": {
   "tok_s": [
    28.4,
-   29.2
+   29.6
   ],
   "text": " there lived a young boy named Tom. Tom was a curious and adventurous soul, always eager to explore the world around him. One day, he heard about a mysterious island far across the sea, a place filled with wonders and challenges.\n\nTom decided to embark on a journey to this island. He set sail with his friends, facing many difficulties along the way. They encountered storms that threatened to capsize their boat, and strange creatures that seemed to come out of nowhere. But Tom and his friends were brave and determined. They overcame every obstacle, and finally, they reached the island.\n\nOn the island, they discovered a hidden"
  },
  "typescript": {
   "tok_s": [
-   59.6,
-   60.2
+   58.7,
+   59.8
   ],
   "text": "  const result: string[] = [];\n  let current = \"\";\n  let inQuotes = false;\n\n  for (let i = 0; i < line.length; i++) {\n    const char = line[i];\n\n    if (char === '\"') {\n      inQuotes = !inQuotes;\n    } else if (char === \",\" && !inQuotes) {\n      result.push(current);\n      current = \"\";\n    } else {\n      current += char;\n    }\n  }\n\n  result.push(current);\n  return result;\n}\n\n// Example usage\nconst"
  },
  "facts": {
   "tok_s": [
-   37.5,
-   37.7
+   37.8,
+   37.9
   ],
   "text": ":\n(A) Nationalism Imperialism and Alliances (B) Nationalism Imperialism and Militarism (C) Nationalism Imperialism and Militarism (D) Nationalism Imperialism and Militarism\n\nB. Nationalism, Imperialism, and Militarism.\n\nThe three main causes of the First World War are commonly identified as nationalism, imperialism, and militarism. These factors contributed to the tensions and alliances that ultimately led to the outbreak of the war. Nationalism refers to the intense pride and loyalty to one's country, which created rivalries and conflicts. Imperialism refers to the competition for colonies and resources, which heightened"
  },
  "french": {
   "tok_s": [
-   32.5,
-   33.2
+   32.3,
+   33.0
   ],
   "text": "\n- Faire fondre 20 g de beurre dans une casserole à feu moyen.\n- Ajouter 2 oignons hachés finement et laisser-les fondre à feu doux pendant 15 minutes, en remuant régulièrement.\n- Saler et poivrer à votre goût.\n- Ajouter 1 cuillère à café de farine et mélanger pendant 2 minutes.\n- Verser 1 litre de bouillon de poule et porter à ébullition.\n- Laisser mijoter pendant 30 minutes, en remuant de temps en temps.\n- Verser la soupe"
  },
  "email": {
   "tok_s": [
-   34.9,
-   35.5
+   34.4,
+   35.2
   ],
   "text": " I understand how uncomfortable it must be, especially during the cold winter months. I apologize for the inconvenience this has caused you.\n\nI have forwarded your request to our maintenance team, and they will be coming to your apartment as soon as possible to fix the heater. In the meantime, I recommend using a portable heater or a blanket to keep warm until the repair is completed.\n\nIf you have any other questions or concerns, please don't hesitate to contact me. I am here to help you in any way I can.\n\nThank you for your understanding and cooperation.\n\nBest regards,\n\n[Your Name]\nProperty Manager\n["
  },
  "python": {
   "tok_s": [
-   51.0,
-   52.8
+   50.7,
+   51.2
   ],
   "text": "        self.path = path\n        self.conn = sqlite3.connect(path)\n        self._init_db()\n\n    def _init_db(self):\n        with self.conn:\n            self.conn.execute(\n                \"\"\"CREATE TABLE IF NOT EXISTS notes (\n                    id INTEGER PRIMARY KEY AUTOINCREMENT,\n                    title TEXT,\n                    content TEXT,\n                    created_at TEXT\n                )\"\"\"\n            )\n\n    def add_note(self, title, content, created_at):\n        with self.conn:\n            self.conn.execute(\n                \"INSERT INTO notes (title, content, created_at) VALUES (?, ?, ?)\","
  },
  "german": {
   "tok_s": [
-   29.7,
-   30.5
+   29.1,
+   29.9
   ],
   "text": " der Zeitraum, über den die Daten gemessen werden.\nWetter ist die momentane Witterung.\nKlima ist die Witterung über einen Zeitraum von mindestens 30 Jahren.\nDas Wetter ist das, was man gerade in der momentanen Zeit erlebt.\nDas Klima ist das, was man in der Regel in einem bestimmten Zeitraum (meistens ein Jahr) erwartet.\nDas Wetter ist das, was man in der Regel in einem bestimmten Zeitraum (meistens ein Jahr) erwartet.\nDas Wetter ist das, was man in der Regel in einem bestimmten Zeitraum (meistens ein Jahr) erwartet."
  },
  "list": {
   "tok_s": [
-   29.6,
-   30.9
+   28.8,
+   29.9
   ],
   "text": " The octopus's brain is the largest among all invertebrates, with a complex structure that includes a central brain and a smaller, secondary brain in each of its eight arms.\n2. Octopuses possess a rudimentary heart, which is composed of three chambers and is located beneath the brain.\n3. The octopus's blood is blue, a result of the copper-based protein hemocyanin that facilitates oxygen transport, unlike the iron-based hemoglobin in human blood.\n4. Octopuses have a unique reproductive strategy, laying between 300 and 400 eggs at a time, and the"
  }

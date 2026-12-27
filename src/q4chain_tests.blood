@@ -1,0 +1,555 @@
+namespace bcpp
+
+priv fn q4c_abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+priv fn q4c_assert_drafts_eq(
+    label: str,
+    got_d: [u32], got_p: [f32], got_clen: u32,
+    ref_d: [u32], ref_p: [f32], ref_clen: u32,
+) needs { std.test.Asserts } {
+    if got_d.len() != ref_d.len() {
+        std.test.fail_msg("$label: drafts.len got=${got_d.len()} want=${ref_d.len()}")
+    }
+    if got_p.len() != ref_p.len() {
+        std.test.fail_msg("$label: probs.len got=${got_p.len()} want=${ref_p.len()}")
+    }
+    if got_clen != ref_clen {
+        std.test.fail_msg("$label: mtp_cache_len got=$got_clen want=$ref_clen")
+    }
+    for i in 0u64..ref_d.len() {
+        if got_d[i] != ref_d[i] {
+            std.test.fail_msg("$label: draft[$i] got=${got_d[i]} want=${ref_d[i]}")
+        }
+    }
+    for i in 0u64..ref_p.len() {
+        let diff = q4c_abs_f32(got_p[i] - ref_p[i])
+        if !(diff < 0.00002f32) {
+            std.test.fail_msg("$label: prob[$i] got=${got_p[i]} want=${ref_p[i]} diff=$diff")
+        }
+    }
+}
+
+test "q4 chain: exact parity of guesses, probs, and mtp_cache for 1..4 guesses vs sequential CPU embed" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-chain-parity")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        let res = try {
+            let gr = Q4Graph.open(g, m, 64u32)?
+            let run_res = try {
+                let prompt: Vec<u32> = [3u32, 11, 5, 19, 2, 31, 40, 12]
+
+                // Check 1, 2, 3, and 4 guesses (m = 1 pending token) for both mtp_draft and mtp_draft_adaptive.
+                for k in 1u32..5u32 {
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                    let (ref_d, ref_p, ref_c) = gr.mtp_draft_cpu_ref(k, 0.0f32, 0.0f32, false, true)?
+                    assert ref_d.len() == k.to_u64()
+
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                    let (got_d, got_p, _) = gr.mtp_draft(k, 0.0f32, true)?
+                    q4c_assert_drafts_eq("mtp_draft k=$k", got_d, got_p, gr.mtp_cache_len(), ref_d, ref_p, ref_c)
+
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                    let (ad_d, ad_p, _) = gr.mtp_draft_adaptive(k, [0.0f32; 4], [0.0f32; 4], true)?
+                    q4c_assert_drafts_eq("mtp_draft_adaptive k=$k", ad_d, ad_p, gr.mtp_cache_len(), ref_d, ref_p, ref_c)
+                }
+
+                // Check m = 3 pending tokens (after 2 plain sync steps) for k = 1..4 guesses.
+                for k in 1u32..5u32 {
+                    let (_, _, t0) = gr.prefill_prompt_mtp(prompt, true)?
+                    let t1 = gr.step_plain_sync_mtp(t0, true)?
+                    let _ = gr.step_plain_sync_mtp(t1, true)?
+                    assert gr.mtp_pending_len() == 3u32
+                    let (ref_d, ref_p, ref_c) = gr.mtp_draft_cpu_ref(k, 0.0f32, 0.0f32, false, true)?
+
+                    let (_, _, s0) = gr.prefill_prompt_mtp(prompt, true)?
+                    let s1 = gr.step_plain_sync_mtp(s0, true)?
+                    let _ = gr.step_plain_sync_mtp(s1, true)?
+                    let (got_d, got_p, _) = gr.mtp_draft(k, 0.0f32, true)?
+                    q4c_assert_drafts_eq("mtp_draft m=3 k=$k", got_d, got_p, gr.mtp_cache_len(), ref_d, ref_p, ref_c)
+
+                    let (_, _, a0) = gr.prefill_prompt_mtp(prompt, true)?
+                    let a1 = gr.step_plain_sync_mtp(a0, true)?
+                    let _ = gr.step_plain_sync_mtp(a1, true)?
+                    let (ad_d, ad_p, _) = gr.mtp_draft_adaptive(k, [0.0f32; 4], [0.0f32; 4], true)?
+                    q4c_assert_drafts_eq("mtp_draft_adaptive m=3 k=$k", ad_d, ad_p, gr.mtp_cache_len(), ref_d, ref_p, ref_c)
+                }
+            }
+            gr.release()
+            run_res?
+        }
+        m.release()
+        res?
+    }
+}
+
+test "q4 chain: stop at every position (0..3) via cont_thresh and keep_thresh with exact mtp_cache length" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-chain-stops")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        let res = try {
+            let gr = Q4Graph.open(g, m, 64u32)?
+            let run_res = try {
+                let prompt: Vec<u32> = [3u32, 11, 5, 19, 2, 31, 40, 12]
+                let c_after_0 = prompt.len().to_u32()
+
+                // Collect full 4-guess cumulative probabilities: cum[0] > cum[1] > cum[2] > cum[3] > 0.
+                let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                let (full_d, full_p, _) = gr.mtp_draft_cpu_ref(4u32, 0.0f32, 0.0f32, false, true)?
+                assert full_d.len() == 4u64
+                let cum: Vec<f32> = []
+                let acc = 1.0f32
+                for i in 0u64..4u64 {
+                    acc = acc * full_p[i]
+                    cum.push(acc)
+                }
+                assert cum[0] > cum[1] && cum[1] > cum[2] && cum[2] > cum[3] && cum[3] > 0.0f32
+
+                // 1. Abort at pos 0 via keep_thresh > cum[0]: both with cont_thresh <= 0.50 and cont_thresh > 0.50!
+                let hi_keep = cum[0] * 1.1f32
+                let cont_cases: [f32; 2] = [hi_keep, 0.95f32]
+                for ci in 0u64..2u64 {
+                    let ct = cont_cases[ci]
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                    let (ref_d, ref_p, ref_c) = gr.mtp_draft_cpu_ref(4u32, ct, hi_keep, true, true)?
+                    assert ref_d.is_empty() && ref_p.len() == 1u64 && ref_c == c_after_0
+
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                    let (got_d, got_p, _) = gr.mtp_draft_adaptive(4u32, [ct; 4], [hi_keep; 4], true)?
+                    q4c_assert_drafts_eq("abort pos0 ci=$ci", got_d, got_p, gr.mtp_cache_len(), ref_d, ref_p, ref_c)
+                }
+
+                // 2. Stop after position pos in {0, 1, 2} via cont_thresh in (cum[pos+1], cum[pos]) and keep_thresh = 0.
+                //    Also test mtp_draft(4, mid, true) stopping at each position!
+                for pos in 0u64..3u64 {
+                    let mid = (cum[pos] + cum[pos + 1u64]) * 0.5f32
+                    // Stop via cont_thresh > cum[pos] at pos == 0, or mid for pos == 0..2:
+                    // For pos == 0, we want cum[0] < cont_thresh -> use cum[0] * 1.1 (with keep_thresh = 0).
+                    let ct = if pos == 0u64 { cum[0] * 1.1f32 } else { (cum[pos - 1u64] + cum[pos]) * 0.5f32 }
+                    // First test stop AFTER pos (keeps pos+1 drafts):
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                    let (ref_d, ref_p, ref_c) = gr.mtp_draft_cpu_ref(4u32, ct, 0.0f32, true, true)?
+                    assert ref_d.len() == pos + 1u64
+                    assert ref_c == c_after_0 + pos.to_u32()
+
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                    let (got_d, got_p, _) = gr.mtp_draft_adaptive(4u32, [ct; 4], [0.0f32; 4], true)?
+                    q4c_assert_drafts_eq("adaptive cont stop pos=$pos", got_d, got_p, gr.mtp_cache_len(), ref_d, ref_p, ref_c)
+
+                    // Same stop in non-adaptive mtp_draft:
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                    let (ref_nd, ref_np, ref_nc) = gr.mtp_draft_cpu_ref(4u32, ct, 0.0f32, false, true)?
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                    let (got_nd, got_np, _) = gr.mtp_draft(4u32, ct, true)?
+                    q4c_assert_drafts_eq("mtp_draft cont stop pos=$pos", got_nd, got_np, gr.mtp_cache_len(), ref_nd, ref_np, ref_nc)
+
+                    // Now test keep_thresh dropping guess `pos + 1` (keeps `pos + 1` drafts, drops guess `pos + 1` AND truncates cache!):
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                    let (ref_kd, ref_kp, ref_kc) = gr.mtp_draft_cpu_ref(4u32, 0.0f32, mid, true, true)?
+                    assert ref_kd.len() == pos + 1u64
+                    assert ref_kc == c_after_0 + pos.to_u32()
+
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                    let (got_kd, got_kp, _) = gr.mtp_draft_adaptive(4u32, [0.0f32; 4], [mid; 4], true)?
+                    q4c_assert_drafts_eq("adaptive keep drop at pos=${pos + 1}", got_kd, got_kp, gr.mtp_cache_len(), ref_kd, ref_kp, ref_kc)
+                }
+
+                // 3. Stop at position 3 (full 4 guesses kept, threshold below cum[3]).
+                let lo = cum[3] * 0.5f32
+                let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                let (ref_d3, ref_p3, ref_c3) = gr.mtp_draft_cpu_ref(4u32, lo, lo, true, true)?
+                assert ref_d3.len() == 4u64 && ref_c3 == c_after_0 + 3u32
+                let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                let (got_d3, got_p3, _) = gr.mtp_draft_adaptive(4u32, [lo; 4], [lo; 4], true)?
+                q4c_assert_drafts_eq("adaptive keep all 4", got_d3, got_p3, gr.mtp_cache_len(), ref_d3, ref_p3, ref_c3)
+            }
+            gr.release()
+            run_res?
+        }
+        m.release()
+        res?
+    }
+}
+
+test "q4 chain: stop token (EOG) as a guess at every position (ignore_eos false and true)" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-chain-eos")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        let res = try {
+            let gr = Q4Graph.open(g, m, 64u32)?
+            let run_res = try {
+                let prompt: Vec<u32> = [3u32, 11, 5, 19, 2, 31, 40, 12]
+                let c_after_0 = prompt.len().to_u32()
+
+                // First get the natural 4 guesses with no EOG.
+                gr.set_eog([63u32])?
+                let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                let (nat_d, _, _) = gr.mtp_draft_cpu_ref(4u32, 0.0f32, 0.0f32, false, true)?
+                assert nat_d.len() == 4u64
+
+                // Mark each drafted position 0..3 in turn as an EOG token.
+                for pos in 0u64..4u64 {
+                    let eog_tok = nat_d[pos]
+                    gr.set_eog([eog_tok])?
+
+                    // A. ignore_eos = false: must stop immediately at `pos` with exact mtp_cache_len.
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, false)?
+                    let (ref_f_d, ref_f_p, ref_f_c) = gr.mtp_draft_cpu_ref(4u32, 0.0f32, 0.0f32, false, false)?
+                    assert ref_f_d.len() <= pos + 1u64
+
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, false)?
+                    let (got_f_d, got_f_p, _) = gr.mtp_draft(4u32, 0.0f32, false)?
+                    q4c_assert_drafts_eq("eog !ignore mtp_draft pos=$pos", got_f_d, got_f_p, gr.mtp_cache_len(), ref_f_d, ref_f_p, ref_f_c)
+
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, false)?
+                    let (got_af_d, got_af_p, _) = gr.mtp_draft_adaptive(4u32, [0.0f32; 4], [0.0f32; 4], false)?
+                    q4c_assert_drafts_eq("eog !ignore adaptive pos=$pos", got_af_d, got_af_p, gr.mtp_cache_len(), ref_f_d, ref_f_p, ref_f_c)
+
+                    // B. ignore_eos = true: must replace EOG at `pos` with best_non_eog and continue matching reference!
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                    let (ref_t_d, ref_t_p, ref_t_c) = gr.mtp_draft_cpu_ref(4u32, 0.0f32, 0.0f32, false, true)?
+                    assert ref_t_d.len() == 4u64
+                    assert ref_t_d[pos] != eog_tok
+                    assert ref_t_c == c_after_0 + 3u32
+
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                    let (got_t_d, got_t_p, _) = gr.mtp_draft(4u32, 0.0f32, true)?
+                    q4c_assert_drafts_eq("eog ignore mtp_draft pos=$pos", got_t_d, got_t_p, gr.mtp_cache_len(), ref_t_d, ref_t_p, ref_t_c)
+
+                    let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                    let (got_at_d, got_at_p, _) = gr.mtp_draft_adaptive(4u32, [0.0f32; 4], [0.0f32; 4], true)?
+                    q4c_assert_drafts_eq("eog ignore adaptive pos=$pos", got_at_d, got_at_p, gr.mtp_cache_len(), ref_t_d, ref_t_p, ref_t_c)
+                }
+            }
+            gr.release()
+            run_res?
+        }
+        m.release()
+        res?
+    }
+}
+
+test "q4 chain: end of context clamping at remaining 0, 1, 2, 3, and 4 slots" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-chain-eoc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        let res = try {
+            let ctx = 16u32
+            let gr = Q4Graph.open(g, m, ctx)?
+            let run_res = try {
+                let full_prompt: Vec<u32> = [3u32, 11, 5, 19, 2, 31, 40, 12, 9, 15, 4, 22, 8, 17, 6]
+                for avail in 0u32..5u32 {
+                    let plen = (ctx - 1u32 - avail).to_u64()
+                    let sub_prompt: Vec<u32> = []
+                    for i in 0u64..plen { sub_prompt.push(full_prompt[i]) }
+
+                    let (_, _, _) = gr.prefill_prompt_mtp(sub_prompt, true)?
+                    let (ref_d, ref_p, ref_c) = gr.mtp_draft_cpu_ref(4u32, 0.0f32, 0.0f32, false, true)?
+                    assert ref_d.len() == avail.to_u64()
+
+                    let (_, _, _) = gr.prefill_prompt_mtp(sub_prompt, true)?
+                    let (got_d, got_p, _) = gr.mtp_draft(4u32, 0.0f32, true)?
+                    q4c_assert_drafts_eq("eoc mtp_draft avail=$avail", got_d, got_p, gr.mtp_cache_len(), ref_d, ref_p, ref_c)
+                    assert gr.mtp_cache_len() <= ctx
+
+                    let (_, _, t0) = gr.prefill_prompt_mtp(sub_prompt, true)?
+                    let (ad_d, ad_p, _) = gr.mtp_draft_adaptive(4u32, [0.0f32; 4], [0.0f32; 4], true)?
+                    q4c_assert_drafts_eq("eoc adaptive avail=$avail", ad_d, ad_p, gr.mtp_cache_len(), ref_d, ref_p, ref_c)
+                    assert gr.mtp_cache_len() <= ctx
+
+                    // Verify batch `[t0, ...ad_d]` fits inside ctx_len without error!
+                    let batch: Vec<u32> = [t0]
+                    for d in ad_d { batch.push(d) }
+                    let vr = gr.forward_verify(batch, true)?
+                    assert !vr.tokens.is_empty()
+                    assert gr.pos <= ctx
+                }
+            }
+            gr.release()
+            run_res?
+        }
+        m.release()
+        res?
+    }
+}
+
+test "q4 chain: state integrity after thrown-away guesses (aborted probe, partial drop, and subsequent rounds)" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-chain-state")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        let res = try {
+            let gr = Q4Graph.open(g, m, 64u32)?
+            let run_res = try {
+                let prompt: Vec<u32> = [3u32, 11, 5, 19, 2, 31, 40, 12]
+
+                // 1. Plain decode reference (16 generated tokens)
+                let (_, _, p_am0) = gr.prefill_prompt(prompt)?
+                let p_cur = if gr.is_eog(p_am0) { gr.best_non_eog_at(0u64)? } else { p_am0 }
+                let plain: Vec<u32> = [p_cur]
+                while plain.len() < 16u64 {
+                    p_cur = gr.step_ex(p_cur, true)?
+                    plain.push(p_cur)
+                }
+
+                // 2. Deliberately throw away guesses in multiple patterns, checking exact mtp_cache + token parity!
+                let (_, _, s0) = gr.prefill_prompt_mtp(prompt, true)?
+                let emitted: Vec<u32> = [s0]
+                let cur = s0
+
+                // Step A: Force aborted probe at pos 0 (pre-submitted step 1 thrown away -> cache truncated to prompt.len()).
+                let (d_abort, p_abort, _) = gr.mtp_draft_adaptive(4u32, [0.40f32; 4], [1.10f32; 4], true)?
+                assert d_abort.is_empty() && p_abort.len() == 1u64
+                assert gr.mtp_cache_len() == prompt.len().to_u32()
+                cur = gr.step_plain_sync_mtp(cur, true)?
+                emitted.push(cur)
+                assert gr.mtp_cache_len() + gr.mtp_pending_len() == gr.pos
+
+                // Step B: Force aborted probe WITHOUT pre-submit (`cont_thresh > 0.50`).
+                let (d_abort2, p_abort2, _) = gr.mtp_draft_adaptive(4u32, [0.95f32; 4], [1.10f32; 4], true)?
+                assert d_abort2.is_empty() && p_abort2.len() == 1u64
+                assert gr.mtp_cache_len() == gr.pos
+                cur = gr.step_plain_sync_mtp(cur, true)?
+                emitted.push(cur)
+                assert gr.mtp_cache_len() + gr.mtp_pending_len() == gr.pos
+
+                // Step C: Measure prob at this step, then force a drop of guess 2 via keep_thresh, verify kept prefix.
+                let pos_before_c = gr.pos
+                let (d_probe, p_probe, _) = gr.mtp_draft_adaptive(4u32, [0.0f32; 4], [0.0f32; 4], true)?
+                assert d_probe.len() == 4u64
+                // Verify using only first 2 drafts (simulating a dropped tail), then continue with full drafting!
+                let batch_c: Vec<u32> = [cur, d_probe[0], d_probe[1]]
+                let vr_c = gr.forward_verify(batch_c, true)?
+                for t in vr_c.tokens { emitted.push(t) }
+                cur = vr_c.tokens[vr_c.tokens.len() - 1u64]
+                assert gr.mtp_cache_len() == pos_before_c
+                assert gr.mtp_cache_len() + gr.mtp_pending_len() == gr.pos
+
+                // Step D: Force keep_thresh drop at guess 1 (keep d0, drop d1 and pre-submitted d2), then verify!
+                let (d_drop1, p_drop1, _) = gr.mtp_draft_adaptive(4u32, [0.0f32; 4], [p_probe[0] * 0.99f32; 4], true)?
+                let _ = p_drop1
+                assert gr.mtp_cache_len() == gr.pos + (if d_drop1.is_empty() { 0u32 } else { d_drop1.len().to_u32() - 1u32 })
+                if d_drop1.is_empty() {
+                    cur = gr.step_plain_sync_mtp(cur, true)?
+                    emitted.push(cur)
+                } else {
+                    let batch_d: Vec<u32> = [cur]
+                    for d in d_drop1 { batch_d.push(d) }
+                    let vr_d = gr.forward_verify(batch_d, true)?
+                    for t in vr_d.tokens { emitted.push(t) }
+                    cur = vr_d.tokens[vr_d.tokens.len() - 1u64]
+                }
+                assert gr.mtp_cache_len() + gr.mtp_pending_len() == gr.pos
+
+                // Step E: Finish remaining tokens up to 16 with full 4-guess drafting.
+                while emitted.len() < 16u64 {
+                    let rem = (16u64 - emitted.len()).to_u32()
+                    let k = if rem > 1u32 { if rem - 1u32 < 4u32 { rem - 1u32 } else { 4u32 } } else { 0u32 }
+                    if k == 0u32 {
+                        cur = gr.step_plain_sync_mtp(cur, true)?
+                        emitted.push(cur)
+                    } else {
+                        let (ds, _, _) = gr.mtp_draft_adaptive(k, [0.0f32; 4], [0.0f32; 4], true)?
+                        let b: Vec<u32> = [cur]
+                        for d in ds { b.push(d) }
+                        let vr = gr.forward_verify(b, true)?
+                        for t in vr.tokens {
+                            if emitted.len() < 16u64 { emitted.push(t) }
+                        }
+                        cur = vr.tokens[vr.tokens.len() - 1u64]
+                    }
+                    assert gr.mtp_cache_len() + gr.mtp_pending_len() == gr.pos
+                }
+
+                assert emitted.len() == plain.len()
+                for i in 0u64..plain.len() {
+                    if emitted[i] != plain[i] {
+                        std.test.fail_msg("post-drop parity[$i]: got=${emitted[i]} want=${plain[i]}")
+                    }
+                }
+            }
+            gr.release()
+            run_res?
+        }
+        m.release()
+        res?
+    }
+}
+
+test "q4 chain: out-of-prefix token_embd fallback and q4_mtp_output_q4_K kernel parity" {
+    provide { GpuSys, std.sys.Host } {
+        // Part A: Out-of-prefix token_embd fallback (mapped_rows < token_id triggers GPU reason=5 + CPU tail).
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-chain-prefix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        let res = try {
+            let gr = Q4Graph.open(g, m, 64u32)?
+            let run_res = try {
+                let prompt: Vec<u32> = [3u32, 11, 5, 19, 2, 31, 40, 12]
+                let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                let (ref_d, ref_p, _) = gr.mtp_draft(4u32, 0.0f32, true)?
+                let ref_c = gr.mtp_cache_len()
+                assert ref_d.len() == 4u64
+
+                // Lower cached mapped_rows to 1u32 so tokens >= 1 exercise the CPU fallback path!
+                gr.mtp_set_emb_map_limit(1u32)?
+
+                let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                let (fb_d, fb_p, _) = gr.mtp_draft(4u32, 0.0f32, true)?
+                q4c_assert_drafts_eq("out-of-prefix mtp_draft", fb_d, fb_p, gr.mtp_cache_len(), ref_d, ref_p, ref_c)
+
+                let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                let (fba_d, fba_p, _) = gr.mtp_draft_adaptive(4u32, [0.0f32; 4], [0.0f32; 4], true)?
+                q4c_assert_drafts_eq("out-of-prefix mtp_draft_adaptive", fba_d, fba_p, gr.mtp_cache_len(), ref_d, ref_p, ref_c)
+            }
+            gr.release()
+            run_res?
+        }
+        m.release()
+        res?
+
+        // Part B: q4_mtp_output_q4_K numerical parity vs q4_mm_r1_q4_K + stopped=1 early-out check
+        // (uses real Qwen4 n_in = 2048 [8 super-blocks] and non-multiple-of-8 n_out = 37).
+        let n_in = 2048u32
+        let n_out = 37u32 // non-multiple of 8 to cover edge tail rows
+        let row_bytes = (n_in / 256u32) * 144u32
+        let w_bytes = n_out.to_u64() * row_bytes.to_u64()
+        let seed: u64 = 0xCAFE_BABE_1234_5678u64
+
+        let w_raw: Vec<u8> = Vec.with_capacity<u8>(w_bytes)
+        for _row in 0u32..n_out {
+            for _sb in 0u32..(n_in / 256u32) {
+                // d = 0.0625 (f16 0x2C00), dmin = 0.03125 (f16 0x2800)
+                w_raw.push(0x00u8); w_raw.push(0x2Cu8)
+                w_raw.push(0x00u8); w_raw.push(0x28u8)
+                for _sc in 0u32..12u32 { w_raw.push((q4m_next_u64(mut seed) & 0xFFu64).to_u8()) }
+                for _qs in 0u32..128u32 { w_raw.push((q4m_next_u64(mut seed) & 0xFFu64).to_u8()) }
+            }
+        }
+        let x_raw: Vec<u8> = Vec.with_capacity<u8>(n_in.to_u64() * 4u64)
+        for _i in 0u32..n_in { x_raw.push_u32_le(q4m_rand_f32(mut seed, 1.0f32).to_bits()) }
+
+        let b_w = g.buffer(w_bytes)?
+        let b_x = g.buffer(n_in.to_u64() * 4u64)?
+        let b_y_ref = g.buffer(n_out.to_u64() * 4u64)?
+        let b_y_got = g.buffer(n_out.to_u64() * 4u64)?
+        let b_st = g.buffer(64u64)?
+        let r_kern = try {
+            b_w.write(0, w_raw)?
+            b_x.write(0, x_raw)?
+            let st0: [u8; 64] = [0u8; 64]
+            b_st.write(0, st0)?
+
+            let empty_c: [u32; 1] = [0u32]
+            let p_ref = g.pipeline("q4_mm_r1_q4_K", empty_c)?
+            let p_got = g.pipeline("q4_mtp_output_q4_K", empty_c)?
+
+            let e = g.begin()?
+            e.pipe(p_ref)?
+            e.buf(0, b_w, 0)?
+            e.buf(1, b_x, 0)?
+            e.buf(2, b_y_ref, 0)?
+            e.params(3, [n_in, n_out, 1u32, row_bytes])?
+            e.dispatch([(n_out + 7u32) / 8u32, 1u32, 1u32], [128u32, 1u32, 1u32])?
+            e.pipe(p_got)?
+            e.buf(0, b_w, 0)?
+            e.buf(1, b_x, 0)?
+            e.buf(2, b_y_got, 0)?
+            e.buf(3, b_st, 0)?
+            e.params(4, [n_in, n_out, row_bytes, 1u32])?
+            e.dispatch([(n_out + 7u32) / 8u32, 1u32, 1u32], [128u32, 1u32, 1u32])?
+            e.submit()?
+            let _ = e.wait()?
+
+            let y_ref_b: Vec<u8> = Vec.filled(n_out.to_u64() * 4u64, 0u8)
+            let y_got_b: Vec<u8> = Vec.filled(n_out.to_u64() * 4u64, 0u8)
+            b_y_ref.read(0, mut y_ref_b)?
+            b_y_got.read(0, mut y_got_b)?
+            for i in 0u64..n_out.to_u64() {
+                let vr = f32.from_bits(std.bytes.load_u32_le(y_ref_b, i * 4u64))
+                let vg = f32.from_bits(std.bytes.load_u32_le(y_got_b, i * 4u64))
+                let diff = q4c_abs_f32(vr - vg)
+                let scale = if q4c_abs_f32(vr) > 1.0f32 { q4c_abs_f32(vr) } else { 1.0f32 }
+                if !(diff <= 0.00001f32 * scale) {
+                    std.test.fail_msg("q4_mtp_output_q4_K row $i: got=$vg want=$vr diff=$diff")
+                }
+            }
+
+            // Verify check_stop = 1 & stopped = 1 leaves output buffer completely untouched.
+            let sentinel: Vec<u8> = Vec.with_capacity<u8>(n_out.to_u64() * 4u64)
+            for _ in 0u32..n_out { sentinel.push_u32_le((-123.5f32).to_bits()) }
+            b_y_got.write(0, sentinel)?
+            let st1: [u8; 64] = [0u8; 64]
+            st1[0] = 1u8 // stopped = 1
+            b_st.write(0, st1)?
+
+            let e2 = g.begin()?
+            e2.pipe(p_got)?
+            e2.buf(0, b_w, 0)?
+            e2.buf(1, b_x, 0)?
+            e2.buf(2, b_y_got, 0)?
+            e2.buf(3, b_st, 0)?
+            e2.params(4, [n_in, n_out, row_bytes, 1u32])?
+            e2.dispatch([(n_out + 7u32) / 8u32, 1u32, 1u32], [128u32, 1u32, 1u32])?
+            e2.submit()?
+            let _ = e2.wait()?
+
+            b_y_got.read(0, mut y_got_b)?
+            for i in 0u64..n_out.to_u64() {
+                let vg = f32.from_bits(std.bytes.load_u32_le(y_got_b, i * 4u64))
+                if vg != -123.5f32 {
+                    std.test.fail_msg("q4_mtp_output_q4_K early-out row $i overwritten: got=$vg")
+                }
+            }
+        }
+        b_w.release(); b_x.release(); b_y_ref.release(); b_y_got.release(); b_st.release()
+        r_kern?
+    }
+}

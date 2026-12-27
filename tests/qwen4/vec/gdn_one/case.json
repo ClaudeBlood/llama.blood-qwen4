@@ -1,0 +1,155 @@
+{
+ "rows": 1,
+ "k_heads": 4,
+ "v_heads": 8,
+ "head_dim": 128,
+ "conv_kernel": 4,
+ "eps": 1e-06,
+ "layout": "qkv channels: q then k then v; conv[c][j] multiplies history oldest first; state[v_head][value row][key col]; value head h uses key head h % k_heads",
+ "l2": "x / sqrt(sum(x*x) + eps)",
+ "files": {
+  "conv_state_in": {
+   "file": "conv_state_in.f32",
+   "shape": [
+    3,
+    2048
+   ]
+  },
+  "state_in": {
+   "file": "state_in.f32",
+   "shape": [
+    8,
+    128,
+    128
+   ]
+  },
+  "conv": {
+   "file": "conv.f32",
+   "shape": [
+    2048,
+    4
+   ]
+  },
+  "dt": {
+   "file": "dt.f32",
+   "shape": [
+    8
+   ]
+  },
+  "a": {
+   "file": "a.f32",
+   "shape": [
+    8
+   ]
+  },
+  "norm": {
+   "file": "norm.f32",
+   "shape": [
+    128
+   ]
+  },
+  "qkv": {
+   "file": "qkv.f32",
+   "shape": [
+    1,
+    2048
+   ]
+  },
+  "z": {
+   "file": "z.f32",
+   "shape": [
+    1,
+    1024
+   ]
+  },
+  "beta": {
+   "file": "beta.f32",
+   "shape": [
+    1,
+    8
+   ]
+  },
+  "alpha": {
+   "file": "alpha.f32",
+   "shape": [
+    1,
+    8
+   ]
+  },
+  "conv_out": {
+   "file": "conv_out.f32",
+   "shape": [
+    1,
+    2048
+   ]
+  },
+  "q": {
+   "file": "q.f32",
+   "shape": [
+    1,
+    4,
+    128
+   ]
+  },
+  "k": {
+   "file": "k.f32",
+   "shape": [
+    1,
+    4,
+    128
+   ]
+  },
+  "v": {
+   "file": "v.f32",
+   "shape": [
+    1,
+    8,
+    128
+   ]
+  },
+  "beta_sig": {
+   "file": "beta_sig.f32",
+   "shape": [
+    1,
+    8
+   ]
+  },
+  "gate": {
+   "file": "gate.f32",
+   "shape": [
+    1,
+    8
+   ]
+  },
+  "y": {
+   "file": "y.f32",
+   "shape": [
+    1,
+    8,
+    128
+   ]
+  },
+  "out": {
+   "file": "out.f32",
+   "shape": [
+    1,
+    1024
+   ]
+  },
+  "conv_state_out": {
+   "file": "conv_state_out.f32",
+   "shape": [
+    3,
+    2048
+   ]
+  },
+  "state_out": {
+   "file": "state_out.f32",
+   "shape": [
+    8,
+    128,
+    128
+   ]
+  }
+ }
+}

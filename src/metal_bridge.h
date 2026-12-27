@@ -17,6 +17,7 @@ int32_t  bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t
                          const uint32_t *consts, size_t n_consts, uint64_t *out_pipe);
 uint64_t bc_pipeline_info(uint64_t pipe, uint32_t what); // 0 max threads per group, 1 simd width, 2 static threadgroup bytes
 int32_t  bc_residency_new(uint64_t dev, uint64_t queue, const uint64_t *bufs, size_t n, uint64_t *out_set);
+void     bc_residency_drop(uint64_t queue, uint64_t set);
 int32_t  bc_cb_begin(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc); // concurrent compute encoder
 int32_t  bc_enc_pipeline(uint64_t enc, uint64_t pipe);
 int32_t  bc_enc_buffer(uint64_t enc, uint32_t index, uint64_t buf, uint64_t off);

@@ -1,0 +1,37 @@
+{
+ "ggml_type": 29,
+ "n_in": 512,
+ "n_out": 64,
+ "rows": 5,
+ "row_bytes": 112,
+ "files": {
+  "w": {
+   "file": "w.bin",
+   "shape": [
+    64,
+    112
+   ]
+  },
+  "w_dequant_first_rows": {
+   "file": "w_dequant_first_rows.f32",
+   "shape": [
+    2,
+    512
+   ]
+  },
+  "x": {
+   "file": "x.f32",
+   "shape": [
+    5,
+    512
+   ]
+  },
+  "y": {
+   "file": "y.f32",
+   "shape": [
+    5,
+    64
+   ]
+  }
+ }
+}

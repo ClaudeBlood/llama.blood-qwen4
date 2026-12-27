@@ -1,0 +1,480 @@
+/// Encoders, cache, and scratch state for Qwen4 gated sparse attention (`q4_attn.metal`).
+namespace bcpp
+
+/// Configuration for one Qwen4 attention layer.
+@derive(Copy)
+pub struct Q4AttnConfig {
+    pub heads: u32
+    pub kv_heads: u32
+    pub head_dim: u32
+    pub rope_dim: u32
+    pub rope_base: f32
+    pub eps: f32
+    pub index_heads: u32
+    pub index_dim: u32
+    pub block: u32
+    pub budget: u32
+}
+
+/// Validates every dimension and parameter before any buffer allocation or kernel dispatch.
+pub fn Q4AttnConfig.validate(c: Q4AttnConfig) fails { GpuError } {
+    if c.heads == 0 || c.kv_heads == 0 {
+        fail GpuError { message: "q4_attn: heads and kv_heads must be non-zero" }
+    }
+    if c.heads % c.kv_heads != 0 {
+        fail GpuError { message: "q4_attn: heads (${c.heads}) must be a multiple of kv_heads (${c.kv_heads})" }
+    }
+    if c.head_dim != 256 {
+        fail GpuError { message: "q4_attn: unsupported head_dim ${c.head_dim}, expected 256" }
+    }
+    if c.rope_dim == 0 || c.rope_dim % 2 != 0 || c.rope_dim > c.head_dim || c.rope_dim > c.index_dim {
+        fail GpuError { message: "q4_attn: invalid rope_dim ${c.rope_dim}" }
+    }
+    if c.rope_base <= 0.0f32 {
+        fail GpuError { message: "q4_attn: rope_base must be positive" }
+    }
+    if c.eps < 0.0f32 {
+        fail GpuError { message: "q4_attn: eps must be non-negative" }
+    }
+    if c.index_heads == 0 {
+        fail GpuError { message: "q4_attn: index_heads must be non-zero" }
+    }
+    if c.index_dim == 0 || c.index_dim % 32 != 0 || c.index_dim > 256 {
+        fail GpuError { message: "q4_attn: unsupported index_dim ${c.index_dim}, expected multiple of 32 up to 256" }
+    }
+    if c.block != 4 {
+        fail GpuError { message: "q4_attn: unsupported block size ${c.block}, expected 4" }
+    }
+    if c.budget == 0 || c.budget % c.block != 0 {
+        fail GpuError { message: "q4_attn: budget (${c.budget}) must be a positive multiple of block (${c.block})" }
+    }
+}
+
+/// Max split-KV partitions for decode attention.
+pub const Q4_MAX_PARTS: u32 = 32
+
+/// Compiled pipelines for Qwen4 attention.
+@derive(Copy)
+pub struct Q4AttnPipes {
+    priv norm_rope: Pipe
+    priv prep_kv: Pipe
+    priv idx_k_store: Pipe
+    priv idx_k_pool: Pipe
+    priv idx_score_vec: Pipe
+    priv idx_score_mat: Pipe
+    priv topk: Pipe
+    priv attn_dec_dense: Pipe
+    priv attn_dec_sparse: Pipe
+    priv attn_vec_sparse_dir: Pipe
+    priv attn_merge: Pipe
+    priv attn_dense_prefill: Pipe
+}
+
+pub fn Q4AttnPipes.open(g: Gpu, c: Q4AttnConfig) -> Q4AttnPipes needs { GpuSys } fails { GpuError } {
+    c.validate()?
+    let consts = [1u32, c.heads, c.kv_heads, c.head_dim, 256u32]
+    let r = c.heads / c.kv_heads
+    let tag = if r % 8 == 0 { "f8" } else { "gen" }
+    Q4AttnPipes {
+        norm_rope: g.pipeline("q4_norm_rope", consts)?,
+        prep_kv: g.pipeline("q4_prep_kv", consts)?,
+        idx_k_store: g.pipeline("q4_idx_k_store", consts)?,
+        idx_k_pool: g.pipeline("q4_idx_k_pool", consts)?,
+        idx_score_vec: g.pipeline("q4_idx_score_vec", consts)?,
+        idx_score_mat: g.pipeline("q4_idx_score_mat", consts)?,
+        topk: g.pipeline("q4_topk", consts)?,
+        attn_dec_dense: g.pipeline("q4_attn_dec_sg1_dense", consts)?,
+        attn_dec_sparse: g.pipeline("q4_attn_dec_sg1_sparse", consts)?,
+        attn_vec_sparse_dir: g.pipeline("q4_attn_vec_${tag}_sparse_dir", consts)?,
+        attn_merge: g.pipeline("q4_attn_merge", consts)?,
+        attn_dense_prefill: g.pipeline("q4_attn_dense_prefill", consts)?,
+    }
+}
+
+/// Per-layer KV and indexer caches for a single conversation.
+/// Layouts:
+/// - `k_cache`, `v_cache`: f16 `[kv_heads][cap][head_dim]`
+/// - `idx_k_raw`: f32 `[cap][index_dim]`
+/// - `idx_k_pooled`: f32 `[cap / block][index_dim]`
+@derive(Copy)
+pub struct Q4AttnCache {
+    pub cap: u32
+    pub len: u32
+    pub k_cache: Buf
+    pub v_cache: Buf
+    pub idx_k_raw: Buf
+    pub idx_k_pooled: Buf
+}
+
+pub fn Q4AttnCache.alloc(g: Gpu, c: Q4AttnConfig, cap: u32) -> Q4AttnCache needs { GpuSys } fails { GpuError } {
+    c.validate()?
+    if cap == 0 { fail GpuError { message: "q4_attn: cache cap must be non-zero" } }
+    let kv_elems = c.kv_heads.to_u64() * cap.to_u64() * c.head_dim.to_u64()
+    if kv_elems > 4_294_967_295u64 {
+        fail GpuError { message: "q4_attn: KV cache exceeds u32 element limit" }
+    }
+    let raw_bytes = cap.to_u64() * c.index_dim.to_u64() * 4
+    let pool_blocks = if cap / c.block > 0 { cap / c.block } else { 1u32 }
+    let pool_bytes = pool_blocks.to_u64() * c.index_dim.to_u64() * 4
+    Q4AttnCache {
+        cap: cap,
+        len: 0,
+        k_cache: g.buffer(kv_elems * 2)?,
+        v_cache: g.buffer(kv_elems * 2)?,
+        idx_k_raw: g.buffer(raw_bytes)?,
+        idx_k_pooled: g.buffer(pool_bytes)?,
+    }
+}
+
+/// Rolls back the last `n` tokens. Ignored cells are overwritten on future steps and incomplete blocks re-pooled.
+pub fn Q4AttnCache.rollback(mut cache: Q4AttnCache, n: u32) fails { GpuError } {
+    if n > cache.len {
+        fail GpuError { message: "q4_attn: rollback ${n} exceeds cache len ${cache.len}" }
+    }
+    cache.len = cache.len - n
+}
+
+pub fn Q4AttnCache.truncate(mut cache: Q4AttnCache, new_len: u32) fails { GpuError } {
+    if new_len > cache.len {
+        fail GpuError { message: "q4_attn: truncate ${new_len} exceeds cache len ${cache.len}" }
+    }
+    cache.len = new_len
+}
+
+pub fn Q4AttnCache.clear(mut cache: Q4AttnCache) {
+    cache.len = 0
+}
+
+pub fn Q4AttnCache.release(cache: Q4AttnCache) needs { GpuSys } {
+    cache.k_cache.release()
+    cache.v_cache.release()
+    cache.idx_k_raw.release()
+    cache.idx_k_pooled.release()
+}
+
+/// Reusable scratch buffers shared across Qwen4 attention layers.
+@derive(Copy)
+pub struct Q4AttnScratch {
+    pub max_rows: u32
+    pub max_cap: u32
+    pub score_stride: u32
+    pub inv_freq: Buf
+    pub q_ready: Buf
+    pub idx_q_ready: Buf
+    pub idx_scores: Buf
+    pub sel_blocks: Buf
+    pub part_o: Buf
+    pub part_ms: Buf
+}
+
+pub fn Q4AttnScratch.alloc(g: Gpu, c: Q4AttnConfig, max_rows: u32, max_cap: u32) -> Q4AttnScratch needs { GpuSys } fails { GpuError } {
+    c.validate()?
+    if max_rows == 0 || max_rows > 512 {
+        fail GpuError { message: "q4_attn: max_rows must be 1..512, got ${max_rows}" }
+    }
+    if max_cap == 0 {
+        fail GpuError { message: "q4_attn: max_cap must be non-zero" }
+    }
+    let half = c.rope_dim.to_u64() / 2
+    let inv: Vec<u8> = []
+    let ln_base = std.f64.ln(c.rope_base.to_f64())
+    for i in 0u64..half {
+        let step = (2 * i).to_f64() / c.rope_dim.to_f64()
+        let val = std.f64.exp(-step * ln_base)
+        inv.push_u32_le(val.to_f32().to_bits())
+    }
+    let inv_freq = g.buffer(half * 4)?
+    inv_freq.write(0, inv)?
+    let q_bytes = max_rows.to_u64() * c.heads.to_u64() * c.head_dim.to_u64() * 4
+    let iq_bytes = max_rows.to_u64() * c.index_heads.to_u64() * c.index_dim.to_u64() * 4
+    let max_pool = if max_cap / c.block > 0 { max_cap / c.block } else { 1u32 }
+    let scores_bytes = max_rows.to_u64() * max_pool.to_u64() * 4
+    let top_blocks = c.budget / c.block
+    let sel_bytes = max_rows.to_u64() * top_blocks.to_u64() * 4
+    let part_o_bytes = Q4_MAX_PARTS.to_u64() * c.heads.to_u64() * c.head_dim.to_u64() * 4
+    let part_ms_bytes = Q4_MAX_PARTS.to_u64() * c.heads.to_u64() * 8
+    Q4AttnScratch {
+        max_rows: max_rows,
+        max_cap: max_cap,
+        score_stride: max_pool,
+        inv_freq: inv_freq,
+        q_ready: g.buffer(q_bytes)?,
+        idx_q_ready: g.buffer(iq_bytes)?,
+        idx_scores: g.buffer(scores_bytes)?,
+        sel_blocks: g.buffer(sel_bytes)?,
+        part_o: g.buffer(part_o_bytes)?,
+        part_ms: g.buffer(part_ms_bytes)?,
+    }
+}
+
+pub fn Q4AttnScratch.release(s: Q4AttnScratch) needs { GpuSys } {
+    s.inv_freq.release()
+    s.q_ready.release()
+    s.idx_q_ready.release()
+    s.idx_scores.release()
+    s.sel_blocks.release()
+    s.part_o.release()
+    s.part_ms.release()
+}
+
+@derive(Copy)
+pub struct Q4AttnInputs {
+    pub q_full: At
+    pub k: At
+    pub v: At
+    pub index_q: At
+    pub index_k: At
+}
+
+@derive(Copy)
+pub struct Q4AttnWeights {
+    pub q_norm: At
+    pub k_norm: At
+    pub index_q_norm: At
+    pub index_k_norm: At
+}
+
+/// Encodes Q norm+rope, K norm+rope + KV f16 store, raw index_k store, and pooling of newly completed blocks.
+pub fn Q4AttnPipes.enc_prepare(p: Q4AttnPipes, e: Enc, c: Q4AttnConfig, cache: Q4AttnCache, sc: Q4AttnScratch, inp: Q4AttnInputs, w: Q4AttnWeights, rows: u32, need_idx_q: bool) needs { GpuSys } fails { GpuError } {
+    if rows == 0 || rows > sc.max_rows {
+        fail GpuError { message: "q4_attn: rows (${rows}) out of range 1..${sc.max_rows}" }
+    }
+    if cache.len.to_u64() + rows.to_u64() > cache.cap.to_u64() {
+        fail GpuError { message: "q4_attn: cache overflow (${cache.len} + ${rows} > ${cache.cap})" }
+    }
+    let pos0 = cache.len
+
+    // 1. Q norm + partial RoPE (from q_full with stride 2 * head_dim per head)
+    e.pipe(p.norm_rope)?
+    e.buf(0, inp.q_full.buf, inp.q_full.off)?
+    e.buf(1, w.q_norm.buf, w.q_norm.off)?
+    e.buf(2, sc.inv_freq, 0)?
+    e.buf(3, sc.q_ready, 0)?
+    e.params(4, [rows, c.heads, c.head_dim, c.head_dim * 2, c.rope_dim, pos0, c.eps.to_bits()])?
+    e.dispatch([c.heads, rows, 1u32], [c.head_dim, 1u32, 1u32])?
+
+    // 2. K norm + partial RoPE + store K and V to f16 cache
+    e.pipe(p.prep_kv)?
+    e.buf(0, inp.k.buf, inp.k.off)?
+    e.buf(1, inp.v.buf, inp.v.off)?
+    e.buf(2, w.k_norm.buf, w.k_norm.off)?
+    e.buf(3, sc.inv_freq, 0)?
+    e.buf(4, cache.k_cache, 0)?
+    e.buf(5, cache.v_cache, 0)?
+    e.params(6, [rows, c.kv_heads, c.head_dim, cache.cap, c.rope_dim, pos0, c.eps.to_bits()])?
+    e.dispatch([c.kv_heads, rows, 1u32], [c.head_dim, 1u32, 1u32])?
+
+    // 3. Store raw index_k
+    let d4 = c.index_dim / 4
+    e.pipe(p.idx_k_store)?
+    e.buf(0, inp.index_k.buf, inp.index_k.off)?
+    e.buf(1, cache.idx_k_raw, 0)?
+    e.params(2, [rows, c.index_dim, pos0])?
+    e.dispatch([(d4 + 31) / 32, rows, 1u32], [32u32, 1u32, 1u32])?
+
+    // 4. Optionally prepare index_q (only needed in sparse mode)
+    if need_idx_q {
+        e.pipe(p.norm_rope)?
+        e.buf(0, inp.index_q.buf, inp.index_q.off)?
+        e.buf(1, w.index_q_norm.buf, w.index_q_norm.off)?
+        e.buf(2, sc.inv_freq, 0)?
+        e.buf(3, sc.idx_q_ready, 0)?
+        e.params(4, [rows, c.index_heads, c.index_dim, c.index_dim, c.rope_dim, pos0, c.eps.to_bits()])?
+        e.dispatch([c.index_heads, rows, 1u32], [c.index_dim, 1u32, 1u32])?
+    }
+
+    // 5. Pool any newly completed blocks [pos0 / block, (pos0 + rows) / block)
+    let b_start = pos0 / c.block
+    let b_end = (pos0 + rows) / c.block
+    if b_end > b_start {
+        e.barrier()?
+        e.pipe(p.idx_k_pool)?
+        e.buf(0, cache.idx_k_raw, 0)?
+        e.buf(1, w.index_k_norm.buf, w.index_k_norm.off)?
+        e.buf(2, sc.inv_freq, 0)?
+        e.buf(3, cache.idx_k_pooled, 0)?
+        e.params(4, [b_start, b_end, c.index_dim, c.rope_dim, c.eps.to_bits()])?
+        e.dispatch([b_end - b_start, 1u32, 1u32], [c.index_dim, 1u32, 1u32])?
+    }
+}
+
+priv fn q4_pick_parts(n_cells: u32) -> u32 {
+    if n_cells <= 64 { return 1u32 }
+    let p = (n_cells + 63) / 64
+    if p > Q4_MAX_PARTS { Q4_MAX_PARTS } else { p }
+}
+
+/// Encodes dense causal gated attention for `rows` tokens starting at `pos0 = cache.len`.
+/// Expects `sc.q_ready` and `cache.k_cache`/`v_cache` to have been populated by `enc_prepare` + barrier.
+pub fn Q4AttnPipes.enc_attend_dense(p: Q4AttnPipes, e: Enc, c: Q4AttnConfig, cache: Q4AttnCache, sc: Q4AttnScratch, q_full: At, out: At, rows: u32) needs { GpuSys } fails { GpuError } {
+    if rows == 0 || rows > sc.max_rows {
+        fail GpuError { message: "q4_attn: rows (${rows}) out of range 1..${sc.max_rows}" }
+    }
+    let pos0 = cache.len
+    let scale = (1.0 / std.f64.sqrt(c.head_dim.to_f64())).to_f32()
+    if rows == 1 {
+        let total = pos0 + 1
+        let n_parts = q4_pick_parts(total)
+        let r = c.heads / c.kv_heads
+        let n_hgroups = (r + 7) / 8
+        let rh = if r < 8 { r } else { 8u32 }
+        e.pipe(p.attn_dec_dense)?
+        e.buf(0, sc.q_ready, 0)?
+        e.buf(1, cache.k_cache, 0)?
+        e.buf(2, cache.v_cache, 0)?
+        e.buf(3, sc.sel_blocks, 0)? // unused in dense mode
+        e.buf(4, sc.part_o, 0)?
+        e.buf(5, sc.part_ms, 0)?
+        e.params(6, [1u32, c.heads, c.kv_heads, cache.cap, pos0, n_parts, 0u32, scale.to_bits()])?
+        e.dispatch([c.kv_heads * n_hgroups, 1u32, n_parts], [rh * 32, 1u32, 1u32])?
+        e.barrier()?
+        e.pipe(p.attn_merge)?
+        e.buf(0, sc.part_o, 0)?
+        e.buf(1, sc.part_ms, 0)?
+        e.buf(2, q_full.buf, q_full.off)?
+        e.buf(3, out.buf, out.off)?
+        e.params(4, [1u32, c.heads, n_parts])?
+        e.dispatch([c.heads, 1u32, 1u32], [64u32, 1u32, 1u32])?
+    } else {
+        e.pipe(p.attn_dense_prefill)?
+        e.buf(0, sc.q_ready, 0)?
+        e.buf(1, cache.k_cache, 0)?
+        e.buf(2, cache.v_cache, 0)?
+        e.buf(3, q_full.buf, q_full.off)?
+        e.buf(4, out.buf, out.off)?
+        e.params(5, [rows, c.heads, c.kv_heads, cache.cap, pos0, scale.to_bits()])?
+        e.dispatch([c.heads, (rows + 7) / 8, 1u32], [256u32, 1u32, 1u32])?
+    }
+}
+
+/// Encodes indexer block scoring into `sc.idx_scores [rows, score_stride]`.
+pub fn Q4AttnPipes.enc_score_only(p: Q4AttnPipes, e: Enc, c: Q4AttnConfig, cache: Q4AttnCache, sc: Q4AttnScratch, rows: u32) needs { GpuSys } fails { GpuError } {
+    if rows == 0 || rows > sc.max_rows {
+        fail GpuError { message: "q4_attn: rows (${rows}) out of range 1..${sc.max_rows}" }
+    }
+    let pos0 = cache.len
+    let total = pos0 + rows
+    if total > cache.cap || total > sc.max_cap {
+        fail GpuError { message: "q4_attn: total (${total}) exceeds cache/scratch cap" }
+    }
+    let n_pool = total / c.block
+    if n_pool == 0 { return }
+    let scale = (1.0 / std.f64.sqrt(c.index_dim.to_f64())).to_f32()
+    if rows >= 8 && c.index_dim == 128 {
+        e.pipe(p.idx_score_mat)?
+        e.buf(0, sc.idx_q_ready, 0)?
+        e.buf(1, cache.idx_k_pooled, 0)?
+        e.buf(2, sc.idx_scores, 0)?
+        e.params(3, [rows, c.index_heads, c.index_dim, n_pool, sc.score_stride, pos0, scale.to_bits()])?
+        e.dispatch([(n_pool + 31) / 32, (rows + 7) / 8, 1u32], [128u32, 1u32, 1u32])?
+    } else {
+        e.pipe(p.idx_score_vec)?
+        e.buf(0, sc.idx_q_ready, 0)?
+        e.buf(1, cache.idx_k_pooled, 0)?
+        e.buf(2, sc.idx_scores, 0)?
+        e.params(3, [rows, c.index_heads, c.index_dim, n_pool, sc.score_stride, pos0, scale.to_bits()])?
+        e.dispatch([(n_pool + 31) / 32, rows, 1u32], [128u32, 1u32, 1u32])?
+    }
+}
+
+/// Encodes exact top-K block selection from `sc.idx_scores` into `sc.sel_blocks [rows, budget/block]`.
+pub fn Q4AttnPipes.enc_topk_only(p: Q4AttnPipes, e: Enc, c: Q4AttnConfig, cache: Q4AttnCache, sc: Q4AttnScratch, rows: u32) needs { GpuSys } fails { GpuError } {
+    let pos0 = cache.len
+    let total = pos0 + rows
+    let n_pool = total / c.block
+    if n_pool == 0 { return }
+    let top_blocks = c.budget / c.block
+    e.pipe(p.topk)?
+    e.buf(0, sc.idx_scores, 0)?
+    e.buf(1, sc.sel_blocks, 0)?
+    e.params(2, [rows, sc.score_stride, pos0, top_blocks])?
+    e.dispatch([rows, 1u32, 1u32], [512u32, 1u32, 1u32])?
+}
+
+/// Encodes indexer block scoring and exact top-K block selection into `sc.sel_blocks [rows, budget/block]`.
+/// Expects `sc.idx_q_ready` and `cache.idx_k_pooled` to be ready.
+pub fn Q4AttnPipes.enc_select(p: Q4AttnPipes, e: Enc, c: Q4AttnConfig, cache: Q4AttnCache, sc: Q4AttnScratch, rows: u32) needs { GpuSys } fails { GpuError } {
+    p.enc_score_only(e, c, cache, sc, rows)?
+    e.barrier()?
+    p.enc_topk_only(e, c, cache, sc, rows)?
+}
+
+/// Encodes sparse causal gated attention using `sc.sel_blocks [rows, budget/block]` plus unfinished tail.
+/// Expects `sc.q_ready`, `cache.k_cache`/`v_cache`, and `sc.sel_blocks` to be ready.
+pub fn Q4AttnPipes.enc_attend_sparse(p: Q4AttnPipes, e: Enc, c: Q4AttnConfig, cache: Q4AttnCache, sc: Q4AttnScratch, q_full: At, out: At, rows: u32) needs { GpuSys } fails { GpuError } {
+    if rows == 0 || rows > sc.max_rows {
+        fail GpuError { message: "q4_attn: rows (${rows}) out of range 1..${sc.max_rows}" }
+    }
+    let pos0 = cache.len
+    let scale = (1.0 / std.f64.sqrt(c.head_dim.to_f64())).to_f32()
+    let r = c.heads / c.kv_heads
+    let n_hgroups = (r + 7) / 8
+    let top_blocks = c.budget / c.block
+    if rows == 1 {
+        let n_vis = (pos0 + 1) / c.block
+        let kept_b = if n_vis < top_blocks { n_vis } else { top_blocks }
+        let kept_cells = kept_b * c.block + ((pos0 + 1) % c.block)
+        let n_parts = q4_pick_parts(kept_cells)
+        let rh = if r < 8 { r } else { 8u32 }
+        e.pipe(p.attn_dec_sparse)?
+        e.buf(0, sc.q_ready, 0)?
+        e.buf(1, cache.k_cache, 0)?
+        e.buf(2, cache.v_cache, 0)?
+        e.buf(3, sc.sel_blocks, 0)?
+        e.buf(4, sc.part_o, 0)?
+        e.buf(5, sc.part_ms, 0)?
+        e.params(6, [1u32, c.heads, c.kv_heads, cache.cap, pos0, n_parts, top_blocks, scale.to_bits()])?
+        e.dispatch([c.kv_heads * n_hgroups, 1u32, n_parts], [rh * 32, 1u32, 1u32])?
+        e.barrier()?
+        e.pipe(p.attn_merge)?
+        e.buf(0, sc.part_o, 0)?
+        e.buf(1, sc.part_ms, 0)?
+        e.buf(2, q_full.buf, q_full.off)?
+        e.buf(3, out.buf, out.off)?
+        e.params(4, [1u32, c.heads, n_parts])?
+        e.dispatch([c.heads, 1u32, 1u32], [64u32, 1u32, 1u32])?
+    } else {
+        e.pipe(p.attn_vec_sparse_dir)?
+        e.buf(0, sc.q_ready, 0)?
+        e.buf(1, cache.k_cache, 0)?
+        e.buf(2, cache.v_cache, 0)?
+        e.buf(3, q_full.buf, q_full.off)?
+        e.buf(4, sc.sel_blocks, 0)?
+        e.buf(5, out.buf, out.off)?
+        e.buf(6, sc.part_ms, 0)? // unused when Q4_DIRECT_OUT = true
+        e.params(7, [rows, c.heads, c.kv_heads, cache.cap, pos0, 1u32, top_blocks, scale.to_bits()])?
+        e.dispatch([c.kv_heads * n_hgroups, rows, 1u32], [128u32, 1u32, 1u32])?
+    }
+}
+
+/// Full Qwen4 gated sparse attention step for `rows` tokens (1 for decode, up to 512 for prefill).
+/// Prepares Q/K/V and index keys, skips scoring while total cells <= budget, otherwise scores and selects
+/// top `budget/4` blocks + tail per row, runs causal gated attention into `out [rows, heads * head_dim]`,
+/// and advances `cache.len` by `rows`.
+pub fn Q4AttnPipes.enc_forward(p: Q4AttnPipes, e: Enc, c: Q4AttnConfig, mut cache: Q4AttnCache, sc: Q4AttnScratch, inp: Q4AttnInputs, w: Q4AttnWeights, out: At, rows: u32) needs { GpuSys } fails { GpuError } {
+    if rows == 0 || rows > sc.max_rows {
+        fail GpuError { message: "q4_attn: rows (${rows}) out of range 1..${sc.max_rows}" }
+    }
+    let pos0 = cache.len
+    if pos0.to_u64() + rows.to_u64() > cache.cap.to_u64() {
+        fail GpuError { message: "q4_attn: cache overflow (${pos0} + ${rows} > ${cache.cap})" }
+    }
+    let total = pos0 + rows
+    if total > sc.max_cap {
+        fail GpuError { message: "q4_attn: total (${total}) exceeds scratch max_cap (${sc.max_cap})" }
+    }
+    let sparse = total > c.budget
+    let did_pool = (total / c.block) > (pos0 / c.block)
+
+    p.enc_prepare(e, c, cache, sc, inp, w, rows, sparse)?
+    if !sparse {
+        if !did_pool { e.barrier()? }
+        p.enc_attend_dense(e, c, cache, sc, inp.q_full, out, rows)?
+    } else {
+        e.barrier()?
+        p.enc_select(e, c, cache, sc, rows)?
+        e.barrier()?
+        p.enc_attend_sparse(e, c, cache, sc, inp.q_full, out, rows)?
+    }
+    cache.len = total
+}

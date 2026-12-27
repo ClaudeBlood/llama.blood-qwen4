@@ -1,0 +1,658 @@
+/// Command-line runner, logits dumper, and benchmark for Qwen4 (`qwen4exp`) models.
+namespace bcpp
+
+priv fn q4_out(text: str) needs { std.sys.Stdio } fails { GpuError } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
+    }
+}
+
+priv fn q4_ms(ns: u64) -> str {
+    let us = ns / 1000
+    let frac = us % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${us / 1000}.$pad$frac"
+}
+
+priv fn q4_per_sec(count: u64, ns: u64) -> str {
+    if ns == 0 { return "0.0" }
+    let tenths = count * 10_000_000_000 / ns
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn q4_json_ids(ids: [u32]) -> str {
+    let s: str = "["
+    for k in 0u64..ids.len() {
+        if k > 0 { s.push(", ") }
+        s.push("${ids[k]}")
+    }
+    s.push("]")
+    s
+}
+
+priv fn q4_read_text(file: str) -> str needs { std.sys.Fs } fails { GpuError } {
+    try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
+        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
+    }
+}
+
+priv fn q4_flag_f32(flag: str, v: str) -> f32 fails { GpuError } {
+    let x = std.num.parse_f32(v) catch { _ => fail GpuError { message: "$flag wants a number, got $v" } }
+    if !std.f32.is_finite(x) { fail GpuError { message: "$flag wants a finite number, got $v" } }
+    x
+}
+
+priv fn q4_flag_u32(flag: str, v: str) -> u32 fails { GpuError } {
+    std.num.parse_u32(v) catch { _ => fail GpuError { message: "$flag wants a whole number, got $v" } }
+}
+
+/// Returns true if the GGUF file at `path` has `general.architecture = "qwen4exp"`.
+pub fn is_qwen4_model_file(path: str) -> bool needs { std.sys.Fs } fails { GpuError } {
+    let head = read_head_file(path)?
+    if gguf.get_str(head, "general.architecture") is .Some(arch) {
+        return arch == "qwen4exp"
+    }
+    false
+}
+
+priv fn q4_total_weight_bytes(m: Q4Model) -> u64 {
+    let sum: u64 = 0
+    for w in m.windows { sum += w.len }
+    sum
+}
+
+priv fn q4_escape_piece(bytes: [u8]) -> str {
+    let s = std.text.from_utf8_lossy(bytes)
+    let out: str = ""
+    let raw = std.bytes.of_str(s)
+    for b in raw {
+        if b == '\n' { out.push("\\n") } else if b == '\r' { out.push("\\r") } else if b == '\t' { out.push("\\t") } else if b < 32u8 {
+            out.push("\\x")
+            let hex = "0123456789abcdef"
+            let hb = std.bytes.of_str(hex)
+            let pair: [u8; 2] = [hb[(b >> 4).to_u64()], hb[(b & 0x0Fu8).to_u64()]]
+            out.push(std.text.from_utf8_lossy(pair))
+        } else {
+            let one: [u8; 1] = [b]
+            out.push(std.text.from_utf8_lossy(one))
+        }
+    }
+    out
+}
+
+priv fn q4_parse_effort(s: str) -> Q4Effort fails { GpuError } {
+    if s == "off" { return Q4Effort.Off }
+    if s == "low" { return Q4Effort.Low }
+    if s == "high" { return Q4Effort.High }
+    if s == "xhigh" { return Q4Effort.XHigh }
+    fail GpuError { message: "--effort must be off, low, high, or xhigh, got $s" }
+}
+
+/// Prints config, tensor, and window summary for a Qwen4 model (`blood_cpp info MODEL`).
+pub fn q4_info_cmd(path: str) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let g = Gpu.open()?
+    let m = Q4Model.open(g, path)?
+    let res = try {
+        let c = m.config
+        let w_bytes = q4_total_weight_bytes(m)
+        let s: str = "architecture: qwen4exp\n"
+        let mtp_str = if m.weights.mtp is .Some(_) {
+            "loaded"
+        } else if m.mtp_error is .Some(err) {
+            "disabled ($err)"
+        } else {
+            "none"
+        }
+        s.push("layers: ${c.layers} (block_count=${c.block_count}, nextn=${c.nextn_predict_layers}, mtp=$mtp_str)\n")
+        s.push("n_embd: ${c.n_embd}, hc_mult: ${c.hc_mult}, hc_low_rank: ${c.hc_low_rank}\n")
+        s.push("attention: heads=${c.heads}, kv_heads=${c.kv_heads}, head_dim=${c.key_dim}, rope_dim=${c.rope_dim}, indexer=${c.indexer_heads}x${c.indexer_head_dim} top_k=${c.indexer_top_k} pool=${c.indexer_kpool}\n")
+        s.push("gdn: k_heads=${c.ssm_group_count}, v_heads=${c.ssm_dt_rank}, head_dim=${c.ssm_state_size}, conv_kernel=${c.ssm_conv_kernel}\n")
+        s.push("moe: experts=${c.n_expert}, used=${c.n_expert_used}, n_ff_exp=${c.n_ff_exp}, n_ff_shexp=${c.n_ff_shexp}\n")
+        s.push("vocab: ${c.n_vocab}, context_length: ${c.context_length}, eos: ${c.eos}\n")
+        s.push("ple: enabled=${c.has_ple}, layer=${c.ple_layer}, heads=${c.ple_n_heads}x${c.ple_head_dim}, ngram=${c.ple_ngram_size}\n")
+        s.push("windows: ${m.windows.len()}, mapped_weights: ${q4_mb(w_bytes)} MiB\n")
+        q4_out(s)?
+    }
+    m.release()
+    res?
+}
+
+/// Core generation loop shared by `q4-run` and `generate` on `qwen4exp` models.
+pub fn q4_generate_core(
+    model_path: str,
+    prompt_text: str,
+    max_n: u32,
+    ctx_len: u32,
+    sp: SampleParams,
+    raw_mode: bool,
+    effort: Q4Effort,
+    system_text: str,
+    have_system: bool,
+    ignore_eos: bool,
+    json_out: bool,
+    draft_n: u32,
+) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { GpuError } {
+    if draft_n > Q4_MAX_DRAFT {
+        fail GpuError { message: "--draft must be between 0 and $Q4_MAX_DRAFT, got $draft_n" }
+    }
+    let t_load0 = std.perf.now_ns()
+    let g = Gpu.open()?
+    let m = Q4Model.open(g, model_path)?
+    let res = try {
+        let tok = Tokenizer.from_head(m.head)?
+        tok.check_model(m.config.n_vocab)?
+        let ids: Vec<u32> = []
+        if raw_mode {
+            ids = tok.encode(prompt_text, tok.add_bos)
+        } else {
+            let msgs: Vec<ChatMsg> = []
+            if have_system { msgs.push(ChatMsg { role: ChatRole.System, text: system_text.clone() }) }
+            msgs.push(ChatMsg { role: ChatRole.User, text: prompt_text.clone() })
+            let opts = Q4ChatOptions {
+                enable_thinking: .Some(effort != Q4Effort.Off),
+                reasoning_effort: .Some(effort),
+                preserve_thinking: true,
+                add_generation_prompt: true,
+            }
+            ids = chat_encode_qwen4(tok, msgs, [], opts)?
+        }
+        if ids.is_empty() { fail GpuError { message: "the prompt has no tokens" } }
+
+        let gr = Q4Graph.open(g, m, ctx_len)?
+        let run_res = try {
+            gr.set_eog(tok.eog)?
+            let t_load1 = std.perf.now_ns()
+            let w_bytes = q4_total_weight_bytes(m)
+            std.sys.Stdio.eprintln("q4_graph: ${gr.mem.summary()}, weights ${q4_mb(w_bytes)} MiB, ctx ${gr.ctx_len}")
+
+            if ids.len() > gr.ctx_len.to_u64() {
+                fail GpuError { message: "prompt has ${ids.len()} tokens, exceeding context limit ${gr.ctx_len}" }
+            }
+
+            let sampling = !sp.is_plain_greedy()
+            let sampler = Sampler.new(sp)
+            if sampling { for t in ids { sampler.accept(t) } }
+
+            let eff_draft = if sampling || !gr.has_mtp { 0u32 } else { draft_n }
+            if draft_n > 0u32 && !gr.has_mtp {
+                if gr.mtp_error is .Some(err) {
+                    std.sys.Stdio.eprintln("q4_draft: disabled ($err)")
+                } else {
+                    std.sys.Stdio.eprintln("q4_draft: disabled (model has no MTP block)")
+                }
+            }
+
+            let t_pre0 = std.perf.now_ns()
+            let first_am: u32 = 0u32
+            if eff_draft > 0u32 {
+                let (_reused, _comp, ft) = gr.prefill_prompt_mtp(ids, ignore_eos)?
+                first_am = ft
+            } else {
+                let (_reused, _comp, ft) = gr.prefill_prompt_par(ids)?
+                first_am = ft
+            }
+            let t_pre1 = std.perf.now_ns()
+
+            let generated: Vec<u32> = []
+            let dec = Utf8Decoder.new()
+            let hit_ctx = false
+            let t_dec0 = std.perf.now_ns()
+            let steps: u64 = 0
+            let ctrl = Q4DraftCtrl.new(eff_draft)
+
+            // Pick first generated token from the prompt's last-position logits.
+            let next_tok: u32 = 0
+            if max_n > 0 {
+                if sampling {
+                    let row = gr.logits_row()?
+                    if ignore_eos { ban(mut row, tok.eog)? }
+                    next_tok = sampler.sample(mut row)?
+                    sampler.accept(next_tok)
+                } else if eff_draft == 0u32 && ignore_eos && tok.is_eog(first_am) {
+                    next_tok = gr.best_non_eog_at(0u64)?
+                } else {
+                    next_tok = first_am
+                }
+            }
+
+            let s: u32 = 0
+            if eff_draft > 0u32 {
+                if s < max_n && (ignore_eos || !tok.is_eog(next_tok)) {
+                    generated.push(next_tok)
+                    if !json_out { q4_out(dec.push(tok.token_bytes(next_tok)))? }
+                    s += 1
+                    while s < max_n {
+                        if gr.pos >= gr.ctx_len {
+                            hit_ctx = true
+                            break
+                        }
+                        let rem = max_n - s
+                        let (emitted, hit_eos) = ctrl.step_round(mut gr, next_tok, rem, ignore_eos)?
+                        let stopped = false
+                        for t in emitted {
+                            steps += 1
+                            if !ignore_eos && tok.is_eog(t) {
+                                stopped = true
+                                break
+                            }
+                            generated.push(t)
+                            if !json_out { q4_out(dec.push(tok.token_bytes(t)))? }
+                            s += 1
+                            if s >= max_n {
+                                stopped = true
+                                break
+                            }
+                        }
+                        if stopped || hit_eos { break }
+                        next_tok = emitted[emitted.len() - 1u64]
+                    }
+                }
+            } else {
+                while s < max_n {
+                    if !ignore_eos && tok.is_eog(next_tok) { break }
+                    generated.push(next_tok)
+                    if !json_out { q4_out(dec.push(tok.token_bytes(next_tok)))? }
+                    s += 1
+                    if s >= max_n { break }
+                    if gr.pos >= gr.ctx_len {
+                        hit_ctx = true
+                        break
+                    }
+                    if sampling {
+                        let _ = gr.step(next_tok)?
+                        let row = gr.logits_row()?
+                        if ignore_eos { ban(mut row, tok.eog)? }
+                        next_tok = sampler.sample(mut row)?
+                        sampler.accept(next_tok)
+                    } else {
+                        next_tok = gr.step_ex(next_tok, ignore_eos)?
+                    }
+                    steps += 1
+                }
+            }
+            let t_dec1 = std.perf.now_ns()
+
+            if json_out {
+                q4_out("{\"prompt_ids\": ${q4_json_ids(ids)}, \"tokens\": ${q4_json_ids(generated)}, \"prefill_ms\": ${q4_ms(t_pre1 - t_pre0)}, \"decode_ms\": ${q4_ms(t_dec1 - t_dec0)}, \"guesses_made\": ${ctrl.stats.guesses_made}, \"guesses_accepted\": ${ctrl.stats.guesses_accepted}}\n")?
+            } else {
+                q4_out("${dec.finish()}\n")?
+            }
+            if hit_ctx {
+                std.sys.Stdio.eprintln("stopped: reached context limit (${gr.ctx_len} tokens)")
+            }
+            let load_ns = t_load1 - t_load0
+            let pre_ns = t_pre1 - t_pre0
+            let dec_ns = t_dec1 - t_dec0
+            let gpu_alloc = g.info(2)
+            let draft_info = if eff_draft > 0u32 {
+                let pct = if ctrl.stats.guesses_made > 0u64 { (ctrl.stats.guesses_accepted * 100u64) / ctrl.stats.guesses_made } else { 0u64 }
+                " | draft $eff_draft: ${ctrl.stats.guesses_accepted}/${ctrl.stats.guesses_made} accepted ($pct%)"
+            } else {
+                " | draft off"
+            }
+            std.sys.Stdio.eprintln("load ${q4_ms(load_ns)} ms | prompt ${ids.len()} tok (${q4_per_sec(ids.len(), pre_ns)} tok/s) | answer ${generated.len()} tok (${q4_per_sec(steps, dec_ns)} tok/s)$draft_info | gpu ${q4_mb(w_bytes)} MiB weights + ${q4_mb(gr.mem.total_bytes)} MiB state (${q4_mb(gpu_alloc)} MiB live)")
+        }
+        gr.release()
+        run_res?
+    }
+    m.release()
+    res?
+}
+
+/// Parses and runs `blood_cpp q4-run --model FILE --prompt TEXT [--n N] [--ctx N] [--draft N] [--temp T] [--effort off|low|high|xhigh] [--raw]`.
+pub fn q4_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { GpuError } {
+    let usage = "usage: blood_cpp q4-run --model FILE (--prompt TEXT | --file FILE) [--n N] [--ctx N] [--draft 0..4] [--temp T] [--effort off|low|high|xhigh] [--raw] [--system TEXT] [--ignore-eos] [--seed S]"
+    let model: str = ""
+    let prompt: str = ""
+    let file: str = ""
+    let have_prompt = false
+    let n: u32 = 256u32
+    let ctx: u32 = Q4_DEFAULT_CTX
+    let draft_n: u32 = Q4_DEFAULT_DRAFT
+    let effort = Q4Effort.High
+    let raw_mode = false
+    let system: str = ""
+    let have_system = false
+    let ignore_eos = false
+    let sp = SampleParams {
+        temperature: 0.0f32,
+        top_k: 20u32,
+        top_p: 0.95f32,
+        min_p: 0.05f32,
+        repeat_penalty: 1.0f32,
+        repeat_last_n: 64u32,
+        seed: 0u64,
+    }
+    let have_seed = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let f = args[i].clone()
+        if f == "--raw" {
+            raw_mode = true
+        } else if f == "--ignore-eos" {
+            ignore_eos = true
+        } else if i + 1 < args.len() {
+            let v = args[i + 1].clone()
+            if f == "--model" {
+                model = v
+            } else if f == "--prompt" {
+                prompt = v
+                have_prompt = true
+            } else if f == "--file" {
+                file = v
+            } else if f == "--n" || f == "-n" {
+                n = q4_flag_u32(f, v)?
+            } else if f == "--ctx" {
+                ctx = q4_flag_u32(f, v)?
+            } else if f == "--draft" {
+                draft_n = q4_flag_u32(f, v)?
+            } else if f == "--effort" {
+                effort = q4_parse_effort(v)?
+            } else if f == "--system" {
+                system = v
+                have_system = true
+            } else if f == "--temp" {
+                sp.temperature = q4_flag_f32(f, v)?
+            } else if f == "--top-k" {
+                sp.top_k = q4_flag_u32(f, v)?
+            } else if f == "--top-p" {
+                sp.top_p = q4_flag_f32(f, v)?
+            } else if f == "--min-p" {
+                sp.min_p = q4_flag_f32(f, v)?
+            } else if f == "--repeat-penalty" {
+                sp.repeat_penalty = q4_flag_f32(f, v)?
+            } else if f == "--repeat-last-n" {
+                sp.repeat_last_n = q4_flag_u32(f, v)?
+            } else if f == "--seed" {
+                sp.seed = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--seed wants a whole number, got $v" } }
+                have_seed = true
+            } else {
+                fail GpuError { message: usage }
+            }
+            i += 1
+        } else {
+            fail GpuError { message: usage }
+        }
+        i += 1
+    }
+    if model == "" || ((file == "") == !have_prompt) {
+        fail GpuError { message: usage }
+    }
+    if draft_n > Q4_MAX_DRAFT { fail GpuError { message: "--draft must be between 0 and $Q4_MAX_DRAFT, got $draft_n" } }
+    if sp.temperature < 0.0f32 { fail GpuError { message: "--temp must be 0 or more, got ${sp.temperature}" } }
+    if sp.top_p < 0.0f32 || sp.top_p > 1.0f32 { fail GpuError { message: "--top-p must be from 0 to 1, got ${sp.top_p}" } }
+    if sp.min_p < 0.0f32 || sp.min_p > 1.0f32 { fail GpuError { message: "--min-p must be from 0 to 1, got ${sp.min_p}" } }
+    if sp.repeat_penalty <= 0.0f32 { fail GpuError { message: "--repeat-penalty must be more than 0, got ${sp.repeat_penalty}" } }
+    if !have_seed && !sp.is_plain_greedy() {
+        sp.seed = std.perf.now_ns()
+        std.sys.Stdio.eprintln("seed ${sp.seed}")
+    }
+    let text = if have_prompt { prompt } else { q4_read_text(file)? }
+    q4_generate_core(model, text, n, ctx, sp, raw_mode, effort, system, have_system, ignore_eos, false, draft_n)?
+}
+
+priv fn q4_parse_token_list(s: str) -> Vec<u32> fails { GpuError } {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u32> = []
+    let start: u64 = 0
+    for i in 0u64..(raw.len() + 1) {
+        if i == raw.len() || raw[i] == ',' {
+            let part = s[start..i].trim()
+            if part.is_empty() {
+                fail GpuError { message: "empty token ID in --tokens $s" }
+            }
+            let id = std.num.parse_u32(part) catch { _ => fail GpuError { message: "invalid token ID '$part' in --tokens" } }
+            out.push(id)
+            start = i + 1
+        }
+    }
+    if out.is_empty() { fail GpuError { message: "--tokens requires at least one token ID" } }
+    out
+}
+
+/// Parses and runs `blood_cpp q4-logits --model FILE --tokens 1,2,3 [--top 10] [--out FILE] [--ctx N]`.
+pub fn q4_logits_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { GpuError } {
+    let usage = "usage: blood_cpp q4-logits --model FILE --tokens 1,2,3 [--top 10] [--out FILE] [--ctx N]"
+    let model: str = ""
+    let tok_str: str = ""
+    let top_n: u32 = 10u32
+    let out_file: str = ""
+    let ctx_arg: u32 = 0u32
+
+    let i: u64 = 1
+    while i < args.len() {
+        let f = args[i].clone()
+        if i + 1 >= args.len() { fail GpuError { message: usage } }
+        let v = args[i + 1].clone()
+        if f == "--model" {
+            model = v
+        } else if f == "--tokens" {
+            tok_str = v
+        } else if f == "--top" {
+            top_n = q4_flag_u32(f, v)?
+        } else if f == "--out" {
+            out_file = v
+        } else if f == "--ctx" {
+            ctx_arg = q4_flag_u32(f, v)?
+        } else {
+            fail GpuError { message: usage }
+        }
+        i += 2
+    }
+    if model == "" || tok_str == "" { fail GpuError { message: usage } }
+    let ids = q4_parse_token_list(tok_str)?
+
+    let g = Gpu.open()?
+    let m = Q4Model.open(g, model)?
+    let res = try {
+        let tok_opt: Option<Tokenizer> = try { .Some(Tokenizer.from_head(m.head)?) } catch { _ => .None }
+        let want_ctx = if ctx_arg > 0 {
+            ctx_arg
+        } else {
+            let need = if ids.len() < 256u64 { 256u32 } else { ids.len().to_u32() }
+            if need > m.config.context_length { m.config.context_length } else { need }
+        }
+        let gr = Q4Graph.open(g, m, want_ctx)?
+        let run_res = try {
+            std.sys.Stdio.eprintln("q4_graph: ${gr.mem.summary()}, ctx ${gr.ctx_len}")
+            let st = gr.forward_chunked_par(ids, gr.max_chunk, true)?
+            let logits = gr.logits_row()?
+            let nv = logits.len()
+            let k = if top_n.to_u64() > nv { nv } else { top_n.to_u64() }
+
+            // Find top-k (highest logit, ties to lower ID).
+            let best_ids: Vec<u32> = []
+            let best_vals: Vec<f32> = []
+            for _ in 0u64..k {
+                let bi: u32 = 0
+                let bv = f32.from_bits(0xFF80_0000u32)
+                for idx in 0u64..nv {
+                    let id = idx.to_u32()
+                    let already = false
+                    for prev in best_ids { if prev == id { already = true; break } }
+                    if already { continue }
+                    let v = logits[idx]
+                    if v > bv { bv = v; bi = id }
+                }
+                best_ids.push(bi)
+                best_vals.push(bv)
+            }
+            for rank in 0u64..best_ids.len() {
+                let id = best_ids[rank]
+                let piece = if tok_opt is .Some(tk) {
+                    if id.to_u64() < tk.vocab.len() { q4_escape_piece(tk.token_bytes(id)) } else { "" }
+                } else { "" }
+                q4_out("${rank + 1}\t$id\t${best_vals[rank]}\t\"$piece\"\n")?
+            }
+
+            if out_file != "" {
+                let raw: Vec<u8> = Vec.with_capacity<u8>(nv * 4u64)
+                for v in logits { raw.push_u32_le(v.to_bits()) }
+                try { std.sys.Fs.write_atomic(out_file, raw)? } catch {
+                    std.sys.IoError { .. } => fail GpuError { message: "cannot write logits to $out_file" }
+                }
+                std.sys.Stdio.eprintln("wrote $nv f32 logits (${raw.len()} bytes) to $out_file")
+            }
+            std.sys.Stdio.eprintln("tokens ${ids.len()}, gpu ${q4_ms(st.gpu_ns)} ms, total ${q4_ms(st.total_ns)} ms")
+        }
+        gr.release()
+        run_res?
+    }
+    m.release()
+    res?
+}
+
+/// Parses and runs `blood_cpp q4-bench --model FILE [--prompt-tokens 512] [--n 64] [--ctx N] [--draft 0..4] [--profile]`.
+pub fn q4_bench_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { GpuError } {
+    let usage = "usage: blood_cpp q4-bench --model FILE [--prompt-tokens 512] [--n 64] [--ctx N] [--draft 0..4] [--profile]"
+    let model: str = ""
+    let prompt_tokens: u32 = 512u32
+    let n: u32 = 64u32
+    let ctx_arg: u32 = 0u32
+    let draft_n: u32 = Q4_DEFAULT_DRAFT
+    let do_profile = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let f = args[i].clone()
+        if f == "--profile" {
+            do_profile = true
+        } else if i + 1 < args.len() {
+            let v = args[i + 1].clone()
+            if f == "--model" {
+                model = v
+            } else if f == "--prompt-tokens" {
+                prompt_tokens = q4_flag_u32(f, v)?
+            } else if f == "--n" || f == "-n" {
+                n = q4_flag_u32(f, v)?
+            } else if f == "--ctx" {
+                ctx_arg = q4_flag_u32(f, v)?
+            } else if f == "--draft" {
+                draft_n = q4_flag_u32(f, v)?
+            } else {
+                fail GpuError { message: usage }
+            }
+            i += 1
+        } else {
+            fail GpuError { message: usage }
+        }
+        i += 1
+    }
+    if model == "" || prompt_tokens == 0u32 { fail GpuError { message: usage } }
+    if draft_n > Q4_MAX_DRAFT { fail GpuError { message: "--draft must be between 0 and $Q4_MAX_DRAFT, got $draft_n" } }
+
+    let t_load0 = std.perf.now_ns()
+    let g = Gpu.open()?
+    let m = Q4Model.open(g, model)?
+    let res = try {
+        let need_ctx = prompt_tokens + n + 16u32
+        let want_ctx = if ctx_arg > 0 {
+            ctx_arg
+        } else if need_ctx > Q4_DEFAULT_CTX {
+            need_ctx
+        } else {
+            Q4_DEFAULT_CTX
+        }
+        if want_ctx > m.config.context_length { want_ctx = m.config.context_length }
+        let gr = Q4Graph.open(g, m, want_ctx)?
+        let run_res = try {
+            let t_load1 = std.perf.now_ns()
+            let w_bytes = q4_total_weight_bytes(m)
+            let nv = m.config.n_vocab
+            let eos = m.config.eos
+            let eff_draft = if gr.has_mtp { draft_n } else { 0u32 }
+
+            // Deterministic non-EOS token sequence.
+            let prompt: Vec<u32> = Vec.with_capacity<u32>(prompt_tokens.to_u64())
+            for k in 0u32..prompt_tokens {
+                let tid = (100u32 + (k * 37u32)) % nv
+                if tid == eos { tid = (tid + 1u32) % nv }
+                prompt.push(tid)
+            }
+
+            // One warm-up (prefill + 2 decode steps) to wake GPU clocks and caches.
+            let warm_len = if prompt_tokens < 16u32 { prompt_tokens } else { 16u32 }
+            let _ = gr.forward_chunked_par(prompt[0..warm_len.to_u64()], gr.max_chunk, true)?
+            let w_tok = gr.read_argmax()?
+            if gr.pos + 2u32 <= gr.ctx_len {
+                w_tok = gr.step(w_tok)?
+                let _ = gr.step(w_tok)?
+            }
+            gr.reset()?
+
+            // Measured prompt prefill.
+            let cur: u32 = 0u32
+            let pre_st = Q4StepStats { gpu_ns: 0, ssd_embed_ns: 0, ssd_ple_ns: 0, cpu_ns: 0, total_ns: 0 }
+            if eff_draft > 0u32 {
+                let (_, _, ft) = gr.prefill_prompt_mtp(prompt, true)?
+                cur = ft
+                pre_st = gr.last_stats
+            } else {
+                pre_st = gr.forward_chunked_par(prompt, gr.max_chunk, true)?
+                cur = gr.read_argmax()?
+            }
+
+            // Measured decode steps.
+            let dec_gpu_ns: u64 = 0
+            let dec_emb_ns: u64 = 0
+            let dec_ple_ns: u64 = 0
+            let dec_tot_ns: u64 = 0
+            let actual_n: u32 = 0
+            let ctrl = Q4DraftCtrl.new(eff_draft)
+
+            if eff_draft > 0u32 {
+                let td0 = std.perf.now_ns()
+                while actual_n < n {
+                    if gr.pos >= gr.ctx_len { break }
+                    let rem = n - actual_n
+                    let (emitted, _) = ctrl.step_round(mut gr, cur, rem, true)?
+                    for t in emitted {
+                        if actual_n >= n { break }
+                        actual_n += 1
+                        cur = t
+                    }
+                }
+                let td1 = std.perf.now_ns()
+                dec_tot_ns = td1 - td0
+                dec_gpu_ns = ctrl.stats.mtp_gpu_ns + ctrl.stats.verify_gpu_ns + ctrl.stats.rollback_gpu_ns
+            } else {
+                for _ in 0u32..n {
+                    if gr.pos >= gr.ctx_len { break }
+                    cur = gr.step(cur)?
+                    dec_gpu_ns += gr.last_stats.gpu_ns
+                    dec_emb_ns += gr.last_stats.ssd_embed_ns
+                    dec_ple_ns += gr.last_stats.ssd_ple_ns
+                    dec_tot_ns += gr.last_stats.total_ns
+                    actual_n += 1
+                }
+            }
+
+            let dec_cpu_ns = if dec_tot_ns > dec_gpu_ns + dec_emb_ns + dec_ple_ns {
+                dec_tot_ns - dec_gpu_ns - dec_emb_ns - dec_ple_ns
+            } else { 0u64 }
+            let gpu_alloc = g.info(2)
+
+            q4_out("q4-bench: load ${q4_ms(t_load1 - t_load0)} ms | ${gr.mem.summary()} | weights ${q4_mb(w_bytes)} MiB | live ${q4_mb(gpu_alloc)} MiB\n")?
+            q4_out("  prompt: ${prompt_tokens} tok in ${q4_ms(pre_st.total_ns)} ms (${q4_per_sec(prompt_tokens.to_u64(), pre_st.total_ns)} tok/s; gpu ${q4_ms(pre_st.gpu_ns)} ms, ssd_emb ${q4_ms(pre_st.ssd_embed_ns)} ms, ssd_ple ${q4_ms(pre_st.ssd_ple_ns)} ms)\n")?
+            if eff_draft > 0u32 {
+                let pct = if ctrl.stats.guesses_made > 0u64 { (ctrl.stats.guesses_accepted * 100u64) / ctrl.stats.guesses_made } else { 0u64 }
+                q4_out("  decode: ${actual_n} tok in ${q4_ms(dec_tot_ns)} ms (${q4_per_sec(actual_n.to_u64(), dec_tot_ns)} tok/s; draft $eff_draft: guesses ${ctrl.stats.guesses_made}, accepted ${ctrl.stats.guesses_accepted} [$pct%], mtp ${q4_ms(ctrl.stats.mtp_gpu_ns)} ms, verify ${q4_ms(ctrl.stats.verify_gpu_ns)} ms, rollback ${q4_ms(ctrl.stats.rollback_gpu_ns)} ms)\n")?
+            } else {
+                q4_out("  decode: ${actual_n} tok in ${q4_ms(dec_tot_ns)} ms (${q4_per_sec(actual_n.to_u64(), dec_tot_ns)} tok/s; draft off, gpu ${q4_ms(dec_gpu_ns)} ms, ssd_emb ${q4_ms(dec_emb_ns)} ms, ssd_ple ${q4_ms(dec_ple_ns)} ms, cpu ${q4_ms(dec_cpu_ns)} ms)\n")?
+            }
+
+            if do_profile && gr.pos < gr.ctx_len {
+                let (_am, pb) = gr.profile_step(cur)?
+                let sum_gpu = pb.hc_ns + pb.gdn_mm_ns + pb.gdn_kern_ns + pb.qsa_mm_ns + pb.qsa_kern_ns + pb.ple_ns + pb.moe_routed_ns + pb.moe_shared_ns + pb.head_ns
+                q4_out("  profile (1 decode tok @ pos ${gr.pos - 1}): gpu_sum ${q4_ms(sum_gpu)} ms\n")?
+                q4_out("    hc=${q4_ms(pb.hc_ns)}ms gdn_mm=${q4_ms(pb.gdn_mm_ns)}ms gdn_kern=${q4_ms(pb.gdn_kern_ns)}ms qsa_mm=${q4_ms(pb.qsa_mm_ns)}ms qsa_kern=${q4_ms(pb.qsa_kern_ns)}ms ple=${q4_ms(pb.ple_ns)}ms moe_routed=${q4_ms(pb.moe_routed_ns)}ms moe_shared=${q4_ms(pb.moe_shared_ns)}ms head=${q4_ms(pb.head_ns)}ms ssd_emb=${q4_ms(pb.ssd_embed_ns)}ms ssd_ple=${q4_ms(pb.ssd_ple_ns)}ms cpu=${q4_ms(pb.cpu_ns)}ms\n")?
+            }
+        }
+        gr.release()
+        run_res?
+    }
+    m.release()
+    res?
+}

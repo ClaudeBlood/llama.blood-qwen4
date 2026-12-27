@@ -1,0 +1,96 @@
+{
+ "rows": 7,
+ "n_embd": 256,
+ "hc": 4,
+ "low_rank": 32,
+ "eps": 1e-06,
+ "steps": "xn=rms_norm(h per stream)*gamma; li=(xn@down_inject)/hc; lo=silu(li[:lr]); inject=li[lr:]; gate=lo@up; mixed=mean over streams of xn*sigmoid(gate); out=h+block*2*sigmoid(inject)",
+ "files": {
+  "h": {
+   "file": "h.f32",
+   "shape": [
+    7,
+    4,
+    256
+   ]
+  },
+  "gamma": {
+   "file": "gamma.f32",
+   "shape": [
+    4,
+    256
+   ]
+  },
+  "down_inject": {
+   "file": "down_inject.f32",
+   "shape": [
+    36,
+    1024
+   ]
+  },
+  "up": {
+   "file": "up.f32",
+   "shape": [
+    1024,
+    32
+   ]
+  },
+  "block_out": {
+   "file": "block_out.f32",
+   "shape": [
+    7,
+    256
+   ]
+  },
+  "xn": {
+   "file": "xn.f32",
+   "shape": [
+    7,
+    1024
+   ]
+  },
+  "down_inject_raw": {
+   "file": "down_inject_raw.f32",
+   "shape": [
+    7,
+    36
+   ]
+  },
+  "lo": {
+   "file": "lo.f32",
+   "shape": [
+    7,
+    32
+   ]
+  },
+  "inject": {
+   "file": "inject.f32",
+   "shape": [
+    7,
+    4
+   ]
+  },
+  "gate": {
+   "file": "gate.f32",
+   "shape": [
+    7,
+    1024
+   ]
+  },
+  "mixed": {
+   "file": "mixed.f32",
+   "shape": [
+    7,
+    256
+   ]
+  },
+  "h_out": {
+   "file": "h_out.f32",
+   "shape": [
+    7,
+    4,
+    256
+   ]
+  }
+ }
+}

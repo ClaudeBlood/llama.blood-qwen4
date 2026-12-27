@@ -1,0 +1,684 @@
+/// Encoders for Qwen4 quantized matrix products (`Q4Mm`), IQ4_NL row lookup, and MoE (`Q4Moe`).
+namespace bcpp
+
+/// Expected row byte size for a supported Qwen4 weight type and `n_in`.
+/// Checks alignment and integer overflow so untrusted model files cannot trap.
+pub fn q4_row_bytes(ggml_type: u32, n_in: u32) -> u32 fails { GpuError } {
+    if n_in == 0 { fail GpuError { message: "q4: n_in must be > 0" } }
+    let n64 = n_in.to_u64()
+    let bytes: u64 = match ggml_type {
+        0 => n64 * 4u64
+        30 => n64 * 2u64
+        8 => {
+            if n_in % 32 != 0 { fail GpuError { message: "q4: Q8_0 n_in ($n_in) not a multiple of 32" } }
+            (n64 / 32u64) * 34u64
+        }
+        20 => {
+            if n_in % 32 != 0 { fail GpuError { message: "q4: IQ4_NL n_in ($n_in) not a multiple of 32" } }
+            (n64 / 32u64) * 18u64
+        }
+        12 => {
+            if n_in % 256 != 0 { fail GpuError { message: "q4: Q4_K n_in ($n_in) not a multiple of 256" } }
+            (n64 / 256u64) * 144u64
+        }
+        13 => {
+            if n_in % 256 != 0 { fail GpuError { message: "q4: Q5_K n_in ($n_in) not a multiple of 256" } }
+            (n64 / 256u64) * 176u64
+        }
+        16 => {
+            if n_in % 256 != 0 { fail GpuError { message: "q4: IQ2_XXS n_in ($n_in) not a multiple of 256" } }
+            (n64 / 256u64) * 66u64
+        }
+        17 => {
+            if n_in % 256 != 0 { fail GpuError { message: "q4: IQ2_XS n_in ($n_in) not a multiple of 256" } }
+            (n64 / 256u64) * 74u64
+        }
+        22 => {
+            if n_in % 256 != 0 { fail GpuError { message: "q4: IQ2_S n_in ($n_in) not a multiple of 256" } }
+            (n64 / 256u64) * 82u64
+        }
+        19 => {
+            if n_in % 256 != 0 { fail GpuError { message: "q4: IQ1_S n_in ($n_in) not a multiple of 256" } }
+            (n64 / 256u64) * 50u64
+        }
+        29 => {
+            if n_in % 256 != 0 { fail GpuError { message: "q4: IQ1_M n_in ($n_in) not a multiple of 256" } }
+            (n64 / 256u64) * 56u64
+        }
+        _ => fail GpuError { message: "q4: unsupported ggml_type $ggml_type" }
+    }
+    if bytes > 0xFFFFFFFFu64 { fail GpuError { message: "q4: row_bytes overflow for n_in=$n_in" } }
+    bytes.to_u32()
+}
+
+@derive(Copy)
+pub struct Q4Mm {
+    priv embed_iq4_nl: Pipe
+    priv r1_f32: Pipe
+    priv r1_bf16: Pipe
+    priv r1_q8_0: Pipe
+    priv r1_iq4_nl: Pipe
+    priv r1_q4_k: Pipe
+    priv r1_q5_k: Pipe
+    priv r1_iq2_xxs: Pipe
+    priv r1_iq2_xs: Pipe
+    priv r1_iq2_s: Pipe
+    priv r1_iq1_s: Pipe
+    priv r1_iq1_m: Pipe
+    priv pre_f32: Pipe
+    priv pre_bf16: Pipe
+    priv pre_q8_0: Pipe
+    priv pre_iq4_nl: Pipe
+    priv pre_q4_k: Pipe
+    priv pre_q5_k: Pipe
+    priv pre_iq2_xxs: Pipe
+    priv pre_iq2_xs: Pipe
+    priv pre_iq2_s: Pipe
+    priv pre_iq1_s: Pipe
+    priv pre_iq1_m: Pipe
+    priv sb_f32: [Pipe; 4]
+    priv sb_bf16: [Pipe; 4]
+    priv sb_q8_0: [Pipe; 4]
+    priv sb_q4_k: [Pipe; 4]
+    priv sb_q5_k: [Pipe; 4]
+}
+
+pub fn Q4Mm.open(g: Gpu) -> Q4Mm needs { GpuSys } fails { GpuError } {
+    let empty: [u32; 1] = [0u32]
+    Q4Mm {
+        embed_iq4_nl: g.pipeline("q4_embed_iq4_nl", empty)?,
+        r1_f32: g.pipeline("q4_mm_r1_f32", empty)?,
+        r1_bf16: g.pipeline("q4_mm_r1_bf16", empty)?,
+        r1_q8_0: g.pipeline("q4_mm_r1_q8_0", empty)?,
+        r1_iq4_nl: g.pipeline("q4_mm_r1_iq4_nl", empty)?,
+        r1_q4_k: g.pipeline("q4_mm_r1_q4_K", empty)?,
+        r1_q5_k: g.pipeline("q4_mm_r1_q5_K", empty)?,
+        r1_iq2_xxs: g.pipeline("q4_mm_r1_iq2_xxs", empty)?,
+        r1_iq2_xs: g.pipeline("q4_mm_r1_iq2_xs", empty)?,
+        r1_iq2_s: g.pipeline("q4_mm_r1_iq2_s", empty)?,
+        r1_iq1_s: g.pipeline("q4_mm_r1_iq1_s", empty)?,
+        r1_iq1_m: g.pipeline("q4_mm_r1_iq1_m", empty)?,
+        pre_f32: g.pipeline("q4_mm_pre_f32", empty)?,
+        pre_bf16: g.pipeline("q4_mm_pre_bf16", empty)?,
+        pre_q8_0: g.pipeline("q4_mm_pre_q8_0", empty)?,
+        pre_iq4_nl: g.pipeline("q4_mm_pre_iq4_nl", empty)?,
+        pre_q4_k: g.pipeline("q4_mm_pre_q4_K", empty)?,
+        pre_q5_k: g.pipeline("q4_mm_pre_q5_K", empty)?,
+        pre_iq2_xxs: g.pipeline("q4_mm_pre_iq2_xxs", empty)?,
+        pre_iq2_xs: g.pipeline("q4_mm_pre_iq2_xs", empty)?,
+        pre_iq2_s: g.pipeline("q4_mm_pre_iq2_s", empty)?,
+        pre_iq1_s: g.pipeline("q4_mm_pre_iq1_s", empty)?,
+        pre_iq1_m: g.pipeline("q4_mm_pre_iq1_m", empty)?,
+        sb_f32: [
+            g.pipeline("q4_mm_sb2_f32", empty)?,
+            g.pipeline("q4_mm_sb3_f32", empty)?,
+            g.pipeline("q4_mm_sb4_f32", empty)?,
+            g.pipeline("q4_mm_sb5_f32", empty)?,
+        ],
+        sb_bf16: [
+            g.pipeline("q4_mm_sb2_bf16", empty)?,
+            g.pipeline("q4_mm_sb3_bf16", empty)?,
+            g.pipeline("q4_mm_sb4_bf16", empty)?,
+            g.pipeline("q4_mm_sb5_bf16", empty)?,
+        ],
+        sb_q8_0: [
+            g.pipeline("q4_mm_sb2_q8_0", empty)?,
+            g.pipeline("q4_mm_sb3_q8_0", empty)?,
+            g.pipeline("q4_mm_sb4_q8_0", empty)?,
+            g.pipeline("q4_mm_sb5_q8_0", empty)?,
+        ],
+        sb_q4_k: [
+            g.pipeline("q4_mm_sb2_q4_K", empty)?,
+            g.pipeline("q4_mm_sb3_q4_K", empty)?,
+            g.pipeline("q4_mm_sb4_q4_K", empty)?,
+            g.pipeline("q4_mm_sb5_q4_K", empty)?,
+        ],
+        sb_q5_k: [
+            g.pipeline("q4_mm_sb2_q5_K", empty)?,
+            g.pipeline("q4_mm_sb3_q5_K", empty)?,
+            g.pipeline("q4_mm_sb4_q5_K", empty)?,
+            g.pipeline("q4_mm_sb5_q5_K", empty)?,
+        ],
+    }
+}
+
+/// Matrix product `y[n_rows][t.n_out] = x[n_rows][t.n_in] @ W^T`.
+/// Requires `t.n_in` a positive multiple of 256, `t.n_out` a positive multiple of 4,
+/// `t.row_bytes` matching the weight type, and `n_rows` in `1..512`.
+pub fn Q4Mm.enc(p: Q4Mm, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    if n_rows == 0 || n_rows > 512 { fail GpuError { message: "Q4Mm: n_rows must be 1..512, got $n_rows" } }
+    if t.n_in == 0 || t.n_in % 256 != 0 { fail GpuError { message: "Q4Mm: n_in must be a positive multiple of 256, got ${t.n_in}" } }
+    if t.n_out == 0 || t.n_out % 4 != 0 { fail GpuError { message: "Q4Mm: n_out must be a positive multiple of 4, got ${t.n_out}" } }
+    let expect_rb = q4_row_bytes(t.ggml_type, t.n_in)?
+    if t.row_bytes != expect_rb { fail GpuError { message: "Q4Mm: row_bytes ${t.row_bytes} != expected $expect_rb for type ${t.ggml_type}" } }
+    if n_rows == 1 {
+        let pipe = match t.ggml_type {
+            0 => p.r1_f32
+            30 => p.r1_bf16
+            8 => p.r1_q8_0
+            20 => p.r1_iq4_nl
+            12 => p.r1_q4_k
+            13 => p.r1_q5_k
+            16 => p.r1_iq2_xxs
+            17 => p.r1_iq2_xs
+            22 => p.r1_iq2_s
+            19 => p.r1_iq1_s
+            29 => p.r1_iq1_m
+            _ => fail GpuError { message: "Q4Mm: unsupported ggml_type ${t.ggml_type}" }
+        }
+        e.pipe(pipe)?
+        e.buf(0, w, t.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, y.buf, y.off)?
+        e.params(3, [t.n_in, t.n_out, n_rows, t.row_bytes])?
+        if t.ggml_type == 0 || t.ggml_type == 8 {
+            e.dispatch([(t.n_out + 1) / 2, 1u32, 1u32], [128u32, 1u32, 1u32])?
+        } else if t.ggml_type == 13 {
+            let q5_gx = if t.n_in == 512u32 { (t.n_out + 3) / 4 } else { (t.n_out + 1) / 2 }
+            e.dispatch([q5_gx, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        } else if t.ggml_type == 12 {
+            e.dispatch([(t.n_out + 7) / 8, 1u32, 1u32], [128u32, 1u32, 1u32])?
+        } else if t.ggml_type == 20 {
+            e.dispatch([(t.n_out + 3) / 4, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        } else {
+            e.dispatch([(t.n_out + 7) / 8, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        }
+    } else if n_rows >= 2 && n_rows <= 5 && (t.ggml_type == 12 || t.ggml_type == 8 || t.ggml_type == 13 || t.ggml_type == 30 || t.ggml_type == 0) {
+        let idx = (n_rows - 2u32).to_u64()
+        let pipe = match t.ggml_type {
+            12 => p.sb_q4_k[idx]
+            8 => p.sb_q8_0[idx]
+            13 => p.sb_q5_k[idx]
+            30 => p.sb_bf16[idx]
+            _ => p.sb_f32[idx]
+        }
+        e.pipe(pipe)?
+        e.buf(0, w, t.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, y.buf, y.off)?
+        e.params(3, [t.n_in, t.n_out, n_rows, t.row_bytes])?
+        if t.ggml_type == 12 {
+            e.dispatch([(t.n_out + 15) / 16, 1u32, 1u32], [128u32, 1u32, 1u32])?
+        } else if t.ggml_type == 8 || t.ggml_type == 0 {
+            e.dispatch([t.n_out, 1u32, 1u32], [128u32, 1u32, 1u32])?
+        } else if t.ggml_type == 13 {
+            e.dispatch([(t.n_out + 15) / 16, 1u32, 1u32], [128u32, 1u32, 1u32])?
+        } else {
+            e.dispatch([(t.n_out + 1) / 2, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        }
+    } else {
+        let pipe = match t.ggml_type {
+            0 => p.pre_f32
+            30 => p.pre_bf16
+            8 => p.pre_q8_0
+            20 => p.pre_iq4_nl
+            12 => p.pre_q4_k
+            13 => p.pre_q5_k
+            16 => p.pre_iq2_xxs
+            17 => p.pre_iq2_xs
+            22 => p.pre_iq2_s
+            19 => p.pre_iq1_s
+            29 => p.pre_iq1_m
+            _ => fail GpuError { message: "Q4Mm: unsupported ggml_type ${t.ggml_type}" }
+        }
+        e.pipe(pipe)?
+        e.buf(0, w, t.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, y.buf, y.off)?
+        e.params(3, [t.n_in, t.n_out, n_rows, t.row_bytes])?
+        e.dispatch([(t.n_out + 63) / 64, (n_rows + 63) / 64, 1u32], [256u32, 1u32, 1u32])?
+    }
+}
+
+/// Row lookup for IQ4_NL (ggml type 20): `out[r, j] = dequant(w[tokens[r], j])`.
+/// `t.n_in` must be a positive multiple of 32; `t.n_out` is the number of rows (vocab size).
+pub fn Q4Mm.enc_embed_iq4_nl(p: Q4Mm, e: Enc, w: Buf, t: TensorRef, tokens: At, out: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    if t.ggml_type != 20 { fail GpuError { message: "q4_embed_iq4_nl: expected ggml_type 20, got ${t.ggml_type}" } }
+    if t.n_in == 0 || t.n_in % 32 != 0 { fail GpuError { message: "q4_embed_iq4_nl: invalid n_in ${t.n_in}" } }
+    if t.n_out == 0 { fail GpuError { message: "q4_embed_iq4_nl: invalid n_out 0" } }
+    let expect_rb = q4_row_bytes(20, t.n_in)?
+    if t.row_bytes != expect_rb { fail GpuError { message: "q4_embed_iq4_nl: row_bytes ${t.row_bytes} != expected $expect_rb" } }
+    if n_rows == 0 || n_rows > 512 { fail GpuError { message: "q4_embed_iq4_nl: n_rows must be 1..512, got $n_rows" } }
+    e.pipe(p.embed_iq4_nl)?
+    e.buf(0, tokens.buf, tokens.off)?
+    e.buf(1, w, t.off)?
+    e.buf(2, out.buf, out.off)?
+    e.params(3, [t.n_in, n_rows, t.row_bytes, t.n_out])?
+    e.dispatch([(t.n_in + 255) / 256, n_rows, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Routed MoE weight descriptors (all inside one mapped model buffer `w`).
+@derive(Copy)
+pub struct Q4MoeWeights {
+    pub router: TensorRef
+    pub gate: TensorRef
+    pub up: TensorRef
+    pub down: TensorRef
+    pub n_experts: u32
+    pub n_used: u32
+}
+
+/// Shared expert weight descriptors (`ffn_*_shexp` + F32 sigmoid gate `ffn_gate_inp_shexp`).
+@derive(Copy)
+pub struct Q4MoeShared {
+    pub gate: TensorRef
+    pub up: TensorRef
+    pub down: TensorRef
+    pub gate_inp: TensorRef
+}
+
+/// Reusable GPU scratch buffers for `Q4Moe` (allocate once and reuse across all layers).
+@derive(Copy)
+pub struct Q4MoeScratch {
+    pub logits: Buf
+    pub ids: Buf
+    pub weights: Buf
+    pub tiles: Buf
+    pub entries: Buf
+    pub gate_out: Buf
+    pub up_out: Buf
+    pub down_out: Buf
+    pub max_rows: u32
+    pub n_experts: u32
+    pub n_used: u32
+    pub n_embd: u32
+    pub n_ff: u32
+    pub n_ff_sh: u32
+    pub max_tiles: u32
+}
+
+pub fn Q4MoeScratch.open(g: Gpu, max_rows: u32, n_experts: u32, n_used: u32, n_embd: u32, n_ff: u32, n_ff_sh: u32) -> Q4MoeScratch needs { GpuSys } fails { GpuError } {
+    if max_rows == 0 || max_rows > 512 { fail GpuError { message: "Q4MoeScratch: max_rows must be 1..512, got $max_rows" } }
+    if n_experts == 0 || n_experts > 1024 { fail GpuError { message: "Q4MoeScratch: n_experts must be 1..1024, got $n_experts" } }
+    if n_used == 0 || n_used > 16 || n_used > n_experts { fail GpuError { message: "Q4MoeScratch: invalid n_used $n_used for n_experts $n_experts" } }
+    if n_embd == 0 || n_embd % 256 != 0 { fail GpuError { message: "Q4MoeScratch: n_embd must be a positive multiple of 256, got $n_embd" } }
+    if n_ff == 0 || n_ff % 256 != 0 { fail GpuError { message: "Q4MoeScratch: n_ff must be a positive multiple of 256, got $n_ff" } }
+    if n_ff_sh != 0 && n_ff_sh % 256 != 0 { fail GpuError { message: "Q4MoeScratch: n_ff_sh must be 0 or a multiple of 256, got $n_ff_sh" } }
+    let r64 = max_rows.to_u64()
+    let e64 = n_experts.to_u64()
+    let u64v = n_used.to_u64()
+    let total_ent = r64 * u64v
+    let max_tiles_u64 = e64 + total_ent / 32u64 + 1u64
+    let max_tiles = max_tiles_u64.to_u32()
+    let routed_mid = total_ent * n_ff.to_u64()
+    let sh_mid = r64 * n_ff_sh.to_u64()
+    let mid_elems = if sh_mid > routed_mid { sh_mid } else { routed_mid }
+    Q4MoeScratch {
+        logits: g.buffer(r64 * e64 * 4u64)?,
+        ids: g.buffer(total_ent * 4u64)?,
+        weights: g.buffer(total_ent * 4u64)?,
+        tiles: g.buffer((1u64 + 3u64 * max_tiles_u64) * 4u64)?,
+        entries: g.buffer(total_ent * 4u64)?,
+        gate_out: g.buffer(mid_elems * 4u64)?,
+        up_out: g.buffer(mid_elems * 4u64)?,
+        down_out: g.buffer(total_ent * n_embd.to_u64() * 4u64)?,
+        max_rows: max_rows,
+        n_experts: n_experts,
+        n_used: n_used,
+        n_embd: n_embd,
+        n_ff: n_ff,
+        n_ff_sh: n_ff_sh,
+        max_tiles: max_tiles,
+    }
+}
+
+pub fn Q4MoeScratch.release(s: Q4MoeScratch) needs { GpuSys } {
+    s.logits.release()
+    s.ids.release()
+    s.weights.release()
+    s.tiles.release()
+    s.entries.release()
+    s.gate_out.release()
+    s.up_out.release()
+    s.down_out.release()
+}
+
+@derive(Copy)
+pub struct Q4Moe {
+    priv mm: Q4Mm
+    priv topk: Pipe
+    priv group: Pipe
+    priv swiglu: Pipe
+    priv reduce: Pipe
+    priv shexp_add: Pipe
+    priv gu_r1_f32: Pipe
+    priv gu_r1_bf16: Pipe
+    priv gu_r1_q8_0: Pipe
+    priv gu_r1_iq4_nl: Pipe
+    priv gu_r1_q4_k: Pipe
+    priv gu_r1_q5_k: Pipe
+    priv gu_r1_iq2_xxs: Pipe
+    priv gu_r1_iq2_xs: Pipe
+    priv gu_r1_iq2_s: Pipe
+    priv gu_r1_iq1_s: Pipe
+    priv gu_r1_iq1_m: Pipe
+    priv mat_r1_f32: Pipe
+    priv mat_r1_bf16: Pipe
+    priv mat_r1_q8_0: Pipe
+    priv mat_r1_iq4_nl: Pipe
+    priv mat_r1_q4_k: Pipe
+    priv mat_r1_q5_k: Pipe
+    priv mat_r1_iq2_xxs: Pipe
+    priv mat_r1_iq2_xs: Pipe
+    priv mat_r1_iq2_s: Pipe
+    priv mat_r1_iq1_s: Pipe
+    priv mat_r1_iq1_m: Pipe
+    priv grp_f32: Pipe
+    priv grp_bf16: Pipe
+    priv grp_q8_0: Pipe
+    priv grp_iq4_nl: Pipe
+    priv grp_q4_k: Pipe
+    priv grp_q5_k: Pipe
+    priv grp_iq2_xxs: Pipe
+    priv grp_iq2_xs: Pipe
+    priv grp_iq2_s: Pipe
+    priv grp_iq1_s: Pipe
+    priv grp_iq1_m: Pipe
+}
+
+pub fn Q4Moe.open(g: Gpu, mm: Q4Mm) -> Q4Moe needs { GpuSys } fails { GpuError } {
+    let empty: [u32; 1] = [0u32]
+    Q4Moe {
+        mm: mm,
+        topk: g.pipeline("q4_moe_topk", empty)?,
+        group: g.pipeline("q4_moe_group", empty)?,
+        swiglu: g.pipeline("q4_swiglu", empty)?,
+        reduce: g.pipeline("q4_moe_reduce", empty)?,
+        shexp_add: g.pipeline("q4_shexp_gate_add", empty)?,
+        gu_r1_f32: g.pipeline("q4_moe_gate_up_r1_f32", empty)?,
+        gu_r1_bf16: g.pipeline("q4_moe_gate_up_r1_bf16", empty)?,
+        gu_r1_q8_0: g.pipeline("q4_moe_gate_up_r1_q8_0", empty)?,
+        gu_r1_iq4_nl: g.pipeline("q4_moe_gate_up_r1_iq4_nl", empty)?,
+        gu_r1_q4_k: g.pipeline("q4_moe_gate_up_r1_q4_K", empty)?,
+        gu_r1_q5_k: g.pipeline("q4_moe_gate_up_r1_q5_K", empty)?,
+        gu_r1_iq2_xxs: g.pipeline("q4_moe_gate_up_r1_iq2_xxs", empty)?,
+        gu_r1_iq2_xs: g.pipeline("q4_moe_gate_up_r1_iq2_xs", empty)?,
+        gu_r1_iq2_s: g.pipeline("q4_moe_gate_up_r1_iq2_s", empty)?,
+        gu_r1_iq1_s: g.pipeline("q4_moe_gate_up_r1_iq1_s", empty)?,
+        gu_r1_iq1_m: g.pipeline("q4_moe_gate_up_r1_iq1_m", empty)?,
+        mat_r1_f32: g.pipeline("q4_moe_mat_r1_f32", empty)?,
+        mat_r1_bf16: g.pipeline("q4_moe_mat_r1_bf16", empty)?,
+        mat_r1_q8_0: g.pipeline("q4_moe_mat_r1_q8_0", empty)?,
+        mat_r1_iq4_nl: g.pipeline("q4_moe_mat_r1_iq4_nl", empty)?,
+        mat_r1_q4_k: g.pipeline("q4_moe_mat_r1_q4_K", empty)?,
+        mat_r1_q5_k: g.pipeline("q4_moe_mat_r1_q5_K", empty)?,
+        mat_r1_iq2_xxs: g.pipeline("q4_moe_mat_r1_iq2_xxs", empty)?,
+        mat_r1_iq2_xs: g.pipeline("q4_moe_mat_r1_iq2_xs", empty)?,
+        mat_r1_iq2_s: g.pipeline("q4_moe_mat_r1_iq2_s", empty)?,
+        mat_r1_iq1_s: g.pipeline("q4_moe_mat_r1_iq1_s", empty)?,
+        mat_r1_iq1_m: g.pipeline("q4_moe_mat_r1_iq1_m", empty)?,
+        grp_f32: g.pipeline("q4_moe_grp_f32", empty)?,
+        grp_bf16: g.pipeline("q4_moe_grp_bf16", empty)?,
+        grp_q8_0: g.pipeline("q4_moe_grp_q8_0", empty)?,
+        grp_iq4_nl: g.pipeline("q4_moe_grp_iq4_nl", empty)?,
+        grp_q4_k: g.pipeline("q4_moe_grp_q4_K", empty)?,
+        grp_q5_k: g.pipeline("q4_moe_grp_q5_K", empty)?,
+        grp_iq2_xxs: g.pipeline("q4_moe_grp_iq2_xxs", empty)?,
+        grp_iq2_xs: g.pipeline("q4_moe_grp_iq2_xs", empty)?,
+        grp_iq2_s: g.pipeline("q4_moe_grp_iq2_s", empty)?,
+        grp_iq1_s: g.pipeline("q4_moe_grp_iq1_s", empty)?,
+        grp_iq1_m: g.pipeline("q4_moe_grp_iq1_m", empty)?,
+    }
+}
+
+priv fn Q4Moe.pick_gu_r1(p: Q4Moe, ggml_type: u32) -> Pipe fails { GpuError } {
+    match ggml_type {
+        0 => p.gu_r1_f32
+        30 => p.gu_r1_bf16
+        8 => p.gu_r1_q8_0
+        20 => p.gu_r1_iq4_nl
+        12 => p.gu_r1_q4_k
+        13 => p.gu_r1_q5_k
+        16 => p.gu_r1_iq2_xxs
+        17 => p.gu_r1_iq2_xs
+        22 => p.gu_r1_iq2_s
+        19 => p.gu_r1_iq1_s
+        29 => p.gu_r1_iq1_m
+        _ => fail GpuError { message: "Q4Moe: unsupported ggml_type $ggml_type" }
+    }
+}
+
+priv fn Q4Moe.pick_mat_r1(p: Q4Moe, ggml_type: u32) -> Pipe fails { GpuError } {
+    match ggml_type {
+        0 => p.mat_r1_f32
+        30 => p.mat_r1_bf16
+        8 => p.mat_r1_q8_0
+        20 => p.mat_r1_iq4_nl
+        12 => p.mat_r1_q4_k
+        13 => p.mat_r1_q5_k
+        16 => p.mat_r1_iq2_xxs
+        17 => p.mat_r1_iq2_xs
+        22 => p.mat_r1_iq2_s
+        19 => p.mat_r1_iq1_s
+        29 => p.mat_r1_iq1_m
+        _ => fail GpuError { message: "Q4Moe: unsupported ggml_type $ggml_type" }
+    }
+}
+
+priv fn Q4Moe.pick_grp(p: Q4Moe, ggml_type: u32) -> Pipe fails { GpuError } {
+    match ggml_type {
+        0 => p.grp_f32
+        30 => p.grp_bf16
+        8 => p.grp_q8_0
+        20 => p.grp_iq4_nl
+        12 => p.grp_q4_k
+        13 => p.grp_q5_k
+        16 => p.grp_iq2_xxs
+        17 => p.grp_iq2_xs
+        22 => p.grp_iq2_s
+        19 => p.grp_iq1_s
+        29 => p.grp_iq1_m
+        _ => fail GpuError { message: "Q4Moe: unsupported ggml_type $ggml_type" }
+    }
+}
+
+/// Encodes routed MoE: router -> softmax -> top-k -> renorm -> experts -> weighted sum into `y`.
+/// `rows == 1` dispatches all chosen experts in one GPU dispatch with indirect offsets (no CPU readback).
+/// `rows == 2..512` groups rows by expert so each expert's weights are read once per 32-row tile.
+pub fn Q4Moe.enc_routed(p: Q4Moe, e: Enc, w: Buf, mw: Q4MoeWeights, sc: Q4MoeScratch, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    if n_rows == 0 || n_rows > sc.max_rows { fail GpuError { message: "Q4Moe: n_rows $n_rows out of range 1..${sc.max_rows}" } }
+    if mw.n_experts == 0 || mw.n_experts > sc.n_experts { fail GpuError { message: "Q4Moe: n_experts ${mw.n_experts} exceeds scratch ${sc.n_experts}" } }
+    if mw.n_used == 0 || mw.n_used > sc.n_used || mw.n_used > mw.n_experts { fail GpuError { message: "Q4Moe: invalid n_used ${mw.n_used}" } }
+    if mw.router.ggml_type != 0 { fail GpuError { message: "Q4Moe: router must be F32 (type 0), got ${mw.router.ggml_type}" } }
+    let n_embd = mw.router.n_in
+    let n_ff = mw.gate.n_out
+    if n_embd > sc.n_embd || n_ff > sc.n_ff { fail GpuError { message: "Q4Moe: dims ${n_embd}x${n_ff} exceed scratch ${sc.n_embd}x${sc.n_ff}" } }
+    if mw.router.n_out != mw.n_experts { fail GpuError { message: "Q4Moe: router n_out ${mw.router.n_out} != n_experts ${mw.n_experts}" } }
+    if mw.gate.n_in != n_embd || mw.up.n_in != n_embd || mw.up.n_out != n_ff {
+        fail GpuError { message: "Q4Moe: gate/up shape mismatch" }
+    }
+    if mw.down.n_in != n_ff || mw.down.n_out != n_embd {
+        fail GpuError { message: "Q4Moe: down shape mismatch" }
+    }
+    if mw.gate.row_bytes != q4_row_bytes(mw.gate.ggml_type, n_embd)? { fail GpuError { message: "Q4Moe: bad gate row_bytes" } }
+    if mw.up.row_bytes != q4_row_bytes(mw.up.ggml_type, n_embd)? { fail GpuError { message: "Q4Moe: bad up row_bytes" } }
+    if mw.down.row_bytes != q4_row_bytes(mw.down.ggml_type, n_ff)? { fail GpuError { message: "Q4Moe: bad down row_bytes" } }
+
+    // 1. Router logits: [n_rows, n_experts] = x @ router^T
+    p.mm.enc(e, w, mw.router, x, At { buf: sc.logits, off: 0 }, n_rows)?
+    e.barrier()?
+
+    // 2. Softmax + top-k + renormalise -> sc.ids, sc.weights
+    e.pipe(p.topk)?
+    e.buf(0, sc.logits, 0)?
+    e.buf(1, sc.ids, 0)?
+    e.buf(2, sc.weights, 0)?
+    e.params(3, [n_rows, mw.n_experts, mw.n_used])?
+    e.dispatch([n_rows, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    if n_rows == 1 {
+        // 3a. Single-row decode: all n_used experts in one dispatch (indirect expert offsets)
+        if mw.gate.ggml_type == mw.up.ggml_type {
+            e.pipe(p.pick_gu_r1(mw.gate.ggml_type)?)?
+            e.buf(0, w, mw.gate.off)?
+            e.buf(1, w, mw.up.off)?
+            e.buf(2, x.buf, x.off)?
+            e.buf(3, sc.ids, 0)?
+            e.buf(4, sc.gate_out, 0)?
+            e.params(5, [n_embd, n_ff, mw.gate.row_bytes, mw.n_experts, mw.n_used, 0u32])?
+            let gt = mw.gate.ggml_type
+            let gu_nt = if gt == 16 || gt == 17 || gt == 22 || gt == 19 || gt == 29 { 128u32 } else { 64u32 }
+            e.dispatch([(n_ff + 7) / 8, 1u32, mw.n_used], [gu_nt, 1u32, 1u32])?
+            e.barrier()?
+        } else {
+            e.pipe(p.pick_mat_r1(mw.gate.ggml_type)?)?
+            e.buf(0, w, mw.gate.off)?
+            e.buf(1, x.buf, x.off)?
+            e.buf(2, sc.ids, 0)?
+            e.buf(3, sc.gate_out, 0)?
+            e.params(4, [n_embd, n_ff, mw.gate.row_bytes, mw.n_experts, mw.n_used, 0u32])?
+            e.dispatch([(n_ff + 7) / 8, 1u32, mw.n_used], [64u32, 1u32, 1u32])?
+            e.pipe(p.pick_mat_r1(mw.up.ggml_type)?)?
+            e.buf(0, w, mw.up.off)?
+            e.buf(1, x.buf, x.off)?
+            e.buf(2, sc.ids, 0)?
+            e.buf(3, sc.up_out, 0)?
+            e.params(4, [n_embd, n_ff, mw.up.row_bytes, mw.n_experts, mw.n_used, 0u32])?
+            e.dispatch([(n_ff + 7) / 8, 1u32, mw.n_used], [64u32, 1u32, 1u32])?
+            e.barrier()?
+            let total_mid = mw.n_used * n_ff
+            e.pipe(p.swiglu)?
+            e.buf(0, sc.gate_out, 0)?
+            e.buf(1, sc.up_out, 0)?
+            e.buf(2, sc.gate_out, 0)?
+            e.params(3, [total_mid, 1u32, 0u32])?
+            e.dispatch([(total_mid / 4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            e.barrier()?
+        }
+        // Down projection across all n_used experts in one dispatch
+        let dt = mw.down.ggml_type
+        let dn_gx = if n_ff == 512 && (dt == 16 || dt == 17 || dt == 22 || dt == 19 || dt == 29) { (n_embd + 15) / 16 } else { (n_embd + 7) / 8 }
+        e.pipe(p.pick_mat_r1(dt)?)?
+        e.buf(0, w, mw.down.off)?
+        e.buf(1, sc.gate_out, 0)?
+        e.buf(2, sc.ids, 0)?
+        e.buf(3, sc.down_out, 0)?
+        e.params(4, [n_ff, n_embd, mw.down.row_bytes, mw.n_experts, mw.n_used, 1u32])?
+        e.dispatch([dn_gx, 1u32, mw.n_used], [64u32, 1u32, 1u32])?
+        e.barrier()?
+    } else {
+        // 3b. Multi-row prompt: group entries by expert so each expert's weights are read once per tile
+        let total_ent = n_rows * mw.n_used
+        let grid_tiles_raw = mw.n_experts + total_ent / 32 + 1
+        let grid_tiles = if grid_tiles_raw < total_ent { grid_tiles_raw } else { total_ent }
+        let max_tiles = if grid_tiles <= sc.max_tiles { grid_tiles } else { sc.max_tiles }
+        e.pipe(p.group)?
+        e.buf(0, sc.ids, 0)?
+        e.buf(1, sc.tiles, 0)?
+        e.buf(2, sc.entries, 0)?
+        e.params(3, [n_rows, mw.n_experts, mw.n_used, max_tiles])?
+        e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        // Gate and up in parallel (concurrent encoder)
+        e.pipe(p.pick_grp(mw.gate.ggml_type)?)?
+        e.buf(0, w, mw.gate.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, sc.tiles, 0)?
+        e.buf(3, sc.entries, 0)?
+        e.buf(4, sc.gate_out, 0)?
+        e.params(5, [n_embd, n_ff, mw.gate.row_bytes, mw.n_experts, mw.n_used, 0u32])?
+        e.dispatch([(n_ff + 63) / 64, max_tiles, 1u32], [256u32, 1u32, 1u32])?
+
+        e.pipe(p.pick_grp(mw.up.ggml_type)?)?
+        e.buf(0, w, mw.up.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, sc.tiles, 0)?
+        e.buf(3, sc.entries, 0)?
+        e.buf(4, sc.up_out, 0)?
+        e.params(5, [n_embd, n_ff, mw.up.row_bytes, mw.n_experts, mw.n_used, 0u32])?
+        e.dispatch([(n_ff + 63) / 64, max_tiles, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        // SwiGLU in-place into sc.gate_out
+        let total_mid = total_ent * n_ff
+        e.pipe(p.swiglu)?
+        e.buf(0, sc.gate_out, 0)?
+        e.buf(1, sc.up_out, 0)?
+        e.buf(2, sc.gate_out, 0)?
+        e.params(3, [total_mid, 1u32, 0u32])?
+        e.dispatch([(total_mid / 4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        // Down projection grouped by expert
+        e.pipe(p.pick_grp(mw.down.ggml_type)?)?
+        e.buf(0, w, mw.down.off)?
+        e.buf(1, sc.gate_out, 0)?
+        e.buf(2, sc.tiles, 0)?
+        e.buf(3, sc.entries, 0)?
+        e.buf(4, sc.down_out, 0)?
+        e.params(5, [n_ff, n_embd, mw.down.row_bytes, mw.n_experts, mw.n_used, 1u32])?
+        e.dispatch([(n_embd + 63) / 64, max_tiles, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+    }
+
+    // 4. Weighted sum across chosen experts -> y
+    e.pipe(p.reduce)?
+    e.buf(0, sc.down_out, 0)?
+    e.buf(1, sc.weights, 0)?
+    e.buf(2, y.buf, y.off)?
+    e.params(3, [n_rows, n_embd, mw.n_used])?
+    e.dispatch([(n_embd / 4 + 255) / 256, n_rows, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Computes the shared expert `sigmoid(dot(x, sh.gate_inp)) * (down @ (silu(gate @ x) * (up @ x)))`
+/// and adds it in-place into `y`. Reuses `sc.gate_out`, `sc.up_out`, `sc.down_out`.
+pub fn Q4Moe.enc_shared_add(p: Q4Moe, e: Enc, w: Buf, sh: Q4MoeShared, sc: Q4MoeScratch, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    if n_rows == 0 || n_rows > sc.max_rows { fail GpuError { message: "Q4Moe shared: n_rows $n_rows out of range 1..${sc.max_rows}" } }
+    let n_embd = sh.gate.n_in
+    let n_ff_sh = sh.gate.n_out
+    if n_embd == 0 || n_embd % 256 != 0 || n_embd > sc.n_embd {
+        fail GpuError { message: "Q4Moe shared: invalid n_embd $n_embd" }
+    }
+    if n_ff_sh == 0 || n_ff_sh % 256 != 0 {
+        fail GpuError { message: "Q4Moe shared: n_ff_sh must be a positive multiple of 256, got $n_ff_sh" }
+    }
+    let routed_cap = sc.max_rows.to_u64() * sc.n_used.to_u64() * sc.n_ff.to_u64()
+    let sh_cap = sc.max_rows.to_u64() * sc.n_ff_sh.to_u64()
+    let mid_cap = if sh_cap > routed_cap { sh_cap } else { routed_cap }
+    if n_rows.to_u64() * n_ff_sh.to_u64() > mid_cap {
+        fail GpuError { message: "Q4Moe shared: scratch gate_out/up_out too small for ${n_rows}x${n_ff_sh}" }
+    }
+    if sh.up.n_in != n_embd || sh.up.n_out != n_ff_sh || sh.down.n_in != n_ff_sh || sh.down.n_out != n_embd {
+        fail GpuError { message: "Q4Moe shared: gate/up/down shape mismatch" }
+    }
+    if sh.gate_inp.ggml_type != 0 || sh.gate_inp.n_in != n_embd || sh.gate_inp.n_out != 1 || sh.gate_inp.row_bytes != n_embd * 4 {
+        fail GpuError { message: "Q4Moe shared: gate_inp must be F32 [1, $n_embd]" }
+    }
+
+    // gate and up in parallel
+    p.mm.enc(e, w, sh.gate, x, At { buf: sc.gate_out, off: 0 }, n_rows)?
+    p.mm.enc(e, w, sh.up, x, At { buf: sc.up_out, off: 0 }, n_rows)?
+    e.barrier()?
+
+    // swiglu in-place into sc.gate_out
+    let total_mid = n_rows * n_ff_sh
+    e.pipe(p.swiglu)?
+    e.buf(0, sc.gate_out, 0)?
+    e.buf(1, sc.up_out, 0)?
+    e.buf(2, sc.gate_out, 0)?
+    e.params(3, [total_mid, 1u32, 0u32])?
+    e.dispatch([(total_mid / 4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // down projection into sc.down_out
+    p.mm.enc(e, w, sh.down, At { buf: sc.gate_out, off: 0 }, At { buf: sc.down_out, off: 0 }, n_rows)?
+    e.barrier()?
+
+    // sigmoid gate and add into y
+    e.pipe(p.shexp_add)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, w, sh.gate_inp.off)?
+    e.buf(2, sc.down_out, 0)?
+    e.buf(3, y.buf, y.off)?
+    e.params(4, [n_rows, n_embd])?
+    e.dispatch([n_rows, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Full Qwen4 MoE block: routed experts (`enc_routed`) + shared expert with sigmoid gate (`enc_shared_add`).
+pub fn Q4Moe.enc(p: Q4Moe, e: Enc, w: Buf, mw: Q4MoeWeights, sh: Q4MoeShared, sc: Q4MoeScratch, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    p.enc_routed(e, w, mw, sc, x, y, n_rows)?
+    e.barrier()?
+    p.enc_shared_add(e, w, sh, sc, x, y, n_rows)?
+}

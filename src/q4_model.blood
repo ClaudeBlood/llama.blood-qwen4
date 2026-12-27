@@ -1,0 +1,1531 @@
+/// Qwen4 (`qwen4exp`) split GGUF loader, tensor shape validator, and page-aligned Metal window planner.
+/// Architecture metadata & tensor layout ported from `llama.cpp/src/models/qwen4exp.cpp` (llama.cpp, MIT).
+namespace bcpp
+
+/// Window index sentinel for tensors read on the CPU via `pread` (e.g. `token_embd`, or absent tensors).
+pub const Q4_WIN_CPU: u32 = 4_294_967_295u32
+
+/// Unused gap size between kept tensors that triggers a new window (avoids mapping skipped block 40).
+priv const Q4_GAP_SPLIT_BYTES: u64 = 16_777_216u64
+priv const Q4_MAX_PLE_NGRAM: u32 = 16u32
+priv const Q4_MAX_PLE_HEADS: u32 = 64u32
+priv const Q4_I32_MAX: u64 = 2_147_483_647u64
+
+/// One Qwen4 tensor (1D, 2D, or 3D expert stack).
+/// `win` indexes `Q4Model.windows`, or is `Q4_WIN_CPU` when read from file via `pread`.
+/// `off` is the byte offset inside `windows[win].buf`; `file_off` is the absolute file offset.
+@derive(Copy)
+pub struct Q4TensorRef {
+    pub win: u32
+    pub off: u64
+    pub file_off: u64
+    pub byte_len: u64
+    pub ggml_type: u32
+    pub n_in: u32
+    pub n_out: u32
+    pub n_exps: u32
+    pub row_bytes: u32
+    pub exp_bytes: u64
+}
+
+pub fn q4_none_ref() -> Q4TensorRef {
+    Q4TensorRef { win: Q4_WIN_CPU, off: 0, file_off: 0, byte_len: 0, ggml_type: 0, n_in: 0, n_out: 0, n_exps: 0, row_bytes: 0, exp_bytes: 0 }
+}
+
+pub fn Q4TensorRef.is_present(t: Q4TensorRef) -> bool { t.n_in > 0 }
+
+@derive(Copy)
+pub struct Q4WindowPlan {
+    pub file_off: u64
+    pub len: u64
+}
+
+@derive(Copy)
+pub struct Q4Window {
+    pub buf: Buf
+    pub file_off: u64
+    pub len: u64
+}
+
+pub fn Q4TensorRef.at(t: Q4TensorRef, windows: [Q4Window]) -> At fails { GpuError } {
+    if t.win == Q4_WIN_CPU || t.win.to_u64() >= windows.len() {
+        fail GpuError { message: "tensor is not mapped in a GPU window (win=${t.win})" }
+    }
+    At { buf: windows[t.win.to_u64()].buf, off: t.off }
+}
+
+pub struct Q4Config {
+    pub block_count: u32
+    pub nextn_predict_layers: u32
+    pub layers: u32
+    pub context_length: u32
+    pub n_embd: u32
+    pub heads: u32
+    pub kv_heads: u32
+    pub key_dim: u32
+    pub val_dim: u32
+    pub n_vocab: u32
+    pub bos: u32
+    pub eos: u32
+    pub rope_base: f32
+    pub rope_dim: u32
+    pub rope_sections: [u32; 4]
+    pub norm_eps: f32
+    pub n_expert: u32
+    pub n_expert_used: u32
+    pub n_ff_exp: u32
+    pub n_ff_shexp: u32
+    pub ssm_conv_kernel: u32
+    pub ssm_state_size: u32
+    pub ssm_group_count: u32
+    pub ssm_dt_rank: u32
+    pub ssm_inner_size: u32
+    pub hc_mult: u32
+    pub hc_low_rank: u32
+    pub indexer_heads: u32
+    pub indexer_head_dim: u32
+    pub indexer_top_k: u32
+    pub indexer_kpool: u32
+    pub is_recurrent: Vec<bool>
+    pub compress_ratios: Vec<u32>
+    pub has_ple: bool
+    pub ple_layer: u32
+    pub ple_ngram_size: u32
+    pub ple_heads_per_ngram: u32
+    pub ple_n_heads: u32
+    pub ple_head_dim: u32
+    pub ple_conv_kernel: u32
+    pub ple_eos_token_id: u32
+    pub ple_image_token_id: u32
+    pub ple_multipliers: Vec<u64>
+    pub ple_head_offsets: Vec<u32>
+    pub ple_head_vocab_sizes: Vec<u32>
+    pub split_count: u32
+    pub split_no: u32
+    pub split_tensors_count: u32
+    pub data_offset: u64
+}
+
+@derive(Copy)
+pub struct Q4Layer {
+    pub is_recurrent: bool
+    pub has_ple: bool
+    pub hc_attn_norm: Q4TensorRef
+    pub hc_attn_up: Q4TensorRef
+    pub hc_attn_down_inject: Q4TensorRef
+    pub hc_attn_down: Q4TensorRef
+    pub hc_attn_inject: Q4TensorRef
+    pub hc_ffn_norm: Q4TensorRef
+    pub hc_ffn_up: Q4TensorRef
+    pub hc_ffn_down_inject: Q4TensorRef
+    pub hc_ffn_down: Q4TensorRef
+    pub hc_ffn_inject: Q4TensorRef
+    pub attn_qkv_gate: Q4TensorRef
+    pub attn_qkv: Q4TensorRef
+    pub attn_gate: Q4TensorRef
+    pub ssm_conv1d: Q4TensorRef
+    pub ssm_dt: Q4TensorRef
+    pub ssm_a: Q4TensorRef
+    pub ssm_beta_alpha: Q4TensorRef
+    pub ssm_beta: Q4TensorRef
+    pub ssm_alpha: Q4TensorRef
+    pub ssm_norm: Q4TensorRef
+    pub ssm_out: Q4TensorRef
+    pub attn_q: Q4TensorRef
+    pub attn_k: Q4TensorRef
+    pub attn_v: Q4TensorRef
+    pub attn_output: Q4TensorRef
+    pub attn_q_norm: Q4TensorRef
+    pub attn_k_norm: Q4TensorRef
+    pub indexer_q_proj: Q4TensorRef
+    pub indexer_k_proj: Q4TensorRef
+    pub indexer_q_norm: Q4TensorRef
+    pub indexer_k_norm: Q4TensorRef
+    pub ple_key: Q4TensorRef
+    pub ple_value: Q4TensorRef
+    pub ple_norm_key: Q4TensorRef
+    pub ple_norm_query: Q4TensorRef
+    pub ple_norm_conv: Q4TensorRef
+    pub ple_conv1d: Q4TensorRef
+    pub ffn_gate_inp: Q4TensorRef
+    pub ffn_gate_exps: Q4TensorRef
+    pub ffn_up_exps: Q4TensorRef
+    pub ffn_down_exps: Q4TensorRef
+    pub ffn_gate_inp_shexp: Q4TensorRef
+    pub ffn_gate_shexp: Q4TensorRef
+    pub ffn_up_shexp: Q4TensorRef
+    pub ffn_down_shexp: Q4TensorRef
+}
+
+/// MTP (Multi-Token Prediction, block `config.layers`) weights: one full-attention QSA+MoE block plus projection & head.
+/// Tensor layout and shapes ported from `llama.cpp/src/models/qwen4exp.cpp` (llama.cpp, MIT), `load_arch_tensors`.
+@derive(Copy)
+pub struct Q4MtpBlock {
+    pub layer: Q4Layer
+    pub eh_proj: Q4TensorRef
+    pub enorm: Q4TensorRef
+    pub hnorm: Q4TensorRef
+    pub hc_head_norm: Q4TensorRef
+    pub hc_head_down: Q4TensorRef
+    pub hc_head_up: Q4TensorRef
+}
+
+pub struct Q4Weights {
+    /// Kept on CPU (`win == Q4_WIN_CPU`) when `output.weight` is separate, so it does not consume GPU RAM.
+    pub token_embd: Q4TensorRef
+    pub output_hc_norm: Q4TensorRef
+    pub output_hc_down: Q4TensorRef
+    pub output_hc_up: Q4TensorRef
+    pub output: Q4TensorRef
+    pub layers: Vec<Q4Layer>
+    pub mtp: Option<Q4MtpBlock>
+}
+
+pub struct Q4PleTableMeta {
+    pub path: str
+    pub file_len: u64
+    pub data_offset: u64
+    pub table: Q4TensorRef
+    pub has_scale: bool
+    pub scale_off: u64
+}
+
+pub struct Q4Meta {
+    pub config: Q4Config
+    pub weights: Q4Weights
+    pub windows: Vec<Q4WindowPlan>
+    pub names: Vec<str>
+    pub skipped_tensors: u64
+    pub mtp_error: Option<str>
+}
+
+pub struct Q4Model {
+    pub config: Q4Config
+    pub path: str
+    pub file_len: u64
+    pub head: Vec<u8>
+    pub windows: Vec<Q4Window>
+    pub weights: Q4Weights
+    pub ple_meta: Option<Q4PleTableMeta>
+    pub mtp_error: Option<str>
+}
+
+priv fn q4_pad5(n: u32) -> str {
+    let s = "$n"
+    let out: str = ""
+    while out.len() + s.len() < 5 { out.push("0") }
+    out.push(s)
+    out
+}
+
+/// Derives the path of split part `part_no` (1-based, e.g. 2 of 2) from part 1's path
+/// (`...-00001-of-00002.gguf` -> `...-00002-of-00002.gguf`).
+pub fn q4_split_path(path: str, part_no: u32, split_count: u32) -> str fails { GpuError } {
+    if part_no == 0 || split_count == 0 || part_no > split_count {
+        fail GpuError { message: "invalid GGUF split part $part_no of $split_count" }
+    }
+    let want_suffix = "-00001-of-${q4_pad5(split_count)}.gguf"
+    if !path.ends_with(want_suffix) {
+        fail GpuError { message: "split GGUF path $path must end with $want_suffix" }
+    }
+    let prefix_len = path.len() - want_suffix.len()
+    let out = path[0..prefix_len].clone()
+    out.push("-${q4_pad5(part_no)}-of-${q4_pad5(split_count)}.gguf")
+    out
+}
+
+priv fn q4_kv_u32(head: [u8], key: str) -> Option<u32> {
+    let .Some(e) = gguf.find_kv(head, key) else { return .None }
+    match e.value_type {
+        .Uint8 => match e.as_u8(head) { .Some(v) => .Some(v.to_u32()), .None => .None },
+        .Uint16 => match e.as_u16(head) { .Some(v) => .Some(v.to_u32()), .None => .None },
+        .Uint32 => e.as_u32(head),
+        .Int32 => {
+            let .Some(v) = e.as_i32(head) else { return .None }
+            if v < 0 { .None } else { .Some(v.to_u32()) }
+        }
+        .Uint64 => {
+            let .Some(v) = e.as_u64(head) else { return .None }
+            if v > 4_294_967_295u64 { .None } else { .Some(v.to_u32()) }
+        }
+        _ => .None,
+    }
+}
+
+priv fn q4_need_u32(head: [u8], key: str) -> u32 fails { GpuError } {
+    let .Some(v) = q4_kv_u32(head, key) else { fail GpuError { message: "missing or invalid GGUF key $key" } }
+    v
+}
+
+priv fn q4_need_nonzero(head: [u8], key: str) -> u32 fails { GpuError } {
+    let v = q4_need_u32(head, key)?
+    if v == 0 { fail GpuError { message: "GGUF key $key must be greater than zero" } }
+    v
+}
+
+priv fn q4_need_f32(head: [u8], key: str) -> f32 fails { GpuError } {
+    let .Some(v) = gguf.get_f32(head, key) else { fail GpuError { message: "missing GGUF key $key" } }
+    if !std.f32.is_finite(v) { fail GpuError { message: "GGUF key $key must be finite" } }
+    v
+}
+
+priv fn q4_read_u32_array(head: [u8], key: str) -> Option<Vec<u32>> fails { GpuError } {
+    let .Some(a) = gguf.get_array_info(head, key) else { return .None }
+    let esz = a.elem_type.scalar_size()
+    if esz == 0 || a.count > (head.len() - a.data_offset) / esz {
+        fail GpuError { message: "bad array metadata in GGUF key $key" }
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(a.count)
+    for i in 0u64..a.count {
+        let off = a.data_offset + i * esz
+        let val: u32 = match a.elem_type {
+            .Uint32 => std.bytes.load_u32_le(head, off),
+            .Int32 => {
+                let x = std.bytes.load_u32_le(head, off).to_i32()
+                if x < 0 { fail GpuError { message: "negative entry in GGUF key $key" } }
+                x.to_u32()
+            }
+            .Uint64 => {
+                let x = std.bytes.load_u64_le(head, off)
+                if x > 4_294_967_295u64 { fail GpuError { message: "value overflow in GGUF key $key" } }
+                x.to_u32()
+            }
+            .Int64 => {
+                let x = std.bytes.load_u64_le(head, off).to_i64()
+                if x < 0 || x > 4_294_967_295i64 { fail GpuError { message: "value out of range in GGUF key $key" } }
+                x.to_u32()
+            }
+            _ => fail GpuError { message: "unsupported array element type in GGUF key $key" },
+        }
+        out.push(val)
+    }
+    .Some(move out)
+}
+
+priv fn q4_read_u64_array(head: [u8], key: str) -> Option<Vec<u64>> fails { GpuError } {
+    let .Some(a) = gguf.get_array_info(head, key) else { return .None }
+    let esz = a.elem_type.scalar_size()
+    if esz == 0 || a.count > (head.len() - a.data_offset) / esz {
+        fail GpuError { message: "bad array metadata in GGUF key $key" }
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(a.count)
+    for i in 0u64..a.count {
+        let off = a.data_offset + i * esz
+        let val: u64 = match a.elem_type {
+            .Uint64 => std.bytes.load_u64_le(head, off),
+            .Int64 => {
+                let x = std.bytes.load_u64_le(head, off).to_i64()
+                if x < 0 { fail GpuError { message: "negative entry in GGUF key $key" } }
+                x.to_u64()
+            }
+            .Uint32 => std.bytes.load_u32_le(head, off).to_u64(),
+            .Int32 => {
+                let x = std.bytes.load_u32_le(head, off).to_i32()
+                if x < 0 { fail GpuError { message: "negative entry in GGUF key $key" } }
+                x.to_u64()
+            }
+            _ => fail GpuError { message: "unsupported array element type in GGUF key $key" },
+        }
+        out.push(val)
+    }
+    .Some(move out)
+}
+
+priv fn q4_read_bool_array(head: [u8], key: str) -> Option<Vec<bool>> fails { GpuError } {
+    let .Some(a) = gguf.get_array_info(head, key) else { return .None }
+    if a.elem_type != gguf.ValueType.Bool || a.count > head.len() - a.data_offset {
+        fail GpuError { message: "bad bool array in GGUF key $key" }
+    }
+    let out: Vec<bool> = Vec.with_capacity<bool>(a.count)
+    for i in 0u64..a.count {
+        let b = head[a.data_offset + i]
+        if b > 1u8 { fail GpuError { message: "invalid bool byte in GGUF key $key" } }
+        out.push(b == 1u8)
+    }
+    .Some(move out)
+}
+
+/// Human-readable GGML type name for error messages.
+pub fn q4_type_name(t: u32) -> str {
+    match t {
+        0 => "F32"
+        1 => "F16"
+        2 => "Q4_0"
+        3 => "Q4_1"
+        6 => "Q5_0"
+        7 => "Q5_1"
+        8 => "Q8_0"
+        10 => "Q2_K"
+        11 => "Q3_K"
+        12 => "Q4_K"
+        13 => "Q5_K"
+        14 => "Q6_K"
+        16 => "IQ2_XXS"
+        17 => "IQ2_XS"
+        18 => "IQ3_XXS"
+        19 => "IQ1_S"
+        20 => "IQ4_NL"
+        21 => "IQ3_S"
+        22 => "IQ2_S"
+        23 => "IQ4_XS"
+        29 => "IQ1_M"
+        30 => "BF16"
+        _ => "unknown"
+    }
+}
+
+/// Matrix weight types supported for Qwen4 trunk linear projections and experts.
+priv fn q4_weight_type_ok(t: u32) -> bool {
+    t == 0 || t == 1 || t == 2 || t == 3 || t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14
+        || t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 30
+}
+
+priv fn q4_conv_type_ok(t: u32) -> bool { t == 0 || t == 1 || t == 30 }
+
+priv fn q4_parse_config(head: [u8], data_offset: u64) -> Q4Config fails { GpuError } {
+    let .Some(arch) = gguf.get_str(head, "general.architecture") else {
+        fail GpuError { message: "missing GGUF key general.architecture" }
+    }
+    if arch != "qwen4exp" {
+        fail GpuError { message: "unsupported architecture $arch, want qwen4exp" }
+    }
+    let split_count = q4_kv_u32(head, "split.count") ?? 1u32
+    let split_no = q4_kv_u32(head, "split.no") ?? 0u32
+    let split_tensors_count = q4_kv_u32(head, "split.tensors.count") ?? 0u32
+    if split_count == 0 || split_no >= split_count {
+        fail GpuError { message: "invalid split metadata: split.no=$split_no split.count=$split_count" }
+    }
+    if split_no != 0 {
+        fail GpuError { message: "expected first split file (split.no=0), got split.no=$split_no" }
+    }
+    let block_count = q4_need_nonzero(head, "qwen4exp.block_count")?
+    let nextn = q4_kv_u32(head, "qwen4exp.nextn_predict_layers") ?? 0u32
+    if nextn >= block_count {
+        fail GpuError { message: "qwen4exp.nextn_predict_layers ($nextn) >= block_count ($block_count)" }
+    }
+    let layers = block_count - nextn
+    let context_length = q4_kv_u32(head, "qwen4exp.context_length") ?? 0u32
+    let n_embd = q4_need_nonzero(head, "qwen4exp.embedding_length")?
+    let heads = q4_need_nonzero(head, "qwen4exp.attention.head_count")?
+    let kv_heads = q4_need_nonzero(head, "qwen4exp.attention.head_count_kv")?
+    if heads % kv_heads != 0 {
+        fail GpuError { message: "head count $heads is not a multiple of KV head count $kv_heads" }
+    }
+    let key_dim = q4_kv_u32(head, "qwen4exp.attention.key_length") ?? (n_embd / heads)
+    let val_dim = q4_kv_u32(head, "qwen4exp.attention.value_length") ?? key_dim
+    if key_dim == 0 || val_dim == 0 || key_dim % 2 != 0 {
+        fail GpuError { message: "invalid attention head dims key=$key_dim val=$val_dim" }
+    }
+    let rope_base = q4_need_f32(head, "qwen4exp.rope.freq_base")?
+    let rope_dim = q4_kv_u32(head, "qwen4exp.rope.dimension_count") ?? key_dim
+    let rope_sections: [u32; 4] = [0u32, 0, 0, 0]
+    if q4_read_u32_array(head, "qwen4exp.rope.dimension_sections")? is .Some(sec) {
+        if sec.len() < 4 { fail GpuError { message: "qwen4exp.rope.dimension_sections has ${sec.len()} entries, need 4" } }
+        for i in 0u64..4 { rope_sections[i] = sec[i] }
+    }
+    let norm_eps = q4_need_f32(head, "qwen4exp.attention.layer_norm_rms_epsilon")?
+    let n_expert = q4_kv_u32(head, "qwen4exp.expert_count") ?? 0u32
+    let n_expert_used = q4_kv_u32(head, "qwen4exp.expert_used_count") ?? 0u32
+    if n_expert > 0 && (n_expert_used == 0 || n_expert_used > n_expert) {
+        fail GpuError { message: "invalid expert counts: n_expert=$n_expert used=$n_expert_used" }
+    }
+    let n_ff_exp: u32 = if q4_kv_u32(head, "qwen4exp.expert_feed_forward_length") is .Some(v) {
+        v
+    } else if q4_read_u32_array(head, "qwen4exp.expert_feed_forward_length")? is .Some(arr) {
+        if arr.is_empty() { fail GpuError { message: "empty qwen4exp.expert_feed_forward_length" } }
+        arr[0]
+    } else { 0u32 }
+    let n_ff_shexp = q4_kv_u32(head, "qwen4exp.expert_shared_feed_forward_length") ?? 0u32
+    if n_expert > 0 && (n_ff_exp == 0 || n_ff_shexp == 0) {
+        fail GpuError { message: "missing MoE feed-forward lengths (exp=$n_ff_exp shexp=$n_ff_shexp)" }
+    }
+    let ssm_conv_kernel = q4_need_nonzero(head, "qwen4exp.ssm.conv_kernel")?
+    let ssm_state_size = q4_need_nonzero(head, "qwen4exp.ssm.state_size")?
+    let ssm_group_count = q4_need_nonzero(head, "qwen4exp.ssm.group_count")?
+    let ssm_dt_rank = q4_need_nonzero(head, "qwen4exp.ssm.time_step_rank")?
+    let ssm_inner_size = q4_need_nonzero(head, "qwen4exp.ssm.inner_size")?
+    let hc_mult = q4_need_u32(head, "qwen4exp.hyper_connection.count")?
+    if hc_mult <= 1 { fail GpuError { message: "qwen4exp.hyper_connection.count must be > 1, got $hc_mult" } }
+    let hc_low_rank = q4_need_nonzero(head, "qwen4exp.hyper_connection.low_rank")?
+    let indexer_heads = q4_need_nonzero(head, "qwen4exp.attention.indexer.head_count")?
+    let indexer_head_dim = q4_need_nonzero(head, "qwen4exp.attention.indexer.key_length")?
+    let indexer_top_k = q4_need_nonzero(head, "qwen4exp.attention.indexer.top_k")?
+
+    let is_recurrent: Vec<bool> = []
+    if q4_read_bool_array(head, "qwen4exp.attention.recurrent_layers")? is .Some(rec) {
+        if rec.len() < layers.to_u64() {
+            fail GpuError { message: "qwen4exp.attention.recurrent_layers too short (${rec.len()} < $layers)" }
+        }
+        for i in 0u64..layers.to_u64() { is_recurrent.push(rec[i]) }
+    } else {
+        let interval = q4_kv_u32(head, "qwen4exp.full_attention_interval") ?? 4u32
+        if interval == 0 { fail GpuError { message: "qwen4exp.full_attention_interval must be > 0" } }
+        for i in 0u32..layers { is_recurrent.push((i + 1) % interval != 0) }
+    }
+    let compress_ratios: Vec<u32> = Vec.filled(layers.to_u64(), 0u32)
+    let kpool: u32 = 0
+    if q4_read_u32_array(head, "qwen4exp.attention.compress_ratios")? is .Some(cr) {
+        if cr.len() < layers.to_u64() {
+            fail GpuError { message: "qwen4exp.attention.compress_ratios too short (${cr.len()} < $layers)" }
+        }
+        for i in 0u64..layers.to_u64() {
+            let r = cr[i]
+            compress_ratios[i] = r
+            if r > 0 {
+                if kpool != 0 && r != kpool {
+                    fail GpuError { message: "QSA layers must share one compress ratio, got $kpool and $r" }
+                }
+                kpool = r
+            }
+        }
+    }
+    if kpool == 1 || (kpool > 0 && indexer_top_k % kpool != 0) {
+        fail GpuError { message: "QSA compress ratio $kpool must be > 1 and divide top_k $indexer_top_k" }
+    }
+
+    // PLE metadata
+    let has_ple = false
+    let ple_layer: u32 = 0
+    let ple_ngram_size: u32 = 0
+    let ple_heads_per_ngram: u32 = 0
+    let ple_n_heads: u32 = 0
+    let ple_head_dim: u32 = 0
+    let ple_conv_kernel: u32 = 0
+    let ple_eos_token_id: u32 = 0
+    let ple_image_token_id: u32 = 0
+    let ple_multipliers: Vec<u64> = []
+    let ple_head_offsets: Vec<u32> = []
+    let ple_head_vocab_sizes: Vec<u32> = []
+    if q4_read_u32_array(head, "qwen4exp.ple.layers")? is .Some(pl) {
+        if !pl.is_empty() {
+            if pl.len() != 1 { fail GpuError { message: "only one PLE layer is supported, got ${pl.len()}" } }
+            ple_layer = pl[0]
+            if ple_layer >= layers { fail GpuError { message: "PLE layer $ple_layer out of range (layers=$layers)" } }
+            if !is_recurrent[ple_layer.to_u64()] { fail GpuError { message: "PLE layer $ple_layer must be recurrent" } }
+            has_ple = true
+            ple_ngram_size = q4_need_u32(head, "qwen4exp.ple.ngram_size")?
+            if ple_ngram_size < 2 || ple_ngram_size > Q4_MAX_PLE_NGRAM {
+                fail GpuError { message: "PLE ngram_size $ple_ngram_size out of range 2..=$Q4_MAX_PLE_NGRAM" }
+            }
+            ple_heads_per_ngram = q4_need_nonzero(head, "qwen4exp.ple.heads_per_ngram")?
+            let nh = (ple_ngram_size - 1).to_u64() * ple_heads_per_ngram.to_u64()
+            if nh == 0 || nh > Q4_MAX_PLE_HEADS.to_u64() {
+                fail GpuError { message: "PLE head count $nh out of range" }
+            }
+            ple_n_heads = nh.to_u32()
+            ple_head_dim = q4_need_nonzero(head, "qwen4exp.embedding_length_per_layer_input")?
+            ple_conv_kernel = q4_need_nonzero(head, "qwen4exp.ple.conv_kernel")?
+            ple_eos_token_id = q4_need_u32(head, "qwen4exp.ple.eos_token_id")?
+            ple_image_token_id = q4_kv_u32(head, "qwen4exp.ple.image_token_id") ?? ple_eos_token_id
+            let .Some(mults) = q4_read_u64_array(head, "qwen4exp.ple.layer_multipliers")? else {
+                fail GpuError { message: "missing GGUF key qwen4exp.ple.layer_multipliers" }
+            }
+            if mults.len() < ple_ngram_size.to_u64() {
+                fail GpuError { message: "qwen4exp.ple.layer_multipliers too short (${mults.len()} < $ple_ngram_size)" }
+            }
+            for i in 0u64..ple_ngram_size.to_u64() { ple_multipliers.push(mults[i]) }
+            let .Some(offs) = q4_read_u64_array(head, "qwen4exp.ple.head_offsets")? else {
+                fail GpuError { message: "missing GGUF key qwen4exp.ple.head_offsets" }
+            }
+            let .Some(vszs) = q4_read_u64_array(head, "qwen4exp.ple.head_vocab_sizes")? else {
+                fail GpuError { message: "missing GGUF key qwen4exp.ple.head_vocab_sizes" }
+            }
+            if offs.len() < nh || vszs.len() < nh {
+                fail GpuError { message: "PLE head offset/vocab arrays too short (need $nh)" }
+            }
+            for h in 0u64..nh {
+                if vszs[h] == 0 || offs[h] > Q4_I32_MAX || vszs[h] > Q4_I32_MAX || offs[h] + vszs[h] > Q4_I32_MAX {
+                    fail GpuError { message: "PLE head $h range [${offs[h]}..+${vszs[h]}] exceeds i32 limit" }
+                }
+                ple_head_offsets.push(offs[h].to_u32())
+                ple_head_vocab_sizes.push(vszs[h].to_u32())
+            }
+        }
+    }
+
+    let eos = q4_need_u32(head, "tokenizer.ggml.eos_token_id")?
+    let bos = bos_id(head, eos)?
+    Q4Config {
+        block_count: block_count,
+        nextn_predict_layers: nextn,
+        layers: layers,
+        context_length: context_length,
+        n_embd: n_embd,
+        heads: heads,
+        kv_heads: kv_heads,
+        key_dim: key_dim,
+        val_dim: val_dim,
+        n_vocab: 0,
+        bos: bos,
+        eos: eos,
+        rope_base: rope_base,
+        rope_dim: rope_dim,
+        rope_sections: rope_sections,
+        norm_eps: norm_eps,
+        n_expert: n_expert,
+        n_expert_used: n_expert_used,
+        n_ff_exp: n_ff_exp,
+        n_ff_shexp: n_ff_shexp,
+        ssm_conv_kernel: ssm_conv_kernel,
+        ssm_state_size: ssm_state_size,
+        ssm_group_count: ssm_group_count,
+        ssm_dt_rank: ssm_dt_rank,
+        ssm_inner_size: ssm_inner_size,
+        hc_mult: hc_mult,
+        hc_low_rank: hc_low_rank,
+        indexer_heads: indexer_heads,
+        indexer_head_dim: indexer_head_dim,
+        indexer_top_k: indexer_top_k,
+        indexer_kpool: kpool,
+        is_recurrent: is_recurrent,
+        compress_ratios: compress_ratios,
+        has_ple: has_ple,
+        ple_layer: ple_layer,
+        ple_ngram_size: ple_ngram_size,
+        ple_heads_per_ngram: ple_heads_per_ngram,
+        ple_n_heads: ple_n_heads,
+        ple_head_dim: ple_head_dim,
+        ple_conv_kernel: ple_conv_kernel,
+        ple_eos_token_id: ple_eos_token_id,
+        ple_image_token_id: ple_image_token_id,
+        ple_multipliers: ple_multipliers,
+        ple_head_offsets: ple_head_offsets,
+        ple_head_vocab_sizes: ple_head_vocab_sizes,
+        split_count: split_count,
+        split_no: split_no,
+        split_tensors_count: split_tensors_count,
+        data_offset: data_offset,
+    }
+}
+
+priv fn q4_to_ref(t: gguf.TensorInfo, data_offset: u64) -> Q4TensorRef fails { GpuError } {
+    if t.n_dims == 0 || t.n_dims > 4 {
+        fail GpuError { message: "unsupported tensor rank ${t.n_dims}" }
+    }
+    if t.n_dims == 4 && t.dims[3] != 1 {
+        fail GpuError { message: "unexpected 4th dimension ${t.dims[3]}" }
+    }
+    let d0 = t.dims[0]
+    let d1 = if t.n_dims >= 2 { t.dims[1] } else { 1u64 }
+    let d2 = if t.n_dims >= 3 { t.dims[2] } else { 1u64 }
+    if d0 > 4_294_967_295u64 || d1 > 4_294_967_295u64 || d2 > 4_294_967_295u64 {
+        fail GpuError { message: "tensor dimension exceeds u32" }
+    }
+    let rows_total = d1 * d2
+    if rows_total == 0 || t.byte_len % rows_total != 0 {
+        fail GpuError { message: "tensor byte_len ${t.byte_len} not divisible by rows $rows_total" }
+    }
+    let rb = t.byte_len / rows_total
+    if rb > 4_294_967_295u64 { fail GpuError { message: "row_bytes exceeds u32" } }
+    Q4TensorRef {
+        win: Q4_WIN_CPU,
+        off: 0,
+        file_off: data_offset + t.offset,
+        byte_len: t.byte_len,
+        ggml_type: t.elem_type,
+        n_in: d0.to_u32(),
+        n_out: d1.to_u32(),
+        n_exps: d2.to_u32(),
+        row_bytes: rb.to_u32(),
+        exp_bytes: rb * d1,
+    }
+}
+
+/// Returns `Some(block_index)` when `name` starts with `"blk.<num>."`, else `None`.
+priv fn q4_block_index(name: str) -> Option<u32> {
+    if !name.starts_with("blk.") { return .None }
+    let b = std.bytes.of_str(name)
+    let i: u64 = 4
+    let v: u64 = 0
+    let digits: u64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        v = v * 10 + (b[i] - '0').to_u64()
+        if v > 4_294_967_295u64 { return .None }
+        digits += 1
+        i += 1
+    }
+    if digits == 0 || i >= b.len() || b[i] != '.' { return .None }
+    .Some(v.to_u32())
+}
+
+@derive(Copy)
+priv struct SpanRec {
+    start: u64
+    end: u64
+    idx: u64
+}
+
+priv fn q4_check_no_overlaps(names: [str], refs: [Q4TensorRef]) -> () fails { GpuError } {
+    let n = refs.len()
+    if n < 2 { return }
+    let spans: Vec<SpanRec> = Vec.with_capacity<SpanRec>(n)
+    for i in 0u64..n {
+        let r = refs[i]
+        spans.push(SpanRec { start: r.file_off, end: r.file_off + r.byte_len, idx: i })
+    }
+    std.slice.sort_by(mut spans.view_of_mut(), |a, b| {
+        if a.start < b.start { .Less } else if a.start > b.start { .Greater } else if a.end < b.end { .Less } else if a.end > b.end { .Greater } else { .Equal }
+    })
+    for i in 1u64..n {
+        if spans[i].start < spans[i - 1].end {
+            fail GpuError { message: "overlapping tensor payloads: ${names[spans[i - 1].idx]} and ${names[spans[i].idx]}" }
+        }
+    }
+}
+
+priv fn q4_need_tensor(index: Map<str, u64>, refs: [Q4TensorRef], name: str) -> Q4TensorRef fails { GpuError } {
+    let .Some(i) = index.lookup(name) else { fail GpuError { message: "missing tensor $name" } }
+    refs[i]
+}
+
+priv fn q4_need_weight(index: Map<str, u64>, refs: [Q4TensorRef], name: str, want_in: u32, want_out: u32) -> Q4TensorRef fails { GpuError } {
+    let t = q4_need_tensor(index, refs, name)?
+    if !q4_weight_type_ok(t.ggml_type) {
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${q4_type_name(t.ggml_type)}) in $name" }
+    }
+    if t.n_in != want_in || t.n_out != want_out || t.n_exps != 1 {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}, ${t.n_exps}] for $name, want [$want_in, $want_out, 1]" }
+    }
+    t
+}
+
+priv fn q4_need_vec(index: Map<str, u64>, refs: [Q4TensorRef], name: str, want_in: u32) -> Q4TensorRef fails { GpuError } {
+    let t = q4_need_tensor(index, refs, name)?
+    if t.ggml_type != 0 {
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${q4_type_name(t.ggml_type)}) in $name, want F32" }
+    }
+    if t.n_in != want_in || t.n_out != 1 || t.n_exps != 1 {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}, ${t.n_exps}] for $name, want [$want_in, 1, 1]" }
+    }
+    t
+}
+
+/// HC and PLE group norms accept `[n_embd * hc]` (flat 1D) or `[n_embd, hc]` (2D), F32.
+priv fn q4_need_hc_norm(index: Map<str, u64>, refs: [Q4TensorRef], name: str, n_embd: u32, hc: u32) -> Q4TensorRef fails { GpuError } {
+    let t = q4_need_tensor(index, refs, name)?
+    if t.ggml_type != 0 {
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${q4_type_name(t.ggml_type)}) in $name, want F32" }
+    }
+    let flat = t.n_in == n_embd * hc && t.n_out == 1 && t.n_exps == 1
+    let grouped = t.n_in == n_embd && t.n_out == hc && t.n_exps == 1
+    if !flat && !grouped {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}, ${t.n_exps}] for $name, want [${n_embd * hc}, 1, 1] or [$n_embd, $hc, 1]" }
+    }
+    t
+}
+
+priv fn q4_need_exps(index: Map<str, u64>, refs: [Q4TensorRef], name: str, want_in: u32, want_out: u32, want_exps: u32) -> Q4TensorRef fails { GpuError } {
+    let t = q4_need_tensor(index, refs, name)?
+    if !q4_weight_type_ok(t.ggml_type) {
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${q4_type_name(t.ggml_type)}) in $name" }
+    }
+    if t.n_in != want_in || t.n_out != want_out || t.n_exps != want_exps {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}, ${t.n_exps}] for $name, want [$want_in, $want_out, $want_exps]" }
+    }
+    t
+}
+
+/// Conv1d weights: `[kernel, channels]` (2D) or `[kernel, 1, channels]` (3D), F32/F16/BF16.
+priv fn q4_need_conv(index: Map<str, u64>, refs: [Q4TensorRef], name: str, kern: u32, channels: u32) -> Q4TensorRef fails { GpuError } {
+    let t = q4_need_tensor(index, refs, name)?
+    if !q4_conv_type_ok(t.ggml_type) {
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${q4_type_name(t.ggml_type)}) in $name, want F32/F16/BF16" }
+    }
+    let ok2d = t.n_in == kern && t.n_out == channels && t.n_exps == 1
+    let ok3d = t.n_in == kern && t.n_out == 1 && t.n_exps == channels
+    if !ok2d && !ok3d {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}, ${t.n_exps}] for $name, want [$kern, $channels, 1] or [$kern, 1, $channels]" }
+    }
+    t
+}
+
+priv fn q4_align_down(off: u64, page: u64) -> u64 { (off / page) * page }
+
+priv fn q4_align_up(off: u64, page: u64) -> u64 {
+    let rem = off % page
+    if rem == 0 { off } else { off + (page - rem) }
+}
+
+/// Plans page-aligned Metal windows over `gpu_refs` (each tensor fully inside one window, cut strictly between tensors).
+/// Unused gaps `>= gap_split` (such as skipped block 40) also start a fresh window to save GPU memory.
+pub fn plan_q4_windows(gpu_refs: [Q4TensorRef], file_len: u64, page_size: u64, max_window: u64) -> Vec<Q4WindowPlan> fails { GpuError } {
+    if page_size == 0 || (page_size & (page_size - 1)) != 0 {
+        fail GpuError { message: "invalid page size $page_size" }
+    }
+    if max_window < page_size {
+        fail GpuError { message: "max_window ($max_window) smaller than page size ($page_size)" }
+    }
+    let spans: Vec<SpanRec> = Vec.with_capacity<SpanRec>(gpu_refs.len())
+    for i in 0u64..gpu_refs.len() {
+        let r = gpu_refs[i]
+        if r.n_in == 0 || r.byte_len == 0 { continue }
+        spans.push(SpanRec { start: r.file_off, end: r.file_off + r.byte_len, idx: i })
+    }
+    if spans.is_empty() { return [] }
+    std.slice.sort_by(mut spans.view_of_mut(), |a, b| {
+        if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal }
+    })
+    let out: Vec<Q4WindowPlan> = []
+    let cur_win_start: u64 = q4_align_down(spans[0].start, page_size)
+    let cur_win_end: u64 = std.num.min(file_len, q4_align_up(spans[0].end, page_size))
+    let prev_end: u64 = spans[0].end
+    if cur_win_end - cur_win_start > max_window {
+        fail GpuError { message: "single tensor (${cur_win_end - cur_win_start} bytes aligned) exceeds max Metal buffer $max_window" }
+    }
+    for i in 1u64..spans.len() {
+        let s = spans[i].start
+        let e = spans[i].end
+        let aligned_s = q4_align_down(s, page_size)
+        let aligned_e = std.num.min(file_len, q4_align_up(e, page_size))
+        let big_gap = s > prev_end && (s - prev_end) >= Q4_GAP_SPLIT_BYTES
+        let too_big = aligned_e > cur_win_start && (aligned_e - cur_win_start) > max_window
+        if big_gap || too_big {
+            out.push(Q4WindowPlan { file_off: cur_win_start, len: cur_win_end - cur_win_start })
+            cur_win_start = aligned_s
+            cur_win_end = aligned_e
+            if cur_win_end - cur_win_start > max_window {
+                fail GpuError { message: "single tensor (${cur_win_end - cur_win_start} bytes aligned) exceeds max Metal buffer $max_window" }
+            }
+        } else {
+            if aligned_e > cur_win_end { cur_win_end = aligned_e }
+        }
+        if e > prev_end { prev_end = e }
+    }
+    out.push(Q4WindowPlan { file_off: cur_win_start, len: cur_win_end - cur_win_start })
+    out
+}
+
+priv fn q4_assign_win(t: Q4TensorRef, wins: [Q4WindowPlan]) -> Q4TensorRef fails { GpuError } {
+    if t.n_in == 0 { return t }
+    let end = t.file_off + t.byte_len
+    for i in 0u64..wins.len() {
+        let w = wins[i]
+        if t.file_off >= w.file_off && end <= w.file_off + w.len {
+            let out = t
+            out.win = i.to_u32()
+            out.off = t.file_off - w.file_off
+            return out
+        }
+    }
+    fail GpuError { message: "tensor at [${t.file_off}..$end) did not fit any planned Metal window" }
+}
+
+priv fn q4_assign_layer(l: Q4Layer, wins: [Q4WindowPlan]) -> Q4Layer fails { GpuError } {
+    Q4Layer {
+        is_recurrent: l.is_recurrent,
+        has_ple: l.has_ple,
+        hc_attn_norm: q4_assign_win(l.hc_attn_norm, wins)?,
+        hc_attn_up: q4_assign_win(l.hc_attn_up, wins)?,
+        hc_attn_down_inject: q4_assign_win(l.hc_attn_down_inject, wins)?,
+        hc_attn_down: q4_assign_win(l.hc_attn_down, wins)?,
+        hc_attn_inject: q4_assign_win(l.hc_attn_inject, wins)?,
+        hc_ffn_norm: q4_assign_win(l.hc_ffn_norm, wins)?,
+        hc_ffn_up: q4_assign_win(l.hc_ffn_up, wins)?,
+        hc_ffn_down_inject: q4_assign_win(l.hc_ffn_down_inject, wins)?,
+        hc_ffn_down: q4_assign_win(l.hc_ffn_down, wins)?,
+        hc_ffn_inject: q4_assign_win(l.hc_ffn_inject, wins)?,
+        attn_qkv_gate: q4_assign_win(l.attn_qkv_gate, wins)?,
+        attn_qkv: q4_assign_win(l.attn_qkv, wins)?,
+        attn_gate: q4_assign_win(l.attn_gate, wins)?,
+        ssm_conv1d: q4_assign_win(l.ssm_conv1d, wins)?,
+        ssm_dt: q4_assign_win(l.ssm_dt, wins)?,
+        ssm_a: q4_assign_win(l.ssm_a, wins)?,
+        ssm_beta_alpha: q4_assign_win(l.ssm_beta_alpha, wins)?,
+        ssm_beta: q4_assign_win(l.ssm_beta, wins)?,
+        ssm_alpha: q4_assign_win(l.ssm_alpha, wins)?,
+        ssm_norm: q4_assign_win(l.ssm_norm, wins)?,
+        ssm_out: q4_assign_win(l.ssm_out, wins)?,
+        attn_q: q4_assign_win(l.attn_q, wins)?,
+        attn_k: q4_assign_win(l.attn_k, wins)?,
+        attn_v: q4_assign_win(l.attn_v, wins)?,
+        attn_output: q4_assign_win(l.attn_output, wins)?,
+        attn_q_norm: q4_assign_win(l.attn_q_norm, wins)?,
+        attn_k_norm: q4_assign_win(l.attn_k_norm, wins)?,
+        indexer_q_proj: q4_assign_win(l.indexer_q_proj, wins)?,
+        indexer_k_proj: q4_assign_win(l.indexer_k_proj, wins)?,
+        indexer_q_norm: q4_assign_win(l.indexer_q_norm, wins)?,
+        indexer_k_norm: q4_assign_win(l.indexer_k_norm, wins)?,
+        ple_key: q4_assign_win(l.ple_key, wins)?,
+        ple_value: q4_assign_win(l.ple_value, wins)?,
+        ple_norm_key: q4_assign_win(l.ple_norm_key, wins)?,
+        ple_norm_query: q4_assign_win(l.ple_norm_query, wins)?,
+        ple_norm_conv: q4_assign_win(l.ple_norm_conv, wins)?,
+        ple_conv1d: q4_assign_win(l.ple_conv1d, wins)?,
+        ffn_gate_inp: q4_assign_win(l.ffn_gate_inp, wins)?,
+        ffn_gate_exps: q4_assign_win(l.ffn_gate_exps, wins)?,
+        ffn_up_exps: q4_assign_win(l.ffn_up_exps, wins)?,
+        ffn_down_exps: q4_assign_win(l.ffn_down_exps, wins)?,
+        ffn_gate_inp_shexp: q4_assign_win(l.ffn_gate_inp_shexp, wins)?,
+        ffn_gate_shexp: q4_assign_win(l.ffn_gate_shexp, wins)?,
+        ffn_up_shexp: q4_assign_win(l.ffn_up_shexp, wins)?,
+        ffn_down_shexp: q4_assign_win(l.ffn_down_shexp, wins)?,
+    }
+}
+
+priv fn q4_assign_mtp(m: Q4MtpBlock, wins: [Q4WindowPlan]) -> Q4MtpBlock fails { GpuError } {
+    Q4MtpBlock {
+        layer: q4_assign_layer(m.layer, wins)?,
+        eh_proj: q4_assign_win(m.eh_proj, wins)?,
+        enorm: q4_assign_win(m.enorm, wins)?,
+        hnorm: q4_assign_win(m.hnorm, wins)?,
+        hc_head_norm: q4_assign_win(m.hc_head_norm, wins)?,
+        hc_head_down: q4_assign_win(m.hc_head_down, wins)?,
+        hc_head_up: q4_assign_win(m.hc_head_up, wins)?,
+    }
+}
+
+priv fn q4_push_layer_refs(l: Q4Layer, mut dst: Vec<Q4TensorRef>) {
+    for r in [l.hc_attn_norm, l.hc_attn_up, l.hc_attn_down_inject, l.hc_attn_down, l.hc_attn_inject,
+              l.hc_ffn_norm, l.hc_ffn_up, l.hc_ffn_down_inject, l.hc_ffn_down, l.hc_ffn_inject,
+              l.attn_qkv_gate, l.attn_qkv, l.attn_gate, l.ssm_conv1d, l.ssm_dt, l.ssm_a,
+              l.ssm_beta_alpha, l.ssm_beta, l.ssm_alpha, l.ssm_norm, l.ssm_out,
+              l.attn_q, l.attn_k, l.attn_v, l.attn_output, l.attn_q_norm, l.attn_k_norm,
+              l.indexer_q_proj, l.indexer_k_proj, l.indexer_q_norm, l.indexer_k_norm,
+              l.ple_key, l.ple_value, l.ple_norm_key, l.ple_norm_query, l.ple_norm_conv, l.ple_conv1d,
+              l.ffn_gate_inp, l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps,
+              l.ffn_gate_inp_shexp, l.ffn_gate_shexp, l.ffn_up_shexp, l.ffn_down_shexp] {
+        if r.n_in > 0 { dst.push(r) }
+    }
+}
+
+/// Validates and assembles the single MTP block (`blk.<cfg.layers>.*`) from `mtp_index`/`mtp_refs`.
+priv fn q4_parse_mtp_block(head: [u8], cfg: Q4Config, index: Map<str, u64>, refs: [Q4TensorRef]) -> Q4MtpBlock fails { GpuError } {
+    if cfg.nextn_predict_layers != 1u32 {
+        fail GpuError { message: "unsupported qwen4exp.nextn_predict_layers=${cfg.nextn_predict_layers} (only 1 supported)" }
+    }
+    let l = cfg.layers
+    if q4_read_bool_array(head, "qwen4exp.attention.recurrent_layers")? is .Some(rec) {
+        if rec.len() > l.to_u64() && rec[l.to_u64()] {
+            fail GpuError { message: "MTP block $l must be full attention, not recurrent" }
+        }
+    }
+    if q4_read_u32_array(head, "qwen4exp.attention.compress_ratios")? is .Some(cr) {
+        if cr.len() > l.to_u64() && cfg.indexer_kpool > 0u32 && cr[l.to_u64()] != cfg.indexer_kpool {
+            fail GpuError { message: "MTP block $l compress_ratio ${cr[l.to_u64()]} != ${cfg.indexer_kpool}" }
+        }
+    }
+    let p = "blk.$l."
+    let hc = cfg.hc_mult
+    let hc_dim = hc * cfg.n_embd
+    let hc_lr = cfg.hc_low_rank
+    let q_out_dim = cfg.heads * cfg.key_dim * 2
+    let k_out_dim = cfg.kv_heads * cfg.key_dim
+    let v_out_dim = cfg.kv_heads * cfg.val_dim
+    let o_in_dim = cfg.heads * cfg.val_dim
+    let none = q4_none_ref()
+
+    let hc_attn_norm = q4_need_hc_norm(index, refs, "${p}hc_attn_norm.weight", cfg.n_embd, hc)?
+    let hc_attn_up = q4_need_weight(index, refs, "${p}hc_attn_up.weight", hc_lr, hc_dim)?
+    let hc_attn_di = none
+    let hc_attn_d = none
+    let hc_attn_i = none
+    if index.contains("${p}hc_attn_down_inject.weight") {
+        hc_attn_di = q4_need_weight(index, refs, "${p}hc_attn_down_inject.weight", hc_dim, hc_lr + hc)?
+    } else {
+        hc_attn_d = q4_need_weight(index, refs, "${p}hc_attn_down.weight", hc_dim, hc_lr)?
+        hc_attn_i = q4_need_weight(index, refs, "${p}hc_attn_inject.weight", hc_dim, hc)?
+    }
+    let hc_ffn_norm = q4_need_hc_norm(index, refs, "${p}hc_ffn_norm.weight", cfg.n_embd, hc)?
+    let hc_ffn_up = q4_need_weight(index, refs, "${p}hc_ffn_up.weight", hc_lr, hc_dim)?
+    let hc_ffn_di = none
+    let hc_ffn_d = none
+    let hc_ffn_i = none
+    if index.contains("${p}hc_ffn_down_inject.weight") {
+        hc_ffn_di = q4_need_weight(index, refs, "${p}hc_ffn_down_inject.weight", hc_dim, hc_lr + hc)?
+    } else {
+        hc_ffn_d = q4_need_weight(index, refs, "${p}hc_ffn_down.weight", hc_dim, hc_lr)?
+        hc_ffn_i = q4_need_weight(index, refs, "${p}hc_ffn_inject.weight", hc_dim, hc)?
+    }
+    let attn_q = q4_need_weight(index, refs, "${p}attn_q.weight", cfg.n_embd, q_out_dim)?
+    let attn_k = q4_need_weight(index, refs, "${p}attn_k.weight", cfg.n_embd, k_out_dim)?
+    let attn_v = q4_need_weight(index, refs, "${p}attn_v.weight", cfg.n_embd, v_out_dim)?
+    let attn_output = q4_need_weight(index, refs, "${p}attn_output.weight", o_in_dim, cfg.n_embd)?
+    let attn_q_norm = q4_need_vec(index, refs, "${p}attn_q_norm.weight", cfg.key_dim)?
+    let attn_k_norm = q4_need_vec(index, refs, "${p}attn_k_norm.weight", cfg.key_dim)?
+    let idx_q_proj = q4_need_weight(index, refs, "${p}indexer.q_proj.weight", cfg.n_embd, cfg.indexer_heads * cfg.indexer_head_dim)?
+    let idx_k_proj = q4_need_weight(index, refs, "${p}indexer.k_proj.weight", cfg.n_embd, cfg.indexer_head_dim)?
+    let idx_q_norm = q4_need_vec(index, refs, "${p}indexer.q_norm.weight", cfg.indexer_head_dim)?
+    let idx_k_norm = q4_need_vec(index, refs, "${p}indexer.k_norm.weight", cfg.indexer_head_dim)?
+
+    let ffn_gate_inp = q4_need_weight(index, refs, "${p}ffn_gate_inp.weight", cfg.n_embd, cfg.n_expert)?
+    if ffn_gate_inp.ggml_type != 0u32 {
+        fail GpuError { message: "MTP router ${p}ffn_gate_inp.weight must be F32, got ${q4_type_name(ffn_gate_inp.ggml_type)}" }
+    }
+    let ffn_gate_exps = q4_need_exps(index, refs, "${p}ffn_gate_exps.weight", cfg.n_embd, cfg.n_ff_exp, cfg.n_expert)?
+    let ffn_up_exps = q4_need_exps(index, refs, "${p}ffn_up_exps.weight", cfg.n_embd, cfg.n_ff_exp, cfg.n_expert)?
+    let ffn_down_exps = q4_need_exps(index, refs, "${p}ffn_down_exps.weight", cfg.n_ff_exp, cfg.n_embd, cfg.n_expert)?
+    let ffn_gate_inp_shexp = q4_need_vec(index, refs, "${p}ffn_gate_inp_shexp.weight", cfg.n_embd)?
+    let ffn_gate_shexp = q4_need_weight(index, refs, "${p}ffn_gate_shexp.weight", cfg.n_embd, cfg.n_ff_shexp)?
+    let ffn_up_shexp = q4_need_weight(index, refs, "${p}ffn_up_shexp.weight", cfg.n_embd, cfg.n_ff_shexp)?
+    let ffn_down_shexp = q4_need_weight(index, refs, "${p}ffn_down_shexp.weight", cfg.n_ff_shexp, cfg.n_embd)?
+
+    let eh_proj = q4_need_weight(index, refs, "${p}nextn.eh_proj.weight", 2u32 * cfg.n_embd, cfg.n_embd)?
+    let enorm = q4_need_vec(index, refs, "${p}nextn.enorm.weight", cfg.n_embd)?
+    let hnorm = q4_need_vec(index, refs, "${p}nextn.hnorm.weight", hc_dim)?
+    let hc_head_norm = q4_need_hc_norm(index, refs, "${p}nextn.hc_head_norm.weight", cfg.n_embd, hc)?
+    let hc_head_down = q4_need_weight(index, refs, "${p}nextn.hc_head_down.weight", hc_dim, hc_lr)?
+    let hc_head_up = q4_need_weight(index, refs, "${p}nextn.hc_head_up.weight", hc_lr, hc_dim)?
+
+    let layer = Q4Layer {
+        is_recurrent: false, has_ple: false,
+        hc_attn_norm: hc_attn_norm, hc_attn_up: hc_attn_up,
+        hc_attn_down_inject: hc_attn_di, hc_attn_down: hc_attn_d, hc_attn_inject: hc_attn_i,
+        hc_ffn_norm: hc_ffn_norm, hc_ffn_up: hc_ffn_up,
+        hc_ffn_down_inject: hc_ffn_di, hc_ffn_down: hc_ffn_d, hc_ffn_inject: hc_ffn_i,
+        attn_qkv_gate: none, attn_qkv: none, attn_gate: none,
+        ssm_conv1d: none, ssm_dt: none, ssm_a: none,
+        ssm_beta_alpha: none, ssm_beta: none, ssm_alpha: none,
+        ssm_norm: none, ssm_out: none,
+        attn_q: attn_q, attn_k: attn_k, attn_v: attn_v, attn_output: attn_output,
+        attn_q_norm: attn_q_norm, attn_k_norm: attn_k_norm,
+        indexer_q_proj: idx_q_proj, indexer_k_proj: idx_k_proj,
+        indexer_q_norm: idx_q_norm, indexer_k_norm: idx_k_norm,
+        ple_key: none, ple_value: none, ple_norm_key: none,
+        ple_norm_query: none, ple_norm_conv: none, ple_conv1d: none,
+        ffn_gate_inp: ffn_gate_inp, ffn_gate_exps: ffn_gate_exps,
+        ffn_up_exps: ffn_up_exps, ffn_down_exps: ffn_down_exps,
+        ffn_gate_inp_shexp: ffn_gate_inp_shexp, ffn_gate_shexp: ffn_gate_shexp,
+        ffn_up_shexp: ffn_up_shexp, ffn_down_shexp: ffn_down_shexp,
+    }
+    Q4MtpBlock {
+        layer: layer,
+        eh_proj: eh_proj,
+        enorm: enorm,
+        hnorm: hnorm,
+        hc_head_norm: hc_head_norm,
+        hc_head_down: hc_head_down,
+        hc_head_up: hc_head_up,
+    }
+}
+
+/// Validates the GGUF header of file 1 of a Qwen4 (`qwen4exp`) model and plans page-aligned Metal windows.
+/// Loads and validates MTP block `cfg.layers` (block 40 on Qwen4-35B) with zero weight copies when present and valid;
+/// if missing or damaged, records the reason in `mtp_error` and disables MTP safely without failing the trunk.
+/// `token_embd.weight` stays CPU-side (`win == Q4_WIN_CPU`) when `output.weight` is distinct.
+pub fn parse_q4_meta(head: [u8], file_len: u64, page_size: u64, max_window: u64) -> Q4Meta fails { GpuError } {
+    let info = gguf.inspect(head, file_len)
+    if !info.is_ok() {
+        let why = match info.status {
+            gguf.Status.BadMagic => "not a GGUF file (bad magic)",
+            gguf.Status.TruncatedFile => "truncated GGUF file",
+            gguf.Status.NeedMoreBytes => "truncated GGUF file",
+            _ => "invalid GGUF header",
+        }
+        fail GpuError { message: "$why: ${std.text.show(info.status)}" }
+    }
+    let cfg = q4_parse_config(head, info.data_offset)?
+    let names: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+    let refs: Vec<Q4TensorRef> = []
+    let mtp_names: Vec<str> = []
+    let mtp_index: Map<str, u64> = Map.new()
+    let mtp_refs: Vec<Q4TensorRef> = []
+    let all_names: Vec<str> = []
+    let all_refs: Vec<Q4TensorRef> = []
+    let skipped: u64 = 0
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "tensor name is not UTF-8" } }
+        let r = q4_to_ref(t, info.data_offset)?
+        let end = r.file_off + r.byte_len
+        if end < r.file_off || (file_len > 0 && end > file_len) {
+            fail GpuError { message: "tensor $name extends past end of file ($end > $file_len)" }
+        }
+        if index.contains(name) || mtp_index.contains(name) { fail GpuError { message: "duplicate tensor $name" } }
+        all_names.push(name.clone())
+        all_refs.push(r)
+        if q4_block_index(name) is .Some(blk) {
+            if blk >= cfg.layers {
+                if cfg.nextn_predict_layers == 1u32 && blk == cfg.layers {
+                    mtp_index.insert(name.clone(), mtp_refs.len())
+                    mtp_names.push(name)
+                    mtp_refs.push(r)
+                } else {
+                    skipped += 1
+                }
+                continue
+            }
+        }
+        if !q4_weight_type_ok(r.ggml_type) {
+            fail GpuError { message: "unsupported tensor type ${r.ggml_type} (${q4_type_name(r.ggml_type)}) in $name" }
+        }
+        index.insert(name.clone(), refs.len())
+        names.push(name)
+        refs.push(r)
+    }
+    if all_refs.len() != info.tensor_count {
+        fail GpuError { message: "tensor table ended early (${all_refs.len()} != ${info.tensor_count})" }
+    }
+    q4_check_no_overlaps(all_names, all_refs)?
+
+    let hc = cfg.hc_mult
+    let hc_dim = hc * cfg.n_embd
+    let hc_lr = cfg.hc_low_rank
+    let token_embd = q4_need_tensor(index, refs, "token_embd.weight")?
+    if !q4_weight_type_ok(token_embd.ggml_type) {
+        fail GpuError { message: "unsupported token_embd.weight type ${token_embd.ggml_type} (${q4_type_name(token_embd.ggml_type)})" }
+    }
+    if token_embd.n_in != cfg.n_embd || token_embd.n_out == 0 || token_embd.n_exps != 1 {
+        fail GpuError { message: "unexpected shape [${token_embd.n_in}, ${token_embd.n_out}, ${token_embd.n_exps}] for token_embd.weight, want [${cfg.n_embd}, >0, 1]" }
+    }
+    let n_vocab = token_embd.n_out
+    cfg.n_vocab = n_vocab
+    if cfg.eos >= n_vocab || cfg.bos >= n_vocab {
+        fail GpuError { message: "BOS/EOS token id (${cfg.bos}/${cfg.eos}) outside vocab $n_vocab" }
+    }
+
+    let output_hc_norm = q4_need_hc_norm(index, refs, "output_hc_norm.weight", cfg.n_embd, hc)?
+    let output_hc_down = q4_need_weight(index, refs, "output_hc_down.weight", hc_dim, hc_lr)?
+    let output_hc_up = q4_need_weight(index, refs, "output_hc_up.weight", hc_lr, hc_dim)?
+    let has_separate_output = index.contains("output.weight")
+    let output = if has_separate_output {
+        q4_need_weight(index, refs, "output.weight", cfg.n_embd, n_vocab)?
+    } else {
+        token_embd
+    }
+
+    let gpu_refs: Vec<Q4TensorRef> = [output_hc_norm, output_hc_down, output_hc_up, output]
+    let none = q4_none_ref()
+    let key_dim_ssm = cfg.ssm_state_size * cfg.ssm_group_count
+    let val_dim_ssm = cfg.ssm_state_size * cfg.ssm_dt_rank
+    let conv_dim = key_dim_ssm * 2 + val_dim_ssm
+    let q_out_dim = cfg.heads * cfg.key_dim * 2
+    let k_out_dim = cfg.kv_heads * cfg.key_dim
+    let v_out_dim = cfg.kv_heads * cfg.val_dim
+    let o_in_dim = cfg.heads * cfg.val_dim
+
+    let layers: Vec<Q4Layer> = Vec.with_capacity<Q4Layer>(cfg.layers.to_u64())
+    for l in 0u32..cfg.layers {
+        let p = "blk.$l."
+        let is_rec = cfg.is_recurrent[l.to_u64()]
+        let is_ple = cfg.has_ple && cfg.ple_layer == l
+        let hc_attn_norm = q4_need_hc_norm(index, refs, "${p}hc_attn_norm.weight", cfg.n_embd, hc)?
+        let hc_attn_up = q4_need_weight(index, refs, "${p}hc_attn_up.weight", hc_lr, hc_dim)?
+        let hc_attn_di = none
+        let hc_attn_d = none
+        let hc_attn_i = none
+        if index.contains("${p}hc_attn_down_inject.weight") {
+            hc_attn_di = q4_need_weight(index, refs, "${p}hc_attn_down_inject.weight", hc_dim, hc_lr + hc)?
+        } else {
+            hc_attn_d = q4_need_weight(index, refs, "${p}hc_attn_down.weight", hc_dim, hc_lr)?
+            hc_attn_i = q4_need_weight(index, refs, "${p}hc_attn_inject.weight", hc_dim, hc)?
+        }
+        let hc_ffn_norm = q4_need_hc_norm(index, refs, "${p}hc_ffn_norm.weight", cfg.n_embd, hc)?
+        let hc_ffn_up = q4_need_weight(index, refs, "${p}hc_ffn_up.weight", hc_lr, hc_dim)?
+        let hc_ffn_di = none
+        let hc_ffn_d = none
+        let hc_ffn_i = none
+        if index.contains("${p}hc_ffn_down_inject.weight") {
+            hc_ffn_di = q4_need_weight(index, refs, "${p}hc_ffn_down_inject.weight", hc_dim, hc_lr + hc)?
+        } else {
+            hc_ffn_d = q4_need_weight(index, refs, "${p}hc_ffn_down.weight", hc_dim, hc_lr)?
+            hc_ffn_i = q4_need_weight(index, refs, "${p}hc_ffn_inject.weight", hc_dim, hc)?
+        }
+
+        let attn_qkv_gate = none
+        let attn_qkv = none
+        let attn_gate = none
+        let ssm_conv1d = none
+        let ssm_dt = none
+        let ssm_a = none
+        let ssm_ba = none
+        let ssm_b = none
+        let ssm_al = none
+        let ssm_norm = none
+        let ssm_out = none
+        let attn_q = none
+        let attn_k = none
+        let attn_v = none
+        let attn_output = none
+        let attn_q_norm = none
+        let attn_k_norm = none
+        let idx_q_proj = none
+        let idx_k_proj = none
+        let idx_q_norm = none
+        let idx_k_norm = none
+
+        if is_rec {
+            if index.contains("${p}attn_qkv_gate.weight") {
+                attn_qkv_gate = q4_need_weight(index, refs, "${p}attn_qkv_gate.weight", cfg.n_embd, conv_dim + val_dim_ssm)?
+            } else {
+                attn_qkv = q4_need_weight(index, refs, "${p}attn_qkv.weight", cfg.n_embd, conv_dim)?
+                attn_gate = q4_need_weight(index, refs, "${p}attn_gate.weight", cfg.n_embd, val_dim_ssm)?
+            }
+            ssm_conv1d = q4_need_conv(index, refs, "${p}ssm_conv1d.weight", cfg.ssm_conv_kernel, conv_dim)?
+            ssm_dt = q4_need_vec(index, refs, "${p}ssm_dt.bias", cfg.ssm_dt_rank)?
+            ssm_a = q4_need_vec(index, refs, "${p}ssm_a", cfg.ssm_dt_rank)?
+            if index.contains("${p}ssm_beta_alpha.weight") {
+                ssm_ba = q4_need_weight(index, refs, "${p}ssm_beta_alpha.weight", cfg.n_embd, cfg.ssm_dt_rank * 2)?
+            } else {
+                ssm_b = q4_need_weight(index, refs, "${p}ssm_beta.weight", cfg.n_embd, cfg.ssm_dt_rank)?
+                ssm_al = q4_need_weight(index, refs, "${p}ssm_alpha.weight", cfg.n_embd, cfg.ssm_dt_rank)?
+            }
+            ssm_norm = q4_need_vec(index, refs, "${p}ssm_norm.weight", cfg.ssm_state_size)?
+            ssm_out = q4_need_weight(index, refs, "${p}ssm_out.weight", val_dim_ssm, cfg.n_embd)?
+        } else {
+            attn_q = q4_need_weight(index, refs, "${p}attn_q.weight", cfg.n_embd, q_out_dim)?
+            attn_k = q4_need_weight(index, refs, "${p}attn_k.weight", cfg.n_embd, k_out_dim)?
+            attn_v = q4_need_weight(index, refs, "${p}attn_v.weight", cfg.n_embd, v_out_dim)?
+            attn_output = q4_need_weight(index, refs, "${p}attn_output.weight", o_in_dim, cfg.n_embd)?
+            attn_q_norm = q4_need_vec(index, refs, "${p}attn_q_norm.weight", cfg.key_dim)?
+            attn_k_norm = q4_need_vec(index, refs, "${p}attn_k_norm.weight", cfg.key_dim)?
+            idx_q_proj = q4_need_weight(index, refs, "${p}indexer.q_proj.weight", cfg.n_embd, cfg.indexer_heads * cfg.indexer_head_dim)?
+            idx_k_proj = q4_need_weight(index, refs, "${p}indexer.k_proj.weight", cfg.n_embd, cfg.indexer_head_dim)?
+            idx_q_norm = q4_need_vec(index, refs, "${p}indexer.q_norm.weight", cfg.indexer_head_dim)?
+            idx_k_norm = q4_need_vec(index, refs, "${p}indexer.k_norm.weight", cfg.indexer_head_dim)?
+        }
+
+        let ple_key = none
+        let ple_value = none
+        let ple_nk = none
+        let ple_nq = none
+        let ple_nc = none
+        let ple_conv = none
+        if is_ple {
+            ple_key = q4_need_weight(index, refs, "${p}ple_key.weight", cfg.n_embd, hc_dim)?
+            ple_value = q4_need_weight(index, refs, "${p}ple_value.weight", cfg.n_embd, cfg.n_embd)?
+            ple_nk = q4_need_hc_norm(index, refs, "${p}ple_norm_key.weight", cfg.n_embd, hc)?
+            ple_nq = q4_need_hc_norm(index, refs, "${p}ple_norm_query.weight", cfg.n_embd, hc)?
+            ple_nc = q4_need_hc_norm(index, refs, "${p}ple_norm_conv.weight", cfg.n_embd, hc)?
+            ple_conv = q4_need_conv(index, refs, "${p}ple_conv1d.weight", cfg.ple_conv_kernel, hc_dim)?
+        }
+
+        let ffn_gate_inp = q4_need_weight(index, refs, "${p}ffn_gate_inp.weight", cfg.n_embd, cfg.n_expert)?
+        let ffn_gate_exps = q4_need_exps(index, refs, "${p}ffn_gate_exps.weight", cfg.n_embd, cfg.n_ff_exp, cfg.n_expert)?
+        let ffn_up_exps = q4_need_exps(index, refs, "${p}ffn_up_exps.weight", cfg.n_embd, cfg.n_ff_exp, cfg.n_expert)?
+        let ffn_down_exps = q4_need_exps(index, refs, "${p}ffn_down_exps.weight", cfg.n_ff_exp, cfg.n_embd, cfg.n_expert)?
+        let ffn_gate_inp_shexp = q4_need_vec(index, refs, "${p}ffn_gate_inp_shexp.weight", cfg.n_embd)?
+        let ffn_gate_shexp = q4_need_weight(index, refs, "${p}ffn_gate_shexp.weight", cfg.n_embd, cfg.n_ff_shexp)?
+        let ffn_up_shexp = q4_need_weight(index, refs, "${p}ffn_up_shexp.weight", cfg.n_embd, cfg.n_ff_shexp)?
+        let ffn_down_shexp = q4_need_weight(index, refs, "${p}ffn_down_shexp.weight", cfg.n_ff_shexp, cfg.n_embd)?
+
+        let layer = Q4Layer {
+            is_recurrent: is_rec,
+            has_ple: is_ple,
+            hc_attn_norm: hc_attn_norm,
+            hc_attn_up: hc_attn_up,
+            hc_attn_down_inject: hc_attn_di,
+            hc_attn_down: hc_attn_d,
+            hc_attn_inject: hc_attn_i,
+            hc_ffn_norm: hc_ffn_norm,
+            hc_ffn_up: hc_ffn_up,
+            hc_ffn_down_inject: hc_ffn_di,
+            hc_ffn_down: hc_ffn_d,
+            hc_ffn_inject: hc_ffn_i,
+            attn_qkv_gate: attn_qkv_gate,
+            attn_qkv: attn_qkv,
+            attn_gate: attn_gate,
+            ssm_conv1d: ssm_conv1d,
+            ssm_dt: ssm_dt,
+            ssm_a: ssm_a,
+            ssm_beta_alpha: ssm_ba,
+            ssm_beta: ssm_b,
+            ssm_alpha: ssm_al,
+            ssm_norm: ssm_norm,
+            ssm_out: ssm_out,
+            attn_q: attn_q,
+            attn_k: attn_k,
+            attn_v: attn_v,
+            attn_output: attn_output,
+            attn_q_norm: attn_q_norm,
+            attn_k_norm: attn_k_norm,
+            indexer_q_proj: idx_q_proj,
+            indexer_k_proj: idx_k_proj,
+            indexer_q_norm: idx_q_norm,
+            indexer_k_norm: idx_k_norm,
+            ple_key: ple_key,
+            ple_value: ple_value,
+            ple_norm_key: ple_nk,
+            ple_norm_query: ple_nq,
+            ple_norm_conv: ple_nc,
+            ple_conv1d: ple_conv,
+            ffn_gate_inp: ffn_gate_inp,
+            ffn_gate_exps: ffn_gate_exps,
+            ffn_up_exps: ffn_up_exps,
+            ffn_down_exps: ffn_down_exps,
+            ffn_gate_inp_shexp: ffn_gate_inp_shexp,
+            ffn_gate_shexp: ffn_gate_shexp,
+            ffn_up_shexp: ffn_up_shexp,
+            ffn_down_shexp: ffn_down_shexp,
+        }
+        q4_push_layer_refs(layer, mut gpu_refs)
+        layers.push(layer)
+    }
+
+    let mtp_parsed: Option<Q4MtpBlock> = .None
+    let mtp_error: Option<str> = .None
+    if cfg.nextn_predict_layers > 0u32 {
+        match try q4_parse_mtp_block(head, cfg, mtp_index, mtp_refs) {
+            .Ok(mb) => {
+                q4_push_layer_refs(mb.layer, mut gpu_refs)
+                for r in [mb.eh_proj, mb.enorm, mb.hnorm, mb.hc_head_norm, mb.hc_head_down, mb.hc_head_up] {
+                    gpu_refs.push(r)
+                }
+                for mn in mtp_names { names.push(mn.clone()) }
+                mtp_parsed = .Some(mb)
+            }
+            .Err(GpuError { message }) => {
+                skipped += mtp_refs.len()
+                mtp_error = .Some(message)
+            }
+        }
+    }
+
+    let eff_file_len = if file_len > 0 { file_len } else {
+        let m: u64 = 0
+        for r in all_refs {
+            let e = r.file_off + r.byte_len
+            if e > m { m = e }
+        }
+        m
+    }
+    let windows = plan_q4_windows(gpu_refs, eff_file_len, page_size, max_window)?
+    let assigned_layers: Vec<Q4Layer> = Vec.with_capacity<Q4Layer>(layers.len())
+    for l in layers { assigned_layers.push(q4_assign_layer(l, windows)?) }
+    let assigned_mtp: Option<Q4MtpBlock> = if mtp_parsed is .Some(mb) {
+        .Some(q4_assign_mtp(mb, windows)?)
+    } else {
+        .None
+    }
+    let assigned_output = q4_assign_win(output, windows)?
+    let assigned_tok = if has_separate_output { token_embd } else { assigned_output }
+    let weights = Q4Weights {
+        token_embd: assigned_tok,
+        output_hc_norm: q4_assign_win(output_hc_norm, windows)?,
+        output_hc_down: q4_assign_win(output_hc_down, windows)?,
+        output_hc_up: q4_assign_win(output_hc_up, windows)?,
+        output: assigned_output,
+        layers: assigned_layers,
+        mtp: assigned_mtp,
+    }
+    Q4Meta {
+        config: cfg,
+        weights: weights,
+        windows: windows,
+        names: names,
+        skipped_tensors: skipped,
+        mtp_error: mtp_error,
+    }
+}
+
+/// Validates the GGUF header of split file 2 (`-00002-of-00002.gguf`) holding `per_layer_token_embd.weight`.
+pub fn parse_q4_ple_meta(head: [u8], file_len: u64, path: str, cfg: Q4Config) -> Q4PleTableMeta fails { GpuError } {
+    let info = gguf.inspect(head, file_len)
+    if !info.is_ok() {
+        fail GpuError { message: "invalid GGUF header in PLE split file $path: ${std.text.show(info.status)}" }
+    }
+    let sc = q4_kv_u32(head, "split.count") ?? 0u32
+    let sn = q4_kv_u32(head, "split.no") ?? 0u32
+    if sc != cfg.split_count || sn != 1u32 {
+        fail GpuError { message: "unexpected PLE split metadata in $path: split.no=$sn split.count=$sc (want 1 of ${cfg.split_count})" }
+    }
+    let min_rows: u64 = 0
+    for h in 0u64..cfg.ple_head_offsets.len() {
+        let end = cfg.ple_head_offsets[h].to_u64() + cfg.ple_head_vocab_sizes[h].to_u64()
+        if end > min_rows { min_rows = end }
+    }
+    let names: Vec<str> = []
+    let refs: Vec<Q4TensorRef> = []
+    let table = q4_none_ref()
+    let has_scale = false
+    let scale_off: u64 = 0
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "tensor name is not UTF-8 in $path" } }
+        let r = q4_to_ref(t, info.data_offset)?
+        let end = r.file_off + r.byte_len
+        if end < r.file_off || (file_len > 0 && end > file_len) {
+            fail GpuError { message: "tensor $name in $path extends past end of file" }
+        }
+        names.push(name.clone())
+        refs.push(r)
+        if name == "per_layer_token_embd.weight" {
+            if r.ggml_type != 20u32 {
+                fail GpuError { message: "unsupported PLE table type ${r.ggml_type} (${q4_type_name(r.ggml_type)}), want IQ4_NL (20)" }
+            }
+            if r.n_in != cfg.ple_head_dim || r.n_exps != 1 {
+                fail GpuError { message: "unexpected PLE table shape [${r.n_in}, ${r.n_out}, ${r.n_exps}], want [${cfg.ple_head_dim}, >=$min_rows, 1]" }
+            }
+            if r.n_out.to_u64() < min_rows {
+                fail GpuError { message: "PLE table has ${r.n_out} rows, fewer than required $min_rows" }
+            }
+            table = r
+        } else if name == "per_layer_token_embd.scale" {
+            if r.ggml_type != 0u32 || r.n_in != 1 || r.n_out != 1 || r.n_exps != 1 {
+                fail GpuError { message: "per_layer_token_embd.scale must be F32 [1]" }
+            }
+            has_scale = true
+            scale_off = r.file_off
+        }
+    }
+    if refs.len() != info.tensor_count {
+        fail GpuError { message: "PLE tensor table ended early in $path" }
+    }
+    q4_check_no_overlaps(names, refs)?
+    if !table.is_present() {
+        fail GpuError { message: "missing tensor per_layer_token_embd.weight in $path" }
+    }
+    Q4PleTableMeta {
+        path: path.clone(),
+        file_len: file_len,
+        data_offset: info.data_offset,
+        table: table,
+        has_scale: has_scale,
+        scale_off: scale_off,
+    }
+}
+
+
+priv fn q4_read_head_and_len(path: str) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { GpuError } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let r = try {
+            let file_len = std.sys.Fs.stat_fd(fd)?.len
+            let n = if file_len < 16_777_216u64 { file_len } else { 16_777_216u64 }
+            let out: Vec<u8> = []
+            while true {
+                let head = std.sys.Fs.read_exact_at(fd, 0, n)?
+                let info = gguf.inspect(head, file_len)
+                if info.status == gguf.Status.NeedMoreBytes && n < file_len {
+                    n = if n * 2 < file_len { n * 2 } else { file_len }
+                    continue
+                }
+                out = move head
+                break
+            }
+            (out, file_len)
+        }
+        std.sys.Fs.close_quiet(move fd)
+        r?
+    } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read GGUF file $path" }
+    }
+}
+
+priv fn q4_load_windows(g: Gpu, path: str, file_len: u64, plans: [Q4WindowPlan], max_buf: u64) -> Vec<Q4Window> needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if plans.len() == 1 && plans[0].file_off == 0 && plans[0].len == file_len && file_len <= max_buf {
+        let mapped_len: u64 = 0
+        let buf = g.map_file(path, mut mapped_len)?
+        return [Q4Window { buf: buf, file_off: 0, len: file_len }]
+    }
+    let out: Vec<Q4Window> = Vec.with_capacity<Q4Window>(plans.len())
+    let res = try {
+        for p in plans {
+            let buf = g.map_file_range(path, p.file_off, p.len)?
+            out.push(Q4Window { buf: buf, file_off: p.file_off, len: p.len })
+        }
+    }
+    if res is .Err(e) {
+        for w in out { w.buf.release() }
+        fail e
+    }
+    out
+}
+
+/// Opens a Qwen4 (`qwen4exp`) split GGUF model with a custom maximum Metal window size (useful for testing).
+pub fn Q4Model.open_with_max_window(g: Gpu, path: str, max_window: u64) -> Q4Model needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let page = g.info(5)
+    let hw_max = g.info(0)
+    let cap = if max_window == 0 || max_window > hw_max { hw_max } else { max_window }
+    let (head, file_len) = q4_read_head_and_len(path)?
+    let meta = parse_q4_meta(head, file_len, page, cap)?
+    let ple_meta: Option<Q4PleTableMeta> = .None
+    if meta.config.split_count > 1 {
+        if meta.config.split_count != 2 {
+            fail GpuError { message: "expected 2-file GGUF split for Qwen4, got split.count=${meta.config.split_count}" }
+        }
+        let path2 = q4_split_path(path, 2u32, meta.config.split_count)?
+        let (head2, file_len2) = q4_read_head_and_len(path2)?
+        let pm = parse_q4_ple_meta(head2, file_len2, path2, meta.config)?
+        if meta.config.split_tensors_count > 0 {
+            let info1 = gguf.inspect(head, file_len)
+            let info2 = gguf.inspect(head2, file_len2)
+            let total = info1.tensor_count + info2.tensor_count
+            if total != meta.config.split_tensors_count.to_u64() {
+                fail GpuError { message: "split tensor count mismatch: file1+file2 has $total, header says ${meta.config.split_tensors_count}" }
+            }
+        }
+        ple_meta = .Some(move pm)
+    } else if meta.config.has_ple {
+        // Single-file model with PLE: check if per_layer_token_embd.weight is inside file 1
+        let info1 = gguf.inspect(head, file_len)
+        if gguf.find_tensor(head, info1, "per_layer_token_embd.weight") is .None {
+            fail GpuError { message: "model declares PLE layers but split.count=1 and file 1 lacks per_layer_token_embd.weight" }
+        }
+    }
+    let windows = q4_load_windows(g, path, file_len, meta.windows, hw_max)?
+    Q4Model {
+        config: meta.config,
+        path: path.clone(),
+        file_len: file_len,
+        head: head,
+        windows: windows,
+        weights: meta.weights,
+        ple_meta: ple_meta,
+        mtp_error: meta.mtp_error,
+    }
+}
+
+/// Opens a Qwen4 (`qwen4exp`) split GGUF model on `g`.
+pub fn Q4Model.open(g: Gpu, path: str) -> Q4Model needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    Q4Model.open_with_max_window(g, path, g.info(0))?
+}
+
+/// Releases all Metal window buffers owned by `m`.
+pub fn Q4Model.release(m: Q4Model) needs { GpuSys } {
+    for w in m.windows { w.buf.release() }
+}
+
+/// Reads and decodes `token_embd.weight` rows for `tokens` on the CPU via `pread` (no GPU residency needed).
+/// Supports IQ4_NL (20, used by Qwen4-35B), F32 (0), F16 (1), and BF16 (30).
+/// Returns `[tokens.len() * n_embd]` f32 values.
+pub fn Q4Model.embed_tokens(m: Q4Model, tokens: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+    let te = m.weights.token_embd
+    let dim = te.n_in.to_u64()
+    let rb = te.row_bytes.to_u64()
+    let nv = te.n_out.to_u64()
+    let out: Vec<f32> = Vec.filled(tokens.len() * dim, 0.0f32)
+    if tokens.is_empty() { return out }
+    let fd = try { std.sys.Fs.open(m.path, .Read)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot open ${m.path} for token_embd pread" }
+    }
+    let raw = std.bytes.Bytes.with_capacity(rb)
+    let res = try {
+        for i in 0u64..tokens.len() {
+            let tid = tokens[i].to_u64()
+            if tid >= nv { fail GpuError { message: "token id $tid out of vocab range $nv" } }
+            raw.clear()
+            let off = te.file_off + tid * rb
+            let got: u64 = 0
+            while got < rb {
+                let n = try { std.sys.Fs.read_at(fd, off + got, rb - got, mut raw)? } catch {
+                    std.sys.IoError { .. } => fail GpuError { message: "pread failed for token_embd row $tid" }
+                }
+                if n == 0 { fail GpuError { message: "unexpected EOF reading token_embd row $tid" } }
+                got += n
+            }
+            let base = i * dim
+            let bytes = raw.view_of()
+            if te.ggml_type == 20u32 {
+                q4_dequant_iq4_nl(bytes, mut out.items.slice_mut(base, base + dim))?
+            } else if te.ggml_type == 0u32 {
+                for j in 0u64..dim { out[base + j] = f32.from_bits(std.bytes.load_u32_le(bytes, j * 4)) }
+            } else if te.ggml_type == 1u32 {
+                for j in 0u64..dim {
+                    let h = bytes[j * 2].to_u16() | (bytes[j * 2 + 1].to_u16() << 8)
+                    out[base + j] = q4_f16_to_f32(h)
+                }
+            } else if te.ggml_type == 30u32 {
+                for j in 0u64..dim {
+                    let b16 = bytes[j * 2].to_u32() | (bytes[j * 2 + 1].to_u32() << 8)
+                    out[base + j] = f32.from_bits(b16 << 16)
+                }
+            } else {
+                fail GpuError { message: "CPU embed_tokens unsupported type ${te.ggml_type} (${q4_type_name(te.ggml_type)})" }
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    res?
+    out
+}

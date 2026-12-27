@@ -1,0 +1,642 @@
+namespace bcpp
+
+priv fn q4g_put_u64(mut b: Vec<u8>, v: u64) {
+    b.push_u32_le((v & 0xFFFF_FFFFu64).to_u32())
+    b.push_u32_le((v >> 32).to_u32())
+}
+
+priv fn q4g_put_str(mut b: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    q4g_put_u64(mut b, raw.len())
+    for x in raw { b.push(x) }
+}
+
+priv struct Q4SynthGg {
+    kv: Vec<u8>
+    n_kv: u64
+    ti: Vec<u8>
+    n_t: u64
+    data: Vec<u8>
+    seed: u64
+}
+
+priv fn Q4SynthGg.new(seed: u64) -> Q4SynthGg {
+    Q4SynthGg { kv: [], n_kv: 0, ti: [], n_t: 0, data: [], seed: seed }
+}
+
+@overflow(wrap)
+priv fn q4g_next_u64(mut s: u64) -> u64 {
+    s = s * 6364136223846793005u64 + 1442695040888963407u64
+    s
+}
+
+priv fn q4g_rand_f32(mut s: u64, scale: f32) -> f32 {
+    let u = (q4g_next_u64(mut s) >> 40).to_f32() / 16777216.0f32
+    (u * 2.0f32 - 1.0f32) * scale
+}
+
+priv fn Q4SynthGg.key(mut g: Q4SynthGg, k: str, ty: u32) { q4g_put_str(mut g.kv, k); g.kv.push_u32_le(ty); g.n_kv += 1 }
+priv fn Q4SynthGg.u16(mut g: Q4SynthGg, k: str, v: u16) { g.key(k, 2); g.kv.push((v & 255u16).to_u8()); g.kv.push((v >> 8).to_u8()) }
+priv fn Q4SynthGg.u32(mut g: Q4SynthGg, k: str, v: u32) { g.key(k, 4); g.kv.push_u32_le(v) }
+priv fn Q4SynthGg.f32(mut g: Q4SynthGg, k: str, v: f32) { g.key(k, 6); g.kv.push_u32_le(v.to_bits()) }
+priv fn Q4SynthGg.flag(mut g: Q4SynthGg, k: str, v: bool) { g.key(k, 7); g.kv.push(if v { 1u8 } else { 0u8 }) }
+priv fn Q4SynthGg.text(mut g: Q4SynthGg, k: str, v: str) { g.key(k, 8); q4g_put_str(mut g.kv, v) }
+priv fn Q4SynthGg.bools(mut g: Q4SynthGg, k: str, vs: [bool]) {
+    g.key(k, 9); g.kv.push_u32_le(7); q4g_put_u64(mut g.kv, vs.len())
+    for v in vs { g.kv.push(if v { 1u8 } else { 0u8 }) }
+}
+priv fn Q4SynthGg.i32s(mut g: Q4SynthGg, k: str, vs: [u32]) {
+    g.key(k, 9); g.kv.push_u32_le(5); q4g_put_u64(mut g.kv, vs.len())
+    for v in vs { g.kv.push_u32_le(v) }
+}
+priv fn Q4SynthGg.u64s(mut g: Q4SynthGg, k: str, vs: [u64]) {
+    g.key(k, 9); g.kv.push_u32_le(10); q4g_put_u64(mut g.kv, vs.len())
+    for v in vs { q4g_put_u64(mut g.kv, v) }
+}
+
+priv fn Q4SynthGg.push_meta(mut g: Q4SynthGg, name: str, ty: u32, dims: [u64]) {
+    q4g_put_str(mut g.ti, name)
+    g.ti.push_u32_le(dims.len().to_u32())
+    for d in dims { q4g_put_u64(mut g.ti, d) }
+    g.ti.push_u32_le(ty)
+    q4g_put_u64(mut g.ti, g.data.len())
+    g.n_t += 1
+}
+
+priv fn Q4SynthGg.pad32(mut g: Q4SynthGg) {
+    while g.data.len() % 32 != 0 { g.data.push(0u8) }
+}
+
+priv fn Q4SynthGg.add_f32_const(mut g: Q4SynthGg, name: str, dims: [u64], base: f32, jitter: f32) {
+    g.push_meta(name, 0u32, dims)
+    let n: u64 = 1
+    for d in dims { n = n * d }
+    for _ in 0u64..n {
+        let v = base + q4g_rand_f32(mut g.seed, jitter)
+        g.data.push_u32_le(v.to_bits())
+    }
+    g.pad32()
+}
+
+priv fn Q4SynthGg.add_bf16(mut g: Q4SynthGg, name: str, dims: [u64], scale: f32) {
+    g.push_meta(name, 30u32, dims)
+    let n: u64 = 1
+    for d in dims { n = n * d }
+    for _ in 0u64..n {
+        let bits = q4g_rand_f32(mut g.seed, scale).to_bits()
+        let hi = (bits >> 16).to_u16()
+        g.data.push((hi & 0xFFu16).to_u8())
+        g.data.push((hi >> 8).to_u8())
+    }
+    g.pad32()
+}
+
+/// Adds an F16 tensor with small well-conditioned values (exponent around 2^-2..2^-4).
+priv fn Q4SynthGg.add_f16_small(mut g: Q4SynthGg, name: str, dims: [u64]) {
+    g.push_meta(name, 1u32, dims)
+    let n: u64 = 1
+    for d in dims { n = n * d }
+    for _ in 0u64..n {
+        let r = q4g_next_u64(mut g.seed)
+        let sign: u16 = ((r & 1u64) << 15).to_u16()
+        let exp: u16 = (12u16 + ((r >> 1) & 1u64).to_u16()) << 10
+        let mant: u16 = ((r >> 2) & 0x3FFu64).to_u16()
+        let h: u16 = sign | exp | mant
+        g.data.push((h & 0xFFu16).to_u8())
+        g.data.push((h >> 8).to_u8())
+    }
+    g.pad32()
+}
+
+/// Adds an IQ4_NL (type 20) tensor with small scale d (f16 ~ 0.004) and pseudo-random 4-bit codes.
+priv fn Q4SynthGg.add_iq4_nl(mut g: Q4SynthGg, name: str, dims: [u64]) {
+    g.push_meta(name, 20u32, dims)
+    let n: u64 = 1
+    for d in dims { n = n * d }
+    let nb = n / 32u64
+    // f16 0x1800 = 2^-9 ~ 0.00195 (times kvalues [-127..113] => [-0.25..0.22])
+    for _ in 0u64..nb {
+        g.data.push(0x00u8)
+        g.data.push(0x18u8)
+        for _j in 0u64..16 {
+            g.data.push((q4g_next_u64(mut g.seed) & 0xFFu64).to_u8())
+        }
+    }
+    g.pad32()
+}
+
+priv fn Q4SynthGg.build(g: Q4SynthGg) -> Vec<u8> {
+    let b: Vec<u8> = [71u8, 71, 85, 70]
+    b.push_u32_le(3)
+    q4g_put_u64(mut b, g.n_t)
+    q4g_put_u64(mut b, g.n_kv)
+    for x in g.kv { b.push(x) }
+    for x in g.ti { b.push(x) }
+    while b.len() % 32 != 0 { b.push(0u8) }
+    for x in g.data { b.push(x) }
+    b
+}
+
+/// Builds a tiny valid 4-layer (+ 1 skipped MTP layer) split `qwen4exp` model:
+/// - Layer 0: GDN, Layer 1: GDN + PLE (F16 ple_conv1d), Layer 2: GDN, Layer 3: QSA (budget=16), Layer 4: MTP (skipped)
+/// - Valid for all Qwen4 Metal kernels (`n_embd=256, hc=4, low_rank=256, head_dim=256, ssm_state_size=128, n_vocab=64`).
+priv fn build_tiny_q4_model() -> (Vec<u8>, Vec<u8>) {
+    let g1 = Q4SynthGg.new(0x1234_5678_9ABC_DEF1u64)
+    g1.text("general.architecture", "qwen4exp")
+    g1.u16("split.count", 2u16)
+    g1.u16("split.no", 0u16)
+    g1.u32("qwen4exp.block_count", 5)
+    g1.u32("qwen4exp.nextn_predict_layers", 1)
+    g1.u32("qwen4exp.context_length", 1024)
+    g1.u32("qwen4exp.embedding_length", 256)
+    g1.u32("qwen4exp.attention.head_count", 4)
+    g1.u32("qwen4exp.attention.head_count_kv", 2)
+    g1.u32("qwen4exp.attention.key_length", 256)
+    g1.u32("qwen4exp.attention.value_length", 256)
+    g1.f32("qwen4exp.rope.freq_base", 1_000_000.0f32)
+    g1.u32("qwen4exp.rope.dimension_count", 64)
+    g1.i32s("qwen4exp.rope.dimension_sections", [11u32, 11, 10, 0])
+    g1.f32("qwen4exp.attention.layer_norm_rms_epsilon", 0.000001f32)
+    g1.u32("qwen4exp.expert_count", 4)
+    g1.u32("qwen4exp.expert_used_count", 2)
+    g1.u32("qwen4exp.expert_feed_forward_length", 256)
+    g1.u32("qwen4exp.expert_shared_feed_forward_length", 256)
+    g1.u32("qwen4exp.ssm.conv_kernel", 4)
+    g1.u32("qwen4exp.ssm.state_size", 128)
+    g1.u32("qwen4exp.ssm.group_count", 2)
+    g1.u32("qwen4exp.ssm.time_step_rank", 4)
+    g1.u32("qwen4exp.ssm.inner_size", 512)
+    g1.u32("qwen4exp.hyper_connection.count", 4)
+    g1.u32("qwen4exp.hyper_connection.low_rank", 256)
+    g1.u32("qwen4exp.attention.indexer.head_count", 2)
+    g1.u32("qwen4exp.attention.indexer.key_length", 128)
+    g1.u32("qwen4exp.attention.indexer.top_k", 16)
+    g1.bools("qwen4exp.attention.recurrent_layers", [true, true, true, false, false])
+    g1.i32s("qwen4exp.attention.compress_ratios", [0u32, 0, 0, 4, 4])
+    g1.i32s("qwen4exp.ple.layers", [1u32])
+    g1.u32("qwen4exp.ple.ngram_size", 3)
+    g1.u32("qwen4exp.ple.heads_per_ngram", 4)
+    g1.u32("qwen4exp.ple.conv_kernel", 4)
+    g1.u32("qwen4exp.ple.eos_token_id", 7)
+    g1.u32("qwen4exp.embedding_length_per_layer_input", 32)
+    g1.u64s("qwen4exp.ple.layer_multipliers", [101u64, 211, 307])
+    g1.u64s("qwen4exp.ple.head_offsets", [0u64, 8, 16, 24, 32, 40, 48, 56])
+    g1.u64s("qwen4exp.ple.head_vocab_sizes", [8u64, 8, 8, 8, 8, 8, 8, 8])
+    g1.u32("tokenizer.ggml.eos_token_id", 7)
+    g1.flag("tokenizer.ggml.add_bos_token", false)
+
+    for l in 0u32..4 {
+        let p = "blk.$l."
+        g1.add_f32_const("${p}hc_attn_norm.weight", [1024u64], 1.0f32, 0.05f32)
+        g1.add_bf16("${p}hc_attn_up.weight", [256u64, 1024], 0.05f32)
+        g1.add_bf16("${p}hc_attn_down_inject.weight", [1024u64, 260], 0.05f32)
+        g1.add_f32_const("${p}hc_ffn_norm.weight", [1024u64], 1.0f32, 0.05f32)
+        g1.add_bf16("${p}hc_ffn_up.weight", [256u64, 1024], 0.05f32)
+        g1.add_bf16("${p}hc_ffn_down_inject.weight", [1024u64, 260], 0.05f32)
+
+        if l < 3 {
+            // GDN: conv_dim = (2*2+4)*128 = 1024, val_dim = 512, qkv_gate = 1536
+            g1.add_bf16("${p}attn_qkv_gate.weight", [256u64, 1536], 0.05f32)
+            g1.add_f32_const("${p}ssm_conv1d.weight", [4u64, 1024], 0.1f32, 0.15f32)
+            g1.add_f32_const("${p}ssm_dt.bias", [4u64], -0.2f32, 0.1f32)
+            g1.add_f32_const("${p}ssm_a", [4u64], -0.5f32, 0.2f32)
+            g1.add_bf16("${p}ssm_beta_alpha.weight", [256u64, 8], 0.05f32)
+            g1.add_f32_const("${p}ssm_norm.weight", [128u64], 1.0f32, 0.05f32)
+            g1.add_bf16("${p}ssm_out.weight", [512u64, 256], 0.05f32)
+        } else {
+            // QSA: q=[256, 2048], k=[256, 512], v=[256, 512], o=[1024, 256]
+            g1.add_bf16("${p}attn_q.weight", [256u64, 2048], 0.05f32)
+            g1.add_bf16("${p}attn_k.weight", [256u64, 512], 0.05f32)
+            g1.add_bf16("${p}attn_v.weight", [256u64, 512], 0.05f32)
+            g1.add_bf16("${p}attn_output.weight", [1024u64, 256], 0.05f32)
+            g1.add_f32_const("${p}attn_q_norm.weight", [256u64], 1.0f32, 0.05f32)
+            g1.add_f32_const("${p}attn_k_norm.weight", [256u64], 1.0f32, 0.05f32)
+            g1.add_bf16("${p}indexer.q_proj.weight", [256u64, 256], 0.08f32)
+            g1.add_bf16("${p}indexer.k_proj.weight", [256u64, 128], 0.08f32)
+            g1.add_f32_const("${p}indexer.q_norm.weight", [128u64], 1.0f32, 0.05f32)
+            g1.add_f32_const("${p}indexer.k_norm.weight", [128u64], 1.0f32, 0.05f32)
+        }
+
+        if l == 1 {
+            g1.add_bf16("${p}ple_key.weight", [256u64, 1024], 0.05f32)
+            g1.add_bf16("${p}ple_value.weight", [256u64, 256], 0.05f32)
+            g1.add_f32_const("${p}ple_norm_key.weight", [1024u64], 1.0f32, 0.05f32)
+            g1.add_f32_const("${p}ple_norm_query.weight", [1024u64], 1.0f32, 0.05f32)
+            g1.add_f32_const("${p}ple_norm_conv.weight", [1024u64], 1.0f32, 0.05f32)
+            // Use F16 for ple_conv1d.weight just like the real Qwen4-35B GGUF!
+            g1.add_f16_small("${p}ple_conv1d.weight", [4u64, 1024])
+        }
+
+        g1.add_f32_const("${p}ffn_gate_inp.weight", [256u64, 4], 0.0f32, 0.1f32)
+        g1.add_bf16("${p}ffn_gate_exps.weight", [256u64, 256, 4], 0.04f32)
+        g1.add_bf16("${p}ffn_up_exps.weight", [256u64, 256, 4], 0.04f32)
+        g1.add_bf16("${p}ffn_down_exps.weight", [256u64, 256, 4], 0.04f32)
+        g1.add_f32_const("${p}ffn_gate_inp_shexp.weight", [256u64], 0.0f32, 0.05f32)
+        g1.add_bf16("${p}ffn_gate_shexp.weight", [256u64, 256], 0.04f32)
+        g1.add_bf16("${p}ffn_up_shexp.weight", [256u64, 256], 0.04f32)
+        g1.add_bf16("${p}ffn_down_shexp.weight", [256u64, 256], 0.04f32)
+    }
+    // Skipped MTP block 4
+    g1.add_f32_const("blk.4.nextn.enorm.weight", [256u64], 1.0f32, 0.01f32)
+
+    // Global head & embedding
+    g1.add_f32_const("output_hc_norm.weight", [1024u64], 1.0f32, 0.05f32)
+    g1.add_bf16("output_hc_down.weight", [1024u64, 256], 0.05f32)
+    g1.add_bf16("output_hc_up.weight", [256u64, 1024], 0.05f32)
+    g1.add_bf16("output.weight", [256u64, 64], 0.15f32)
+    g1.add_iq4_nl("token_embd.weight", [256u64, 64])
+
+    // Split file 2: IQ4_NL PLE table [32, 64]
+    let g2 = Q4SynthGg.new(0x9988_7766_5544_3322u64)
+    g2.u16("split.count", 2u16)
+    g2.u16("split.no", 1u16)
+    g2.add_iq4_nl("per_layer_token_embd.weight", [32u64, 64])
+    (g1.build(), g2.build())
+}
+
+priv fn q4g_rel_l2(a: [f32], b: [f32]) -> f64 {
+    let diff2: f64 = 0.0
+    let norm2: f64 = 0.0
+    for i in 0u64..a.len() {
+        let d = a[i].to_f64() - b[i].to_f64()
+        diff2 += d * d
+        norm2 += b[i].to_f64() * b[i].to_f64()
+    }
+    if norm2 == 0.0 { std.f64.sqrt(diff2) } else { std.f64.sqrt(diff2 / norm2) }
+}
+
+priv fn q4g_write_tiny(dir: std.test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (b1, b2) = build_tiny_q4_model()
+    let p1 = dir.join("tiny-00001-of-00002.gguf")?
+    let p2 = dir.join("tiny-00002-of-00002.gguf")?
+    std.sys.Fs.write_atomic(p1, b1)?
+    std.sys.Fs.write_atomic(p2, b2)?
+    p1
+}
+
+test "q4 graph: chunked equals whole and one-by-one equals chunked (dense + sparse)" {
+    provide { GpuSys, std.sys.Host } {
+        let g = Gpu.open()?
+        let dir = std.test.TempDir.with_prefix("bcpp-q4g-chunk")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let p1 = q4g_write_tiny(dir)?
+        let m = Q4Model.open(g, p1)?
+        let gr = Q4Graph.open(g, m, 64u32)?
+
+        // 24 tokens crosses budget=16 into sparse QSA attention + exercises PLE conv dilation=3 + GDN conv+recur!
+        let prompt: Vec<u32> = [3u32, 11, 5, 19, 7, 2, 31, 40, 12, 9, 15, 22, 6, 18, 27, 33, 4, 8, 14, 25, 29, 1, 17, 20]
+
+        // 1. Whole prompt in one chunk
+        let _ = gr.forward_chunked(prompt, 64u32, true)?
+        assert gr.pos == 24
+        let whole_logits = gr.logits_row()?
+        let whole_am = gr.read_argmax()?
+        for v in whole_logits { assert std.f32.is_finite(v) }
+
+        // 2. Chunked by 7 (7 + 7 + 7 + 3 = 24, crossing budget=16 mid-sequence)
+        gr.reset()?
+        let _ = gr.forward_chunked(prompt, 7u32, true)?
+        assert gr.pos == 24
+        let c7_logits = gr.logits_row()?
+        let c7_am = gr.read_argmax()?
+        let err_c7 = q4g_rel_l2(c7_logits, whole_logits)
+        std.sys.Stdio.eprintln("q4 graph chunk7 vs whole rel_l2 = $err_c7 (am $c7_am vs $whole_am)")
+        assert err_c7 < 0.002
+        assert c7_am == whole_am
+
+        // 3. One token at a time (all 24 steps via `step`)
+        gr.reset()?
+        let one_am: u32 = 0
+        for tok in prompt { one_am = gr.step(tok)? }
+        assert gr.pos == 24
+        let one_logits = gr.logits_row()?
+        let err_one = q4g_rel_l2(one_logits, whole_logits)
+        std.sys.Stdio.eprintln("q4 graph 1-by-1 vs whole rel_l2 = $err_one (am $one_am vs $whole_am)")
+        assert err_one < 0.002
+        assert one_am == whole_am
+
+        // 4. Chunk of 10 + 1-by-1 for the remaining 14 tokens
+        gr.reset()?
+        let _ = gr.forward_chunked(prompt[0..10], 10u32, false)?
+        for k in 10u64..24u64 { let _ = gr.step(prompt[k])? }
+        let mix_logits = gr.logits_row()?
+        let err_mix = q4g_rel_l2(mix_logits, whole_logits)
+        assert err_mix < 0.002
+        assert gr.read_argmax()? == whole_am
+
+        gr.release()
+        m.release()
+    }
+}
+
+test "q4 graph: parallel PLE prefill (PoolTasks) matches single-threaded" {
+    provide { GpuSys, std.sys.Host, std.tasks.PoolTasks } {
+        let g = Gpu.open()?
+        let dir = std.test.TempDir.with_prefix("bcpp-q4g-par")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let p1 = q4g_write_tiny(dir)?
+        let m = Q4Model.open(g, p1)?
+        let gr = Q4Graph.open(g, m, 64u32)?
+        let prompt: Vec<u32> = [1u32, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+
+        let _ = gr.forward_chunked(prompt, 9u32, true)?
+        let ref_logits = gr.logits_row()?
+
+        gr.reset()?
+        let _ = gr.forward_chunked_par(prompt, 9u32, true)?
+        let par_logits = gr.logits_row()?
+        assert q4g_rel_l2(par_logits, ref_logits) == 0.0
+
+        gr.release()
+        m.release()
+    }
+}
+
+test "q4 graph: reset, rollback (mid-block sparse), exact repeat, and diverging prompt" {
+    provide { GpuSys, std.sys.Host } {
+        let g = Gpu.open()?
+        let dir = std.test.TempDir.with_prefix("bcpp-q4g-rb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let p1 = q4g_write_tiny(dir)?
+        let m = Q4Model.open(g, p1)?
+        let gr = Q4Graph.open(g, m, 64u32)?
+
+        // Turn 1: prompt of 19 tokens (19 > budget 16 AND 19 % 4 == 3, mid-block in QSA!)
+        let p_base: Vec<u32> = [2u32, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35, 38, 41, 44, 47, 50, 53, 56]
+        let (r1, c1, am1) = gr.prefill_prompt(p_base)?
+        assert r1 == 0 && c1 == 19 && gr.pos == 19 && gr.snap_valid && gr.snap_len == 19
+        let base_logits = gr.logits_row()?
+
+        // Generate 6 answer tokens (advancing pos to 25 and completing extra QSA blocks + updating GDN/PLE state)
+        let cur = am1
+        for _ in 0u32..6 { cur = gr.step(cur)? }
+        assert gr.pos == 25
+
+        // Exact repeat of p_base should reuse all 19 tokens and restore exact logits!
+        let (r_rep, c_rep, am_rep) = gr.prefill_prompt(p_base)?
+        assert r_rep == 19 && c_rep == 0 && gr.pos == 19 && am_rep == am1
+        assert q4g_rel_l2(gr.logits_row()?, base_logits) == 0.0
+
+        // Generate again to dirty state, then send Turn 2 extending p_base with 5 new tokens!
+        for _ in 0u32..5 { let _ = gr.step(9u32)? }
+        assert gr.pos == 24
+        let p_ext = p_base.clone()
+        for t in [10u32, 21, 33, 42, 13] { p_ext.push(t) }
+        let (r2, c2, am2) = gr.prefill_prompt(p_ext)?
+        assert r2 == 19 && c2 == 5 && gr.pos == 24 && gr.snap_len == 24
+        let ext_rb_logits = gr.logits_row()?
+
+        // Compare rolled-back Turn 2 against a completely fresh run of p_ext from scratch!
+        gr.clear_checkpoint()
+        gr.reset()?
+        let _ = gr.forward_chunked(p_ext, 64u32, true)?
+        let ext_fresh_logits = gr.logits_row()?
+        let err_rb = q4g_rel_l2(ext_rb_logits, ext_fresh_logits)
+        std.sys.Stdio.eprintln("q4 graph rollback vs fresh rel_l2 = $err_rb")
+        assert err_rb < 0.002
+        assert am2 == gr.read_argmax()?
+
+        // Diverging prompt (differs at token 0) must start over (reused == 0)!
+        let p_div: Vec<u32> = [9u32, 5, 8, 11, 14]
+        let (r3, c3, _am3) = gr.prefill_prompt(p_div)?
+        assert r3 == 0 && c3 == 5 && gr.pos == 5 && gr.snap_len == 5
+
+        gr.release()
+        m.release()
+    }
+}
+
+test "q4 graph: multi-window cross-MoE split, context end, and damaged file refused" {
+    provide { GpuSys, std.sys.Host } {
+        let g = Gpu.open()?
+        let dir = std.test.TempDir.with_prefix("bcpp-q4g-safe")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let p1 = q4g_write_tiny(dir)?
+
+        // 1. Force small 2 MiB Metal windows so layers + MoE tensors span multiple windows!
+        let m_single = Q4Model.open(g, p1)?
+        let gr_single = Q4Graph.open(g, m_single, 32u32)?
+        let toks: Vec<u32> = [4u32, 12, 25, 31, 7, 18]
+        let _ = gr_single.forward_chunked(toks, 32u32, true)?
+        let ref_logits = gr_single.logits_row()?
+        gr_single.release()
+        m_single.release()
+
+        let m_multi = Q4Model.open_with_max_window(g, p1, 2_097_152u64)?
+        assert m_multi.windows.len() >= 3
+        let gr_multi = Q4Graph.open(g, m_multi, 32u32)?
+        let _ = gr_multi.forward_chunked(toks, 32u32, true)?
+        assert q4g_rel_l2(gr_multi.logits_row()?, ref_logits) == 0.0
+
+        // 2. Context limit cleanly refused (no trap)
+        let e_ctx = try {
+            let big: Vec<u32> = Vec.filled(30u64, 1u32)
+            let _ = gr_multi.forward_chunked(big, 32u32, true)?
+            "none"
+        } catch { GpuError { message } => message }
+        assert e_ctx.contains("context limit")
+
+        // Out-of-vocab token cleanly refused
+        let e_tok = try { let _ = gr_multi.step(999u32)?; "none" } catch { GpuError { message } => message }
+        assert e_tok.contains("outside vocab")
+
+        // Invalid ctx_len cleanly refused
+        let e_open = try {
+            let gr_bad = Q4Graph.open(g, m_multi, 999_999u32)?
+            gr_bad.release()
+            "none"
+        } catch { GpuError { message } => message }
+        assert e_open.contains("ctx_len")
+
+        gr_multi.release()
+        m_multi.release()
+
+        // 3. Damaged / truncated GGUF file refused cleanly
+        let bad_p = dir.join("bad-00001-of-00002.gguf")?
+        let raw = std.sys.Fs.read(p1)?
+        std.sys.Fs.write_atomic(bad_p, raw[0..4096])?
+        let e_bad = try {
+            let mb = Q4Model.open(g, bad_p)?
+            mb.release()
+            "none"
+        } catch { GpuError { message } => message }
+        assert e_bad.contains("truncated") || e_bad.contains("invalid") || e_bad.contains("extends")
+    }
+}
+
+test "q4 graph: cli helpers, q4-logits output file, and sampler integration" {
+    provide { GpuSys, std.sys.Host, std.tasks.PoolTasks } {
+        let g = Gpu.open()?
+        let dir = std.test.TempDir.with_prefix("bcpp-q4g-cli")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let p1 = q4g_write_tiny(dir)?
+        assert is_qwen4_model_file(p1)?
+
+        // Verify q4-logits writes exact little-endian f32 bytes matching Q4Graph.logits_row()
+        let out_bin = dir.join("logits.f32")?
+        q4_logits_cmd(["q4-logits", "--model", p1.clone(), "--tokens", "3,11,5,19", "--top", "5", "--out", out_bin.clone()])?
+        let raw = std.sys.Fs.read(out_bin)?
+        assert raw.len() == 64u64 * 4u64
+
+        let m = Q4Model.open(g, p1)?
+        let gr = Q4Graph.open(g, m, 64u32)?
+        let _ = gr.forward_chunked([3u32, 11, 5, 19], 64u32, true)?
+        let want = gr.logits_row()?
+        for i in 0u64..64u64 {
+            let got = f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64))
+            assert got == want[i]
+        }
+
+        // Verify Sampler integration (greedy and sampled with fixed seed)
+        let s_g = Sampler.new(SampleParams.greedy())
+        let l1 = want.clone()
+        let tok_g = s_g.sample(mut l1)?
+        assert tok_g == gr.read_argmax()?
+        let sp = SampleParams { temperature: 0.8f32, top_k: 20, top_p: 0.95f32, min_p: 0.05f32, repeat_penalty: 1.1f32, repeat_last_n: 16, seed: 42u64 }
+        let s_s = Sampler.new(sp)
+        for t in [3u32, 11, 5, 19] { s_s.accept(t) }
+        let l2 = want.clone()
+        let tok_s = s_s.sample(mut l2)?
+        assert tok_s < 64u32
+
+        gr.release()
+        m.release()
+
+        // Verify q4-bench runs cleanly on the tiny model (including --profile)
+        q4_bench_cmd(["q4-bench", "--model", p1, "--prompt-tokens", "20", "--n", "4", "--ctx", "64", "--profile"])?
+    }
+}
+
+priv const Q4_REAL_MODEL_PATH: str = "models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf"
+
+test "q4 real: end-to-end answer, memory < 900 MB, chunk parity, and profile" {
+    provide { GpuSys, std.sys.Host, std.tasks.PoolTasks } {
+        if !(std.sys.Fs.exists(Q4_REAL_MODEL_PATH) ?? false) {
+            std.sys.Stdio.eprintln("SKIP q4 real: $Q4_REAL_MODEL_PATH not found")
+            return
+        }
+        let t_open0 = std.perf.now_ns()
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, Q4_REAL_MODEL_PATH)?
+        let res = try {
+            let tok = Tokenizer.from_head(m.head)?
+            tok.check_model(m.config.n_vocab)?
+            let gr = Q4Graph.open(g, m, 8192u32)?
+            let run_res = try {
+                gr.set_eog(tok.eog)?
+                let t_open1 = std.perf.now_ns()
+                let w_bytes = q4_total_weight_bytes(m)
+                std.sys.Stdio.eprintln("REAL OPEN: ${q4_ms(t_open1 - t_open0)} ms | windows=${m.windows.len()} weights=${q4_mb(w_bytes)} MiB | ${gr.mem.summary()} | live=${q4_mb(g.info(2))} MiB")
+                assert gr.mem.total_bytes < 900_000_000u64
+
+                // 1. Greedy answer to a factual prompt (effort=off so answer comes directly)
+                let msgs = [ChatMsg { role: ChatRole.User, text: "What is the capital of France? Answer in one short sentence." }]
+                let opts = Q4ChatOptions { enable_thinking: .Some(false), reasoning_effort: .Some(Q4Effort.Off), preserve_thinking: true, add_generation_prompt: true }
+                let ids = chat_encode_qwen4(tok, msgs, [], opts)?
+                let (_ru, _cp, first_am) = gr.prefill_prompt(ids)?
+                let ans_ids: Vec<u32> = []
+                let cur = first_am
+                for _ in 0u32..32u32 {
+                    if tok.is_eog(cur) { break }
+                    ans_ids.push(cur)
+                    cur = gr.step(cur)?
+                }
+                let dec = Utf8Decoder.new()
+                let ans_text = dec.push(tok.decode(ans_ids))
+                ans_text.push(dec.finish())
+                std.sys.Stdio.eprintln("REAL ANSWER (${ids.len()} prompt tok -> ${ans_ids.len()} ans tok): $ans_text")
+                assert !ans_ids.is_empty()
+                assert ans_text.contains("Paris")
+
+                // 2. Rollback to prompt checkpoint on real model matches fresh run
+                let ext = ids.clone()
+                ext.push(ans_ids[0])
+                let (rb_reused, rb_comp, rb_am) = gr.prefill_prompt(ext)?
+                assert rb_reused == ids.len().to_u32() && rb_comp == 1u32
+                let rb_logits = gr.logits_row()?
+                gr.clear_checkpoint()
+                gr.reset()?
+                let _ = gr.forward_chunked(ext, 512u32, true)?
+                assert q4g_rel_l2(rb_logits, gr.logits_row()?) < 0.002 && rb_am == gr.read_argmax()?
+
+                // 3. Chunked vs whole parity on real model (12 tokens: whole vs chunk=5)
+                let test_toks = ids[0..12]
+                gr.reset()?
+                let _ = gr.forward_chunked(test_toks, 12u32, true)?
+                let ref_l = gr.logits_row()?
+                let ref_am = gr.read_argmax()?
+                gr.reset()?
+                let _ = gr.forward_chunked(test_toks, 5u32, true)?
+                let chk_l = gr.logits_row()?
+                let chk_am = gr.read_argmax()?
+                let err_real = q4g_rel_l2(chk_l, ref_l)
+                std.sys.Stdio.eprintln("REAL CHUNK PARITY (12 vs 5+5+2): rel_l2=$err_real am=$chk_am vs $ref_am")
+                assert err_real < 0.002 && chk_am == ref_am
+
+                // 4. Logits sanity on [1, 2, 3]
+                gr.reset()?
+                let _ = gr.forward_chunked([1u32, 2, 3], 3u32, true)?
+                let l123 = gr.logits_row()?
+                let am123 = gr.read_argmax()?
+                std.sys.Stdio.eprintln("REAL LOGITS [1,2,3]: argmax=$am123 logit=${l123[am123.to_u64()]}")
+                for v in l123 { assert std.f32.is_finite(v) }
+
+                // 5. Cold 512-token prefill (1-thr vs PoolTasks) + 16-token decode sanity
+                let bench_p: Vec<u32> = Vec.with_capacity<u32>(512u64)
+                for k in 0u32..512u32 { bench_p.push(1000u32 + (k * 41u32) % 60000u32) }
+                gr.reset()?
+                let st_par = gr.forward_chunked_par(bench_p, 512u32, true)?
+                std.sys.Stdio.eprintln("REAL PREFILL 512 (par PLE): total=${q4_ms(st_par.total_ns)}ms (${q4_per_sec(512, st_par.total_ns)} tok/s) gpu=${q4_ms(st_par.gpu_ns)}ms")
+                let d_cur = gr.read_argmax()?
+                let d_tot: u64 = 0
+                for _ in 0u32..16u32 {
+                    d_cur = gr.step(d_cur)?
+                    d_tot += gr.last_stats.total_ns
+                }
+                std.sys.Stdio.eprintln("REAL DECODE 16 tok: total=${q4_ms(d_tot)}ms (${q4_per_sec(16, d_tot)} tok/s)")
+
+                // 6. Real-model MTP speculative decode exact 128-token parity (code + story)
+                assert gr.has_mtp && m.mtp_error is .None
+                let mtp_prompts: [str; 2] = [
+                    "def fibonacci(n):\n    ",
+                    "Once upon a time in a small village by the sea,",
+                ]
+                for mp in mtp_prompts {
+                    let m_ids = tok.encode(mp, tok.add_bos)
+                    let (_, _, p_am0) = gr.prefill_prompt(m_ids)?
+                    let p_cur = if gr.is_eog(p_am0) { gr.best_non_eog_at(0u64)? } else { p_am0 }
+                    let plain: Vec<u32> = Vec.with_capacity<u32>(128u64)
+                    plain.push(p_cur)
+                    while plain.len() < 128u64 {
+                        p_cur = gr.step_ex(p_cur, true)?
+                        plain.push(p_cur)
+                    }
+                    let (_, _, s_am0) = gr.prefill_prompt_mtp(m_ids, true)?
+                    let spec: Vec<u32> = Vec.with_capacity<u32>(128u64)
+                    spec.push(s_am0)
+                    let s_cur = s_am0
+                    let ctrl = Q4DraftCtrl.new(Q4_DEFAULT_DRAFT)
+                    while spec.len() < 128u64 {
+                        let rem = 128u32 - spec.len().to_u32()
+                        let (emitted, _) = ctrl.step_round(mut gr, s_cur, rem, true)?
+                        for t in emitted {
+                            if spec.len() < 128u64 { spec.push(t) }
+                        }
+                        s_cur = emitted[emitted.len() - 1u64]
+                    }
+                    assert spec.len() == plain.len()
+                    for k in 0u64..128u64 {
+                        if spec[k] != plain[k] {
+                            std.test.fail_msg("REAL MTP PARITY mismatch at tok $k: spec=${spec[k]} plain=${plain[k]}")
+                        }
+                    }
+                    assert ctrl.stats.guesses_accepted > 0u64
+                }
+            }
+            gr.release()
+            run_res?
+        }
+        m.release()
+        res?
+    }
+}

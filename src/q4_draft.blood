@@ -1,0 +1,156 @@
+/// Adaptive MTP speculative drafting controller for Qwen4 (`qwen4exp`).
+/// Tunes per-round draft length `0..max_draft` using MTP's calibrated cumulative softmax probability
+/// and recent acceptance EMA, entering cooldown (plain single-token decode at 0 ms MTP overhead)
+/// on unpredictable text so drafting never regresses below plain decode speed.
+namespace bcpp
+
+/// Default and maximum draft count for `--draft N`.
+pub const Q4_DEFAULT_DRAFT: u32 = 4u32
+pub const Q4_MAX_DRAFT: u32 = 4u32
+
+/// Cumulative statistics for speculative drafting in one generation/benchmark run.
+@derive(Copy)
+pub struct Q4DraftStats {
+    pub guesses_made: u64
+    pub guesses_accepted: u64
+    pub verify_rounds: u64
+    pub plain_steps: u64
+    pub aborted_probes: u64
+    pub mtp_gpu_ns: u64
+    pub verify_gpu_ns: u64
+    pub rollback_gpu_ns: u64
+}
+
+pub fn Q4DraftStats.zero() -> Q4DraftStats {
+    Q4DraftStats {
+        guesses_made: 0u64,
+        guesses_accepted: 0u64,
+        verify_rounds: 0u64,
+        plain_steps: 0u64,
+        aborted_probes: 0u64,
+        mtp_gpu_ns: 0u64,
+        verify_gpu_ns: 0u64,
+        rollback_gpu_ns: 0u64,
+    }
+}
+
+/// Adaptive speculative drafting controller.
+@derive(Copy)
+pub struct Q4DraftCtrl {
+    pub max_draft: u32
+    pub ema_acc1: f32
+    pub cal_ratio: f32
+    pub cooldown: u32
+    pub cooldown_len: u32
+    pub low_streak: u32
+    pub stats: Q4DraftStats
+}
+
+pub fn Q4DraftCtrl.new(max_draft: u32) -> Q4DraftCtrl {
+    let clamped = if max_draft > Q4_MAX_DRAFT { Q4_MAX_DRAFT } else { max_draft }
+    Q4DraftCtrl {
+        max_draft: clamped,
+        ema_acc1: 0.65f32,
+        cal_ratio: 1.0f32,
+        cooldown: 0u32,
+        cooldown_len: 4u32,
+        low_streak: 0u32,
+        stats: Q4DraftStats.zero(),
+    }
+}
+
+/// Runs one decode round (either plain `step_plain_sync_mtp` or adaptive MTP draft + `forward_verify`).
+/// `remaining` is the number of additional tokens still needed (must be >= 1).
+/// Returns `(emitted_tokens, hit_eos)` where `emitted_tokens` has length `1..=min(remaining, max_draft + 1)`.
+pub fn Q4DraftCtrl.step_round(
+    mut ctrl: Q4DraftCtrl,
+    mut gr: Q4Graph,
+    cur_tok: u32,
+    remaining: u32,
+    ignore_eos: bool,
+) -> (Vec<u32>, bool) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if !gr.has_mtp || ctrl.max_draft == 0u32 || remaining <= 1u32 || ctrl.cooldown > 0u32 {
+        let next_tok = gr.step_plain_sync_mtp(cur_tok, ignore_eos)?
+        if ctrl.cooldown > 0u32 { ctrl.cooldown -= 1u32 }
+        ctrl.stats.plain_steps += 1u64
+        let eos = !ignore_eos && gr.is_eog(next_tok)
+        return ([next_tok], eos)
+    }
+
+    let max_k_rem = remaining - 1u32
+    let eff_max = if ctrl.max_draft < max_k_rem { ctrl.max_draft } else { max_k_rem }
+
+    // Cost-derived probability thresholds (calibrated by `cal_ratio`):
+    //   - Keep a drafted token in verify batch iff `cal * cum_p >= 0.34` (verify marginal ~8.5 ms / 24.5 ms).
+    //   - Continue drafting another token iff `cal * cum_p >= 0.46` (MTP + verify marginal ~12 ms / 24.5 ms).
+    let cal = ctrl.cal_ratio
+    let keep_raw = 0.34f32 / cal
+    let cont_raw = 0.46f32 / cal
+    let keep_thresh = if keep_raw > 0.85f32 { 0.85f32 } else if keep_raw < 0.22f32 { 0.22f32 } else { keep_raw }
+    let cont_thresh = if cont_raw > 0.90f32 { 0.90f32 } else if cont_raw < 0.30f32 { 0.30f32 } else { cont_raw }
+
+    let (drafts, probs, mtp_ns) = gr.mtp_draft_adaptive(eff_max, cont_thresh, keep_thresh, ignore_eos)?
+    ctrl.stats.mtp_gpu_ns += mtp_ns
+
+    if drafts.is_empty() {
+        // Draft 1 confidence was too low (or context limit reached): take fast B=1 plain path!
+        let next_tok = gr.step_plain_sync_mtp(cur_tok, ignore_eos)?
+        ctrl.stats.plain_steps += 1u64
+        if !probs.is_empty() {
+            ctrl.stats.aborted_probes += 1u64
+            let est_p1 = probs[0] * cal
+            ctrl.ema_acc1 = 0.80f32 * ctrl.ema_acc1 + 0.20f32 * est_p1
+            ctrl.low_streak += 1u32
+            if ctrl.low_streak >= 3u32 {
+                ctrl.cooldown = ctrl.cooldown_len
+                if ctrl.cooldown_len < 10u32 { ctrl.cooldown_len += 2u32 }
+            }
+        }
+        let eos = !ignore_eos && gr.is_eog(next_tok)
+        return ([next_tok], eos)
+    }
+
+    let k = drafts.len().to_u32()
+    let batch: Vec<u32> = Vec.with_capacity<u32>((k + 1u32).to_u64())
+    batch.push(cur_tok)
+    for d in drafts { batch.push(d) }
+
+    let vr = gr.forward_verify(batch, ignore_eos)?
+    ctrl.stats.guesses_made += k.to_u64()
+    ctrl.stats.guesses_accepted += vr.accepted.to_u64()
+    ctrl.stats.verify_rounds += 1u64
+    ctrl.stats.verify_gpu_ns += vr.verify_gpu_ns
+    ctrl.stats.rollback_gpu_ns += vr.rollback_gpu_ns
+
+    // Update acceptance EMA and probability calibration ratio.
+    let got1 = if vr.accepted >= 1u32 { 1.0f32 } else { 0.0f32 }
+    ctrl.ema_acc1 = 0.80f32 * ctrl.ema_acc1 + 0.20f32 * got1
+
+    let exp_acc = 0.0f32
+    let cp = 1.0f32
+    for i in 0u64..k.to_u64() {
+        cp = cp * probs[i]
+        exp_acc += cp
+    }
+    if exp_acc > 0.10f32 {
+        let obs_ratio = vr.accepted.to_f32() / exp_acc
+        let clamped_obs = if obs_ratio > 1.60f32 { 1.60f32 } else if obs_ratio < 0.40f32 { 0.40f32 } else { obs_ratio }
+        let next_cal = 0.85f32 * ctrl.cal_ratio + 0.15f32 * clamped_obs
+        ctrl.cal_ratio = if next_cal > 1.35f32 { 1.35f32 } else if next_cal < 0.55f32 { 0.55f32 } else { next_cal }
+    }
+
+    if vr.accepted == 0u32 {
+        ctrl.low_streak += 1u32
+        if ctrl.low_streak >= 3u32 && ctrl.ema_acc1 < 0.42f32 {
+            ctrl.cooldown = ctrl.cooldown_len
+            if ctrl.cooldown_len < 10u32 { ctrl.cooldown_len += 2u32 }
+        }
+    } else {
+        ctrl.low_streak = 0u32
+        if vr.accepted >= 2u32 || ctrl.ema_acc1 >= 0.52f32 {
+            ctrl.cooldown_len = 4u32
+        }
+    }
+
+    (vr.tokens, vr.hit_eos)
+}

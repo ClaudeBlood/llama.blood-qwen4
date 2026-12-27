@@ -1,0 +1,3756 @@
+/// Full Qwen4 (`qwen4exp`) forward graph: hyper-connections, GDN linear attention,
+/// QSA gated sparse attention, SSD-backed PLE injection, routed+shared MoE, and prompt rollback.
+/// Architecture graph ported from `llama.cpp/src/models/qwen4exp.cpp` (llama.cpp, MIT).
+namespace bcpp
+
+/// Maximum tokens per prefill chunk (matches `Q4Mm`, `Q4Moe`, and `Q4AttnScratch` limits).
+pub const Q4_PREFILL_CHUNK: u32 = 512u32
+
+/// Default and maximum context lengths for `Q4Graph`.
+pub const Q4_DEFAULT_CTX: u32 = 8192u32
+pub const Q4_MAX_CTX: u32 = 32768u32
+
+/// Timing breakdown from one forward step or chunk.
+@derive(Copy)
+pub struct Q4StepStats {
+    pub gpu_ns: u64
+    pub ssd_embed_ns: u64
+    pub ssd_ple_ns: u64
+    pub cpu_ns: u64
+    pub total_ns: u64
+}
+
+/// Per-category GPU timings from `Q4Graph.profile_step`.
+@derive(Copy)
+pub struct Q4ProfileBreakdown {
+    pub hc_ns: u64
+    pub gdn_mm_ns: u64
+    pub gdn_kern_ns: u64
+    pub qsa_mm_ns: u64
+    pub qsa_kern_ns: u64
+    pub ple_ns: u64
+    pub moe_routed_ns: u64
+    pub moe_shared_ns: u64
+    pub head_ns: u64
+    pub ssd_embed_ns: u64
+    pub ssd_ple_ns: u64
+    pub cpu_ns: u64
+}
+
+/// Memory breakdown (bytes) of all non-weight GPU allocations owned by `Q4Graph`.
+@derive(Copy)
+pub struct Q4MemStats {
+    pub gdn_state_bytes: u64
+    pub gdn_snap_bytes: u64
+    pub ple_state_bytes: u64
+    pub attn_cache_bytes: u64
+    pub attn_scratch_bytes: u64
+    pub moe_scratch_bytes: u64
+    pub graph_scratch_bytes: u64
+    pub total_bytes: u64
+}
+
+/// Pipelines for cross-window MoE fallback (used only if a layer's MoE tensors span two Metal windows).
+@derive(Copy)
+priv struct Q4MoeCrossPipes {
+    ready: bool
+    topk: Pipe
+    group: Pipe
+    swiglu: Pipe
+    reduce: Pipe
+    shexp_add: Pipe
+    gu_r1: [Pipe; 11]
+    mat_r1: [Pipe; 11]
+    gu_sb: [Pipe; 11]
+    mat_sb: [Pipe; 11]
+    grp: [Pipe; 11]
+}
+
+/// Result of one speculative verify batch `forward_verify([cur_tok, d_1..d_k])`.
+pub struct Q4VerifyResult {
+    /// Confirmed tokens emitted by this batch (`1..=B` tokens: `pred[0..=accepted]`).
+    pub tokens: Vec<u32>
+    /// Number of draft guesses accepted (`0..=k`).
+    pub accepted: u32
+    pub verify_gpu_ns: u64
+    pub rollback_gpu_ns: u64
+    pub hit_eos: bool
+}
+
+/// Complete single-conversation inference state for a Qwen4 (`qwen4exp`) model.
+pub struct Q4Graph {
+    pub config: Q4Config
+    pub ctx_len: u32
+    pub max_chunk: u32
+    pub pos: u32
+    pub mem: Q4MemStats
+    pub last_stats: Q4StepStats
+    pub last_rollback_ns: u64
+    pub last_mtp_ns: u64
+    pub ple: Option<Q4Ple>
+    pub has_mtp: bool
+    pub mtp_error: Option<str>
+    pub history_tokens: Vec<u32>
+    pub snap_len: u32
+    pub snap_valid: bool
+    priv g: Gpu
+    priv model_path: str
+    priv token_embd: Q4TensorRef
+    priv windows: Vec<Q4Window>
+    priv weights: Q4Weights
+    priv attn_cfg: Q4AttnConfig
+    priv mm: Q4Mm
+    priv moe: Q4Moe
+    priv hybrid: Q4HybridPipes
+    priv attn_pipes: Option<Q4AttnPipes>
+    priv argmax_part_pipe: Pipe
+    priv argmax_final_pipe: Pipe
+    priv argmax_prob_part_pipe: Pipe
+    priv argmax_prob_final_pipe: Pipe
+    priv mtp_prep_pipe: Pipe
+    priv copy_f32_pipe: Pipe
+    priv gdn_prep_io_pipe: Pipe
+    priv gdn_recur_io_pipe: Pipe
+    priv ple_conv_add_io_pipe: Pipe
+    priv ple_conv_shift_pipe: Pipe
+    priv moe_red_shexp_pipe: Pipe
+    priv moe_red_hc_norm_pipe: Pipe
+    priv hc_down_q8_0_pipe: Pipe
+    priv hc_up_q4_k_pipe: Pipe
+    priv hc_down_sb_q8_0: [Pipe; 4]
+    priv hc_up_sb_q4_k: [Pipe; 4]
+    priv moe_cross: Q4MoeCrossPipes
+    /// Per-layer index into `gdn_*` or `attn_caches`, plus pre-converted F32 conv weights.
+    priv layer_state_idx: Vec<u32>
+    priv n_gdn: u32
+    priv n_attn: u32
+    priv conv_dim: u32
+    priv val_dim: u32
+    priv ssm_conv_ats: Vec<At>
+    priv ple_conv_at: At
+    priv conv_f32_bufs: Vec<Buf>
+    /// Persistent recurrent and KV states.
+    priv gdn_conv_state: Buf
+    priv gdn_ssm_state: Buf
+    priv gdn_conv_bytes: u64
+    priv gdn_ssm_bytes: u64
+    priv ple_conv_state: Buf
+    priv ple_conv_bytes: u64
+    priv ple_hist: Vec<u32>
+    priv attn_caches: Vec<Q4AttnCache>
+    priv mtp_cache: Option<Q4AttnCache>
+    /// Ping-pong + saved-input buffers for exact speculative verify rollback.
+    priv draft_gdn_conv: Buf
+    priv draft_gdn_ssm: Buf
+    priv draft_ple_conv: Buf
+    priv draft_gdn_qkv: Buf
+    priv draft_gdn_ba: Buf
+    priv draft_ple_ng: Buf
+    /// Prompt-end rollback snapshot of recurrent states + last logits.
+    priv snap_gdn_conv: Buf
+    priv snap_gdn_ssm: Buf
+    priv snap_ple_conv: Buf
+    priv snap_logits: Buf
+    priv snap_tokens: Vec<u32>
+    priv snap_ple_hist: Vec<u32>
+    priv snap_argmax: u32
+    priv snap_has_logits: bool
+    /// Shared cross-layer scratch buffers.
+    priv attn_scratch: Option<Q4AttnScratch>
+    priv moe_scratch: Q4MoeScratch
+    priv h: Buf
+    priv xn: Buf
+    priv hc_raw: Buf
+    priv hc_lo: Buf
+    priv hc_inject: Buf
+    priv mixed: Buf
+    priv block_out: Buf
+    priv mix_a: Buf
+    priv mix_b: Buf
+    priv mix_b_bytes: u64
+    priv mix_c: Buf
+    priv ba: Buf
+    priv ple_emb: Buf
+    priv logits: Buf
+    priv argmax_buf: Buf
+    /// MTP scratch buffers (`mtp_chunk <= 64` rows) and pending `(H, tok)` sync queue.
+    priv mtp_chunk: u32
+    priv mtp_tok_emb: Buf
+    priv mtp_eh_in: Buf
+    priv mtp_h_in: Buf
+    priv mtp_h_cur: Buf
+    priv pending_mtp_toks: Vec<u32>
+    priv mtp_ready: bool
+    /// Reused host staging buffer for uploads/downloads.
+    priv host_io: Vec<u8>
+    /// Reused 1 MiB zero buffer for fast state resets.
+    priv zeros: Vec<u8>
+    /// Cached EOG token IDs (defaults to `[config.eos]`; caller can update from `Tokenizer.eog`).
+    priv eog: Vec<u32>
+    priv rset: Option<Residency>
+    priv released: bool
+}
+
+priv fn q4_at(b: Buf, off: u64) -> At { At { buf: b, off: off } }
+
+priv fn q4_to_tref(r: Q4TensorRef) -> TensorRef {
+    TensorRef { off: r.off, ggml_type: r.ggml_type, n_in: r.n_in, n_out: r.n_out, row_bytes: r.row_bytes }
+}
+
+priv fn q4_max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+priv fn q4_zero_buf(b: Buf, len: u64, zeros: [u8]) needs { GpuSys } fails { GpuError } {
+    let off: u64 = 0
+    let zlen = zeros.len()
+    while off < len {
+        let step = if len - off < zlen { len - off } else { zlen }
+        b.write(off, zeros[0..step])?
+        off += step
+    }
+}
+
+priv fn q4_type_slot(ggml_type: u32) -> u64 fails { GpuError } {
+    match ggml_type {
+        0 => 0u64
+        30 => 1u64
+        8 => 2u64
+        20 => 3u64
+        12 => 4u64
+        13 => 5u64
+        16 => 6u64
+        17 => 7u64
+        22 => 8u64
+        19 => 9u64
+        29 => 10u64
+        _ => fail GpuError { message: "q4_graph: unsupported weight ggml_type $ggml_type" }
+    }
+}
+
+priv fn q4_empty_moe_cross(dummy: Pipe) -> Q4MoeCrossPipes {
+    Q4MoeCrossPipes {
+        ready: false,
+        topk: dummy,
+        group: dummy,
+        swiglu: dummy,
+        reduce: dummy,
+        shexp_add: dummy,
+        gu_r1: [dummy; 11],
+        mat_r1: [dummy; 11],
+        gu_sb: [dummy; 11],
+        mat_sb: [dummy; 11],
+        grp: [dummy; 11],
+    }
+}
+
+priv fn q4_open_moe_cross(g: Gpu) -> Q4MoeCrossPipes needs { GpuSys } fails { GpuError } {
+    let empty: [u32; 1] = [0u32]
+    let gu: [Pipe; 11] = [
+        g.pipeline("q4_moe_gate_up_r1_f32", empty)?,
+        g.pipeline("q4_moe_gate_up_r1_bf16", empty)?,
+        g.pipeline("q4_moe_gate_up_r1_q8_0", empty)?,
+        g.pipeline("q4_moe_gate_up_r1_iq4_nl", empty)?,
+        g.pipeline("q4_moe_gate_up_r1_q4_K", empty)?,
+        g.pipeline("q4_moe_gate_up_r1_q5_K", empty)?,
+        g.pipeline("q4_moe_gate_up_r1_iq2_xxs", empty)?,
+        g.pipeline("q4_moe_gate_up_r1_iq2_xs", empty)?,
+        g.pipeline("q4_moe_gate_up_r1_iq2_s", empty)?,
+        g.pipeline("q4_moe_gate_up_r1_iq1_s", empty)?,
+        g.pipeline("q4_moe_gate_up_r1_iq1_m", empty)?,
+    ]
+    let mat: [Pipe; 11] = [
+        g.pipeline("q4_moe_mat_r1_f32", empty)?,
+        g.pipeline("q4_moe_mat_r1_bf16", empty)?,
+        g.pipeline("q4_moe_mat_r1_q8_0", empty)?,
+        g.pipeline("q4_moe_mat_r1_iq4_nl", empty)?,
+        g.pipeline("q4_moe_mat_r1_q4_K", empty)?,
+        g.pipeline("q4_moe_mat_r1_q5_K", empty)?,
+        g.pipeline("q4_moe_mat_r1_iq2_xxs", empty)?,
+        g.pipeline("q4_moe_mat_r1_iq2_xs", empty)?,
+        g.pipeline("q4_moe_mat_r1_iq2_s", empty)?,
+        g.pipeline("q4_moe_mat_r1_iq1_s", empty)?,
+        g.pipeline("q4_moe_mat_r1_iq1_m", empty)?,
+    ]
+    let gu_sb: [Pipe; 11] = [
+        g.pipeline("q4_moe_gu_sb_f32", empty)?,
+        g.pipeline("q4_moe_gu_sb_bf16", empty)?,
+        g.pipeline("q4_moe_gu_sb_q8_0", empty)?,
+        g.pipeline("q4_moe_gu_sb_iq4_nl", empty)?,
+        g.pipeline("q4_moe_gu_sb_q4_K", empty)?,
+        g.pipeline("q4_moe_gu_sb_q5_K", empty)?,
+        g.pipeline("q4_moe_gu_sb_iq2_xxs", empty)?,
+        g.pipeline("q4_moe_gu_sb_iq2_xs", empty)?,
+        g.pipeline("q4_moe_gu_sb_iq2_s", empty)?,
+        g.pipeline("q4_moe_gu_sb_iq1_s", empty)?,
+        g.pipeline("q4_moe_gu_sb_iq1_m", empty)?,
+    ]
+    let mat_sb: [Pipe; 11] = [
+        g.pipeline("q4_moe_mat_sb_f32", empty)?,
+        g.pipeline("q4_moe_mat_sb_bf16", empty)?,
+        g.pipeline("q4_moe_mat_sb_q8_0", empty)?,
+        g.pipeline("q4_moe_mat_sb_iq4_nl", empty)?,
+        g.pipeline("q4_moe_mat_sb_q4_K", empty)?,
+        g.pipeline("q4_moe_mat_sb_q5_K", empty)?,
+        g.pipeline("q4_moe_mat_sb_iq2_xxs", empty)?,
+        g.pipeline("q4_moe_mat_sb_iq2_xs", empty)?,
+        g.pipeline("q4_moe_mat_sb_iq2_s", empty)?,
+        g.pipeline("q4_moe_mat_sb_iq1_s", empty)?,
+        g.pipeline("q4_moe_mat_sb_iq1_m", empty)?,
+    ]
+    let grp: [Pipe; 11] = [
+        g.pipeline("q4_moe_grp_f32", empty)?,
+        g.pipeline("q4_moe_grp_bf16", empty)?,
+        g.pipeline("q4_moe_grp_q8_0", empty)?,
+        g.pipeline("q4_moe_grp_iq4_nl", empty)?,
+        g.pipeline("q4_moe_grp_q4_K", empty)?,
+        g.pipeline("q4_moe_grp_q5_K", empty)?,
+        g.pipeline("q4_moe_grp_iq2_xxs", empty)?,
+        g.pipeline("q4_moe_grp_iq2_xs", empty)?,
+        g.pipeline("q4_moe_grp_iq2_s", empty)?,
+        g.pipeline("q4_moe_grp_iq1_s", empty)?,
+        g.pipeline("q4_moe_grp_iq1_m", empty)?,
+    ]
+    Q4MoeCrossPipes {
+        ready: true,
+        topk: g.pipeline("q4_moe_topk", empty)?,
+        group: g.pipeline("q4_moe_group", empty)?,
+        swiglu: g.pipeline("q4_swiglu", empty)?,
+        reduce: g.pipeline("q4_moe_reduce", empty)?,
+        shexp_add: g.pipeline("q4_shexp_gate_add", empty)?,
+        gu_r1: gu,
+        mat_r1: mat,
+        gu_sb: gu_sb,
+        mat_sb: mat_sb,
+        grp: grp,
+    }
+}
+
+/// Ensures a conv1d weight tensor is available as F32 on GPU.
+/// Zero-copy when already F32; converts F16/BF16 (such as `blk.1.ple_conv1d.weight`) once at open time.
+priv fn q4_conv_as_f32(
+    g: Gpu,
+    windows: [Q4Window],
+    t: Q4TensorRef,
+    mut owned: Vec<Buf>,
+    mut alloc_bytes: u64,
+) -> At needs { GpuSys } fails { GpuError } {
+    if t.ggml_type == 0u32 {
+        return t.at(windows)?
+    }
+    if t.ggml_type != 1u32 && t.ggml_type != 30u32 {
+        fail GpuError { message: "q4_graph: unsupported conv1d weight type ${t.ggml_type}" }
+    }
+    let src_at = t.at(windows)?
+    let raw: Vec<u8> = Vec.filled(t.byte_len, 0u8)
+    src_at.buf.read(src_at.off, mut raw)?
+    let n_elems = t.byte_len / 2
+    let f32_bytes: Vec<u8> = Vec.with_capacity<u8>(n_elems * 4)
+    if t.ggml_type == 1u32 {
+        for i in 0u64..n_elems {
+            let h = raw[i * 2].to_u16() | (raw[i * 2 + 1].to_u16() << 8)
+            f32_bytes.push_u32_le(q4_f16_to_f32(h).to_bits())
+        }
+    } else {
+        for i in 0u64..n_elems {
+            let b16 = raw[i * 2].to_u32() | (raw[i * 2 + 1].to_u32() << 8)
+            f32_bytes.push_u32_le(b16 << 16)
+        }
+    }
+    let out_len = n_elems * 4
+    let buf = g.buffer(out_len)?
+    buf.write(0, f32_bytes)?
+    owned.push(buf)
+    alloc_bytes += out_len
+    At { buf: buf, off: 0 }
+}
+
+priv fn q4_mb(bytes: u64) -> str {
+    let tenths = (bytes * 10) / 1_048_576u64
+    "${tenths / 10}.${tenths % 10}"
+}
+
+pub fn Q4MemStats.summary(m: Q4MemStats) -> str {
+    "state ${q4_mb(m.total_bytes)} MiB (kv+idx ${q4_mb(m.attn_cache_bytes)}, gdn ${q4_mb(m.gdn_state_bytes)}+${q4_mb(m.gdn_snap_bytes)} snap, ple ${q4_mb(m.ple_state_bytes)}, scratch ${q4_mb(m.attn_scratch_bytes + m.moe_scratch_bytes + m.graph_scratch_bytes)})"
+}
+
+priv fn q4_clone_config(c: Q4Config) -> Q4Config {
+    Q4Config {
+        block_count: c.block_count,
+        nextn_predict_layers: c.nextn_predict_layers,
+        layers: c.layers,
+        context_length: c.context_length,
+        n_embd: c.n_embd,
+        heads: c.heads,
+        kv_heads: c.kv_heads,
+        key_dim: c.key_dim,
+        val_dim: c.val_dim,
+        n_vocab: c.n_vocab,
+        bos: c.bos,
+        eos: c.eos,
+        rope_base: c.rope_base,
+        rope_dim: c.rope_dim,
+        rope_sections: c.rope_sections,
+        norm_eps: c.norm_eps,
+        n_expert: c.n_expert,
+        n_expert_used: c.n_expert_used,
+        n_ff_exp: c.n_ff_exp,
+        n_ff_shexp: c.n_ff_shexp,
+        ssm_conv_kernel: c.ssm_conv_kernel,
+        ssm_state_size: c.ssm_state_size,
+        ssm_group_count: c.ssm_group_count,
+        ssm_dt_rank: c.ssm_dt_rank,
+        ssm_inner_size: c.ssm_inner_size,
+        hc_mult: c.hc_mult,
+        hc_low_rank: c.hc_low_rank,
+        indexer_heads: c.indexer_heads,
+        indexer_head_dim: c.indexer_head_dim,
+        indexer_top_k: c.indexer_top_k,
+        indexer_kpool: c.indexer_kpool,
+        is_recurrent: c.is_recurrent.clone(),
+        compress_ratios: c.compress_ratios.clone(),
+        has_ple: c.has_ple,
+        ple_layer: c.ple_layer,
+        ple_ngram_size: c.ple_ngram_size,
+        ple_heads_per_ngram: c.ple_heads_per_ngram,
+        ple_n_heads: c.ple_n_heads,
+        ple_head_dim: c.ple_head_dim,
+        ple_conv_kernel: c.ple_conv_kernel,
+        ple_eos_token_id: c.ple_eos_token_id,
+        ple_image_token_id: c.ple_image_token_id,
+        ple_multipliers: c.ple_multipliers.clone(),
+        ple_head_offsets: c.ple_head_offsets.clone(),
+        ple_head_vocab_sizes: c.ple_head_vocab_sizes.clone(),
+        split_count: c.split_count,
+        split_no: c.split_no,
+        split_tensors_count: c.split_tensors_count,
+        data_offset: c.data_offset,
+    }
+}
+
+priv fn q4_clone_weights(w: Q4Weights) -> Q4Weights {
+    Q4Weights {
+        token_embd: w.token_embd,
+        output_hc_norm: w.output_hc_norm,
+        output_hc_down: w.output_hc_down,
+        output_hc_up: w.output_hc_up,
+        output: w.output,
+        layers: w.layers.clone(),
+        mtp: w.mtp,
+    }
+}
+
+priv fn q4_moe_needs_cross(layers: [Q4Layer]) -> bool {
+    for l in layers {
+        let rw = l.ffn_gate_inp.win
+        if l.ffn_gate_exps.win != rw || l.ffn_up_exps.win != rw || l.ffn_down_exps.win != rw {
+            return true
+        }
+        let sw = l.ffn_gate_shexp.win
+        if l.ffn_up_shexp.win != sw || l.ffn_down_shexp.win != sw || l.ffn_gate_inp_shexp.win != sw {
+            return true
+        }
+    }
+    false
+}
+
+priv fn q4_make_attn_cfg(c: Q4Config) -> Q4AttnConfig {
+    Q4AttnConfig {
+        heads: c.heads,
+        kv_heads: c.kv_heads,
+        head_dim: c.key_dim,
+        rope_dim: c.rope_dim,
+        rope_base: c.rope_base,
+        eps: c.norm_eps,
+        index_heads: c.indexer_heads,
+        index_dim: c.indexer_head_dim,
+        block: c.indexer_kpool,
+        budget: c.indexer_top_k,
+    }
+}
+
+priv fn q4_init_ple_hist(c: Q4Config) -> Vec<u32> {
+    if !c.has_ple || c.ple_ngram_size < 2 { return [] }
+    Vec.filled((c.ple_ngram_size - 1).to_u64(), c.ple_eos_token_id)
+}
+
+/// Opens all Qwen4 compute pipelines and allocates all recurrent, KV, index, snapshot, and scratch buffers
+/// for a context length of `ctx_len` (0 defaults to 8,192; maximum 32,768).
+pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let c = m.config
+    let eff_ctx = if ctx_len == 0u32 {
+        if c.context_length < Q4_DEFAULT_CTX { c.context_length } else { Q4_DEFAULT_CTX }
+    } else {
+        ctx_len
+    }
+    if eff_ctx == 0u32 || eff_ctx > Q4_MAX_CTX {
+        fail GpuError { message: "q4_graph: ctx_len ($eff_ctx) must be in 1..$Q4_MAX_CTX" }
+    }
+    if eff_ctx > c.context_length {
+        fail GpuError { message: "q4_graph: ctx_len ($eff_ctx) exceeds model context_length (${c.context_length})" }
+    }
+    if c.n_embd == 0 || c.n_embd % 256 != 0 {
+        fail GpuError { message: "q4_graph: n_embd (${c.n_embd}) must be a positive multiple of 256" }
+    }
+    if c.hc_mult < 2 || c.hc_low_rank == 0 || c.hc_low_rank % 256 != 0 {
+        fail GpuError { message: "q4_graph: invalid HC config (hc=${c.hc_mult}, low_rank=${c.hc_low_rank})" }
+    }
+    if c.n_vocab == 0 || c.n_vocab % 4 != 0 {
+        fail GpuError { message: "q4_graph: n_vocab (${c.n_vocab}) must be a positive multiple of 4" }
+    }
+    if c.has_ple {
+        if c.ple_n_heads.to_u64() * c.ple_head_dim.to_u64() != c.n_embd.to_u64() {
+            fail GpuError { message: "q4_graph: PLE width (${c.ple_n_heads} * ${c.ple_head_dim}) != n_embd (${c.n_embd})" }
+        }
+        if c.ple_conv_kernel != 4u32 || c.ple_ngram_size != 3u32 {
+            fail GpuError { message: "q4_graph: unsupported PLE conv_kernel=${c.ple_conv_kernel} ngram_size=${c.ple_ngram_size} (want 4, 3)" }
+        }
+    }
+
+    let ple_opt: Option<Q4Ple> = .None
+    if c.has_ple {
+        let .Some(pm) = m.ple_meta else {
+            fail GpuError { message: "q4_graph: model uses PLE but split PLE table metadata is missing" }
+        }
+        ple_opt = .Some(Q4Ple.open(c, pm, Q4_PLE_DEFAULT_CACHE)?)
+    }
+
+    let max_chunk = if eff_ctx < Q4_PREFILL_CHUNK { eff_ctx } else { Q4_PREFILL_CHUNK }
+    let attn_cfg = q4_make_attn_cfg(c)
+
+    let layer_state_idx: Vec<u32> = Vec.with_capacity<u32>(m.weights.layers.len())
+    let n_gdn: u32 = 0
+    let n_attn: u32 = 0
+    for l in m.weights.layers {
+        if l.is_recurrent {
+            layer_state_idx.push(n_gdn)
+            n_gdn += 1
+        } else {
+            layer_state_idx.push(n_attn)
+            n_attn += 1
+        }
+    }
+    let has_mtp = m.weights.mtp is .Some(_)
+    let need_attn = n_attn > 0 || has_mtp
+    if need_attn { attn_cfg.validate()? }
+
+    // Open all Metal pipelines once.
+    let mm = Q4Mm.open(g)?
+    let moe = Q4Moe.open(g, mm)?
+    let hybrid = Q4HybridPipes.open(g)?
+    let attn_pipes: Option<Q4AttnPipes> = if need_attn { .Some(Q4AttnPipes.open(g, attn_cfg)?) } else { .None }
+    let empty_c: [u32; 1] = [0u32]
+    let argmax_part_pipe = g.pipeline("q4_argmax_part", empty_c)?
+    let argmax_final_pipe = g.pipeline("q4_argmax_final", empty_c)?
+    let argmax_prob_part_pipe = g.pipeline("q4_argmax_prob_part", empty_c)?
+    let argmax_prob_final_pipe = g.pipeline("q4_argmax_prob_final", empty_c)?
+    let mtp_prep_pipe = g.pipeline("q4_mtp_prep", empty_c)?
+    let copy_f32_pipe = g.pipeline("q4_copy_f32", empty_c)?
+    let gdn_prep_io_pipe = g.pipeline("q4_gdn_prep_io", empty_c)?
+    let gdn_recur_io_pipe = g.pipeline("q4_gdn_recur_io", empty_c)?
+    let ple_conv_add_io_pipe = g.pipeline("q4_ple_conv_add_io", empty_c)?
+    let ple_conv_shift_pipe = g.pipeline("q4_ple_conv_shift", empty_c)?
+    let moe_red_shexp_pipe = g.pipeline("q4_moe_reduce_shexp", empty_c)?
+    let moe_red_hc_norm_pipe = g.pipeline("q4_moe_reduce_shexp_hc_norm", empty_c)?
+    let hc_down_q8_0_pipe = g.pipeline("q4_mm_r1_q8_0_hc_low", empty_c)?
+    let hc_up_q4_k_pipe = g.pipeline("q4_mm_r1_q4_K_hc_mix", empty_c)?
+    let hc_down_sb_q8_0: [Pipe; 4] = [
+        g.pipeline("q4_mm_sb2_q8_0_hc_low", empty_c)?,
+        g.pipeline("q4_mm_sb3_q8_0_hc_low", empty_c)?,
+        g.pipeline("q4_mm_sb4_q8_0_hc_low", empty_c)?,
+        g.pipeline("q4_mm_sb5_q8_0_hc_low", empty_c)?,
+    ]
+    let hc_up_sb_q4_k: [Pipe; 4] = [
+        g.pipeline("q4_mm_sb2_q4_K_hc_mix", empty_c)?,
+        g.pipeline("q4_mm_sb3_q4_K_hc_mix", empty_c)?,
+        g.pipeline("q4_mm_sb4_q4_K_hc_mix", empty_c)?,
+        g.pipeline("q4_mm_sb5_q4_K_hc_mix", empty_c)?,
+    ]
+    let moe_cross = q4_open_moe_cross(g)?
+
+    // Prepare F32 conv weights (zero-copy when already F32; converts F16/BF16 once).
+    let conv_f32_bufs: Vec<Buf> = []
+    let conv_f32_bytes: u64 = 0
+    let ssm_conv_ats: Vec<At> = Vec.with_capacity<At>(n_gdn.to_u64())
+    let dummy_buf = g.buffer(64u64)?
+    let ple_conv_at = At { buf: dummy_buf, off: 0 }
+    for l in m.weights.layers {
+        if l.is_recurrent {
+            ssm_conv_ats.push(q4_conv_as_f32(g, m.windows, l.ssm_conv1d, mut conv_f32_bufs, mut conv_f32_bytes)?)
+        }
+        if l.has_ple {
+            ple_conv_at = q4_conv_as_f32(g, m.windows, l.ple_conv1d, mut conv_f32_bufs, mut conv_f32_bytes)?
+        }
+    }
+    conv_f32_bufs.push(dummy_buf)
+
+    // Dimensions & state buffer sizes.
+    let e = c.n_embd.to_u64()
+    let hc = c.hc_mult.to_u64()
+    let hc_dim = hc * e
+    let lr = c.hc_low_rank.to_u64()
+    let mc = max_chunk.to_u64()
+    let conv_dim_u64 = (2u64 * c.ssm_group_count.to_u64() + c.ssm_dt_rank.to_u64()) * c.ssm_state_size.to_u64()
+    let val_dim_u64 = c.ssm_dt_rank.to_u64() * c.ssm_state_size.to_u64()
+    let gdn_conv_bytes = if n_gdn > 0 { n_gdn.to_u64() * 3u64 * conv_dim_u64 * 4u64 } else { 64u64 }
+    let gdn_ssm_bytes = if n_gdn > 0 { n_gdn.to_u64() * c.ssm_dt_rank.to_u64() * 128u64 * 128u64 * 4u64 } else { 64u64 }
+    let ple_conv_bytes = if c.has_ple { 9u64 * hc_dim * 4u64 } else { 64u64 }
+
+    let gdn_conv_state = g.buffer(gdn_conv_bytes)?
+    let gdn_ssm_state = g.buffer(gdn_ssm_bytes)?
+    let ple_conv_state = g.buffer(ple_conv_bytes)?
+    let draft_gdn_conv = g.buffer(gdn_conv_bytes)?
+    let draft_gdn_ssm = g.buffer(gdn_ssm_bytes)?
+    let draft_ple_conv = g.buffer(ple_conv_bytes)?
+    let draft_gdn_qkv_bytes = if n_gdn > 0 { n_gdn.to_u64() * 5u64 * conv_dim_u64 * 4u64 } else { 64u64 }
+    let draft_gdn_ba_bytes = if n_gdn > 0 { n_gdn.to_u64() * 5u64 * 2u64 * c.ssm_dt_rank.to_u64() * 4u64 } else { 64u64 }
+    let draft_ple_ng_bytes = if c.has_ple { 5u64 * hc_dim * 4u64 } else { 64u64 }
+    let draft_gdn_qkv = g.buffer(draft_gdn_qkv_bytes)?
+    let draft_gdn_ba = g.buffer(draft_gdn_ba_bytes)?
+    let draft_ple_ng = g.buffer(draft_ple_ng_bytes)?
+    let snap_gdn_conv = g.buffer(gdn_conv_bytes)?
+    let snap_gdn_ssm = g.buffer(gdn_ssm_bytes)?
+    let snap_ple_conv = g.buffer(ple_conv_bytes)?
+    let logits_row_bytes = c.n_vocab.to_u64() * 4u64
+    let logits_bytes = 5u64 * logits_row_bytes
+    let snap_logits = g.buffer(logits_row_bytes)?
+
+    let attn_caches: Vec<Q4AttnCache> = Vec.with_capacity<Q4AttnCache>(n_attn.to_u64())
+    for _ in 0u32..n_attn {
+        attn_caches.push(Q4AttnCache.alloc(g, attn_cfg, eff_ctx)?)
+    }
+    let mtp_cache: Option<Q4AttnCache> = if has_mtp {
+        .Some(Q4AttnCache.alloc(g, attn_cfg, eff_ctx)?)
+    } else {
+        .None
+    }
+    let attn_scratch: Option<Q4AttnScratch> = if need_attn {
+        .Some(Q4AttnScratch.alloc(g, attn_cfg, max_chunk, eff_ctx)?)
+    } else {
+        .None
+    }
+    let moe_scratch = Q4MoeScratch.open(g, max_chunk, c.n_expert, c.n_expert_used, c.n_embd, c.n_ff_exp, c.n_ff_shexp)?
+
+    // Shared cross-layer scratch buffers.
+    let q_full_dim = c.heads.to_u64() * c.key_dim.to_u64() * 2u64
+    let kv_dim = c.kv_heads.to_u64() * c.key_dim.to_u64()
+    let o_in_dim = c.heads.to_u64() * c.val_dim.to_u64()
+    let idx_k_dim = c.indexer_head_dim.to_u64()
+    let idx_q_dim = c.indexer_heads.to_u64() * idx_k_dim
+
+    let h_bytes = mc * hc_dim * 4u64
+    let xn_bytes = mc * hc_dim * 4u64
+    let hc_raw_bytes = mc * (lr + hc) * 4u64
+    let hc_lo_bytes = mc * lr * 4u64
+    let hc_inj_bytes = mc * hc * 4u64
+    let mixed_bytes = mc * e * 4u64
+    let bo_bytes = mc * e * 4u64
+    let mix_a_dim = q4_max_u64(
+        q4_max_u64(hc_dim, 2u64 * c.n_ff_shexp.to_u64()),
+        q4_max_u64(conv_dim_u64 + val_dim_u64, q_full_dim),
+    )
+    let mix_a_bytes = mc * mix_a_dim * 4u64
+    let ple_sc_bytes = mc * (hc_dim + hc) * 4u64
+    let gdn_sc_bytes = mc * conv_dim_u64 * 4u64
+    let qsa_kv_idx_bytes = mc * (kv_dim + kv_dim + idx_k_dim + idx_q_dim) * 4u64
+    let mix_b_bytes = q4_max_u64(ple_sc_bytes, q4_max_u64(gdn_sc_bytes, qsa_kv_idx_bytes))
+    let mix_c_dim = q4_max_u64(e, q4_max_u64(val_dim_u64, o_in_dim))
+    let mix_c_bytes = mc * mix_c_dim * 4u64
+    let ba_bytes = q4_max_u64(64u64, mc * 2u64 * c.ssm_dt_rank.to_u64() * 4u64)
+    let ple_emb_bytes = if c.has_ple { mc * e * 4u64 } else { 64u64 }
+    let argmax_bytes = 4096u64
+
+    let mtp_chunk = if max_chunk < 64u32 { max_chunk } else { 64u32 }
+    let mtp_mc = mtp_chunk.to_u64()
+    let mtp_tok_bytes = if has_mtp { mtp_mc * e * 4u64 } else { 64u64 }
+    let mtp_eh_bytes = if has_mtp { mtp_mc * hc * 2u64 * e * 4u64 } else { 64u64 }
+    let mtp_hin_bytes = if has_mtp { mtp_mc * hc_dim * 4u64 } else { 64u64 }
+    let mtp_hcur_bytes = if has_mtp { hc_dim * 4u64 } else { 64u64 }
+
+    let h_buf = g.buffer(h_bytes)?
+    let xn_buf = g.buffer(xn_bytes)?
+    let hc_raw_buf = g.buffer(hc_raw_bytes)?
+    let hc_lo_buf = g.buffer(hc_lo_bytes)?
+    let hc_inj_buf = g.buffer(hc_inj_bytes)?
+    let mixed_buf = g.buffer(mixed_bytes)?
+    let bo_buf = g.buffer(bo_bytes)?
+    let mix_a_buf = g.buffer(mix_a_bytes)?
+    let mix_b_buf = g.buffer(mix_b_bytes)?
+    let mix_c_buf = g.buffer(mix_c_bytes)?
+    let ba_buf = g.buffer(ba_bytes)?
+    let ple_emb_buf = g.buffer(ple_emb_bytes)?
+    let logits_buf = g.buffer(logits_bytes)?
+    let argmax_buf = g.buffer(argmax_bytes)?
+    let mtp_tok_emb = g.buffer(mtp_tok_bytes)?
+    let mtp_eh_in = g.buffer(mtp_eh_bytes)?
+    let mtp_h_in = g.buffer(mtp_hin_bytes)?
+    let mtp_h_cur = g.buffer(mtp_hcur_bytes)?
+
+    // Exact non-weight GPU memory accounting.
+    let kv_per_layer = if need_attn {
+        let kv_b = c.kv_heads.to_u64() * eff_ctx.to_u64() * c.key_dim.to_u64() * 2u64
+        let raw_b = eff_ctx.to_u64() * idx_k_dim * 4u64
+        let pb = q4_max_u64(1u64, eff_ctx.to_u64() / c.indexer_kpool.to_u64())
+        let pool_b = pb * idx_k_dim * 4u64
+        kv_b * 2u64 + raw_b + pool_b
+    } else { 0u64 }
+    let n_attn_total = n_attn.to_u64() + (if has_mtp { 1u64 } else { 0u64 })
+    let attn_cache_bytes = n_attn_total * kv_per_layer
+    let attn_scratch_bytes = if need_attn {
+        let inv_b = (c.rope_dim.to_u64() / 2u64) * 4u64
+        let qr_b = mc * c.heads.to_u64() * c.key_dim.to_u64() * 4u64
+        let iqr_b = mc * idx_q_dim * 4u64
+        let mp = q4_max_u64(1u64, eff_ctx.to_u64() / c.indexer_kpool.to_u64())
+        let sc_b = mc * mp * 4u64
+        let tb = c.indexer_top_k.to_u64() / c.indexer_kpool.to_u64()
+        let sel_b = mc * tb * 4u64
+        let po_b = Q4_MAX_PARTS.to_u64() * c.heads.to_u64() * c.key_dim.to_u64() * 4u64
+        let pms_b = Q4_MAX_PARTS.to_u64() * c.heads.to_u64() * 8u64
+        inv_b + qr_b + iqr_b + sc_b + sel_b + po_b + pms_b
+    } else { 0u64 }
+    let total_ent = mc * c.n_expert_used.to_u64()
+    let max_tiles = c.n_expert.to_u64() + total_ent / 32u64 + 1u64
+    let mid_elems = q4_max_u64(total_ent * c.n_ff_exp.to_u64(), mc * c.n_ff_shexp.to_u64())
+    let moe_scratch_bytes = mc * c.n_expert.to_u64() * 4u64
+        + total_ent * 12u64
+        + (1u64 + 3u64 * max_tiles) * 4u64
+        + mid_elems * 8u64
+        + total_ent * e * 4u64
+    let gdn_state_bytes = gdn_conv_bytes + gdn_ssm_bytes
+    let gdn_snap_bytes = (gdn_conv_bytes + gdn_ssm_bytes) * 2u64
+    let ple_state_bytes = ple_conv_bytes * 3u64 + conv_f32_bytes
+    let mtp_scratch_bytes = mtp_tok_bytes + mtp_eh_bytes + mtp_hin_bytes + mtp_hcur_bytes
+        + draft_gdn_qkv_bytes + draft_gdn_ba_bytes + draft_ple_ng_bytes
+    let graph_scratch_bytes = h_bytes + xn_bytes + hc_raw_bytes + hc_lo_bytes + hc_inj_bytes
+        + mixed_bytes + bo_bytes + mix_a_bytes + mix_b_bytes + mix_c_bytes + ba_bytes
+        + ple_emb_bytes + logits_bytes + logits_row_bytes + argmax_bytes + mtp_scratch_bytes
+    let total_bytes = gdn_state_bytes + gdn_snap_bytes + ple_state_bytes
+        + attn_cache_bytes + attn_scratch_bytes + moe_scratch_bytes + graph_scratch_bytes
+
+    let zeros: Vec<u8> = Vec.filled(1_048_576u64, 0u8)
+    q4_zero_buf(gdn_conv_state, gdn_conv_bytes, zeros)?
+    q4_zero_buf(gdn_ssm_state, gdn_ssm_bytes, zeros)?
+    q4_zero_buf(ple_conv_state, ple_conv_bytes, zeros)?
+
+    // Pin active state/scratch buffers in a Metal residency set without wiring the 8.55 GiB mmap windows
+    // (wiring 9+ GiB on a 16 GB Mac triggers macOS memory-pressure paging on back-to-back launches).
+    let res_bufs: Vec<Buf> = []
+    for b in conv_f32_bufs { res_bufs.push(b) }
+    res_bufs.push(gdn_conv_state)
+    res_bufs.push(gdn_ssm_state)
+    res_bufs.push(ple_conv_state)
+    res_bufs.push(draft_gdn_conv)
+    res_bufs.push(draft_gdn_ssm)
+    res_bufs.push(draft_ple_conv)
+    res_bufs.push(draft_gdn_qkv)
+    res_bufs.push(draft_gdn_ba)
+    res_bufs.push(draft_ple_ng)
+    res_bufs.push(h_buf)
+    res_bufs.push(xn_buf)
+    res_bufs.push(hc_raw_buf)
+    res_bufs.push(hc_lo_buf)
+    res_bufs.push(hc_inj_buf)
+    res_bufs.push(mixed_buf)
+    res_bufs.push(bo_buf)
+    res_bufs.push(mix_a_buf)
+    res_bufs.push(mix_b_buf)
+    res_bufs.push(mix_c_buf)
+    res_bufs.push(ba_buf)
+    res_bufs.push(ple_emb_buf)
+    res_bufs.push(logits_buf)
+    res_bufs.push(argmax_buf)
+    res_bufs.push(mtp_tok_emb)
+    res_bufs.push(mtp_eh_in)
+    res_bufs.push(mtp_h_in)
+    res_bufs.push(mtp_h_cur)
+    res_bufs.push(moe_scratch.logits)
+    res_bufs.push(moe_scratch.ids)
+    res_bufs.push(moe_scratch.weights)
+    res_bufs.push(moe_scratch.tiles)
+    res_bufs.push(moe_scratch.entries)
+    res_bufs.push(moe_scratch.gate_out)
+    res_bufs.push(moe_scratch.up_out)
+    res_bufs.push(moe_scratch.down_out)
+    for ac in attn_caches {
+        res_bufs.push(ac.k_cache)
+        res_bufs.push(ac.v_cache)
+        res_bufs.push(ac.idx_k_raw)
+        res_bufs.push(ac.idx_k_pooled)
+    }
+    if mtp_cache is .Some(mc_cache) {
+        res_bufs.push(mc_cache.k_cache)
+        res_bufs.push(mc_cache.v_cache)
+        res_bufs.push(mc_cache.idx_k_raw)
+        res_bufs.push(mc_cache.idx_k_pooled)
+    }
+    if attn_scratch is .Some(sc) {
+        res_bufs.push(sc.inv_freq)
+        res_bufs.push(sc.q_ready)
+        res_bufs.push(sc.idx_q_ready)
+        res_bufs.push(sc.idx_scores)
+        res_bufs.push(sc.sel_blocks)
+        res_bufs.push(sc.part_o)
+        res_bufs.push(sc.part_ms)
+    }
+    let rset: Option<Residency> = match try g.residency_open(res_bufs) {
+        .Ok(rs) => .Some(rs)
+        .Err(_) => .None
+    }
+
+    let mtp_err_copy: Option<str> = match m.mtp_error {
+        .Some(msg) => .Some(msg.clone())
+        .None => .None
+    }
+
+    Q4Graph {
+        config: q4_clone_config(c),
+        ctx_len: eff_ctx,
+        max_chunk: max_chunk,
+        pos: 0u32,
+        mem: Q4MemStats {
+            gdn_state_bytes: gdn_state_bytes,
+            gdn_snap_bytes: gdn_snap_bytes,
+            ple_state_bytes: ple_state_bytes,
+            attn_cache_bytes: attn_cache_bytes,
+            attn_scratch_bytes: attn_scratch_bytes,
+            moe_scratch_bytes: moe_scratch_bytes,
+            graph_scratch_bytes: graph_scratch_bytes,
+            total_bytes: total_bytes,
+        },
+        last_stats: Q4StepStats { gpu_ns: 0, ssd_embed_ns: 0, ssd_ple_ns: 0, cpu_ns: 0, total_ns: 0 },
+        last_rollback_ns: 0u64,
+        last_mtp_ns: 0u64,
+        ple: ple_opt,
+        has_mtp: has_mtp,
+        mtp_error: mtp_err_copy,
+        history_tokens: [],
+        snap_len: 0u32,
+        snap_valid: false,
+        g: g,
+        model_path: m.path.clone(),
+        token_embd: m.weights.token_embd,
+        windows: m.windows.clone(),
+        weights: q4_clone_weights(m.weights),
+        attn_cfg: attn_cfg,
+        mm: mm,
+        moe: moe,
+        hybrid: hybrid,
+        attn_pipes: attn_pipes,
+        argmax_part_pipe: argmax_part_pipe,
+        argmax_final_pipe: argmax_final_pipe,
+        argmax_prob_part_pipe: argmax_prob_part_pipe,
+        argmax_prob_final_pipe: argmax_prob_final_pipe,
+        mtp_prep_pipe: mtp_prep_pipe,
+        copy_f32_pipe: copy_f32_pipe,
+        gdn_prep_io_pipe: gdn_prep_io_pipe,
+        gdn_recur_io_pipe: gdn_recur_io_pipe,
+        ple_conv_add_io_pipe: ple_conv_add_io_pipe,
+        ple_conv_shift_pipe: ple_conv_shift_pipe,
+        moe_red_shexp_pipe: moe_red_shexp_pipe,
+        moe_red_hc_norm_pipe: moe_red_hc_norm_pipe,
+        hc_down_q8_0_pipe: hc_down_q8_0_pipe,
+        hc_up_q4_k_pipe: hc_up_q4_k_pipe,
+        hc_down_sb_q8_0: hc_down_sb_q8_0,
+        hc_up_sb_q4_k: hc_up_sb_q4_k,
+        moe_cross: moe_cross,
+        layer_state_idx: layer_state_idx,
+        n_gdn: n_gdn,
+        n_attn: n_attn,
+        conv_dim: conv_dim_u64.to_u32(),
+        val_dim: val_dim_u64.to_u32(),
+        ssm_conv_ats: ssm_conv_ats,
+        ple_conv_at: ple_conv_at,
+        conv_f32_bufs: conv_f32_bufs,
+        gdn_conv_state: gdn_conv_state,
+        gdn_ssm_state: gdn_ssm_state,
+        gdn_conv_bytes: gdn_conv_bytes,
+        gdn_ssm_bytes: gdn_ssm_bytes,
+        ple_conv_state: ple_conv_state,
+        ple_conv_bytes: ple_conv_bytes,
+        ple_hist: q4_init_ple_hist(c),
+        attn_caches: attn_caches,
+        mtp_cache: mtp_cache,
+        draft_gdn_conv: draft_gdn_conv,
+        draft_gdn_ssm: draft_gdn_ssm,
+        draft_ple_conv: draft_ple_conv,
+        draft_gdn_qkv: draft_gdn_qkv,
+        draft_gdn_ba: draft_gdn_ba,
+        draft_ple_ng: draft_ple_ng,
+        snap_gdn_conv: snap_gdn_conv,
+        snap_gdn_ssm: snap_gdn_ssm,
+        snap_ple_conv: snap_ple_conv,
+        snap_logits: snap_logits,
+        snap_tokens: [],
+        snap_ple_hist: [],
+        snap_argmax: 0u32,
+        snap_has_logits: false,
+        attn_scratch: attn_scratch,
+        moe_scratch: moe_scratch,
+        h: h_buf,
+        xn: xn_buf,
+        hc_raw: hc_raw_buf,
+        hc_lo: hc_lo_buf,
+        hc_inject: hc_inj_buf,
+        mixed: mixed_buf,
+        block_out: bo_buf,
+        mix_a: mix_a_buf,
+        mix_b: mix_b_buf,
+        mix_b_bytes: mix_b_bytes,
+        mix_c: mix_c_buf,
+        ba: ba_buf,
+        ple_emb: ple_emb_buf,
+        logits: logits_buf,
+        argmax_buf: argmax_buf,
+        mtp_chunk: mtp_chunk,
+        mtp_tok_emb: mtp_tok_emb,
+        mtp_eh_in: mtp_eh_in,
+        mtp_h_in: mtp_h_in,
+        mtp_h_cur: mtp_h_cur,
+        pending_mtp_toks: [],
+        mtp_ready: false,
+        host_io: [],
+        zeros: zeros,
+        eog: [c.eos],
+        rset: rset,
+        released: false,
+    }
+}
+
+/// Releases all GPU buffers owned by `gr` (does not release `Q4Model.windows`).
+pub fn Q4Graph.release(mut gr: Q4Graph) needs { GpuSys } {
+    if gr.released { return }
+    gr.released = true
+    if gr.rset is .Some(rs) {
+        rs.release(gr.g)
+        gr.rset = .None
+    }
+    for b in gr.conv_f32_bufs { b.release() }
+    gr.gdn_conv_state.release()
+    gr.gdn_ssm_state.release()
+    gr.ple_conv_state.release()
+    gr.draft_gdn_conv.release()
+    gr.draft_gdn_ssm.release()
+    gr.draft_ple_conv.release()
+    gr.draft_gdn_qkv.release()
+    gr.draft_gdn_ba.release()
+    gr.draft_ple_ng.release()
+    gr.snap_gdn_conv.release()
+    gr.snap_gdn_ssm.release()
+    gr.snap_ple_conv.release()
+    gr.snap_logits.release()
+    for c in gr.attn_caches { c.release() }
+    if gr.mtp_cache is .Some(mc) { mc.release() }
+    if gr.attn_scratch is .Some(sc) { sc.release() }
+    gr.moe_scratch.release()
+    gr.h.release()
+    gr.xn.release()
+    gr.hc_raw.release()
+    gr.hc_lo.release()
+    gr.hc_inject.release()
+    gr.mixed.release()
+    gr.block_out.release()
+    gr.mix_a.release()
+    gr.mix_b.release()
+    gr.mix_c.release()
+    gr.ba.release()
+    gr.ple_emb.release()
+    gr.logits.release()
+    gr.argmax_buf.release()
+    gr.mtp_tok_emb.release()
+    gr.mtp_eh_in.release()
+    gr.mtp_h_in.release()
+    gr.mtp_h_cur.release()
+}
+
+pub fn Q4Graph.set_eog(mut gr: Q4Graph, ids: [u32]) fails { GpuError } {
+    let nv = gr.config.n_vocab
+    for id in ids {
+        if id >= nv { fail GpuError { message: "q4_graph: EOG token $id outside vocab $nv" } }
+    }
+    gr.eog = []
+    for id in ids { gr.eog.push(id) }
+}
+
+/// Resets live sequence state to position 0 (zeros GDN/PLE recurrent states, clears KV/index caches).
+pub fn Q4Graph.reset(mut gr: Q4Graph) needs { GpuSys } fails { GpuError } {
+    gr.pos = 0u32
+    gr.history_tokens.clear()
+    gr.pending_mtp_toks.clear()
+    gr.mtp_ready = false
+    for i in 0u64..gr.attn_caches.len() {
+        gr.attn_caches[i].clear()
+    }
+    if gr.mtp_cache is .Some(mc) {
+        let mut_mc = mc
+        mut_mc.clear()
+        gr.mtp_cache = .Some(mut_mc)
+    }
+    q4_zero_buf(gr.gdn_conv_state, gr.gdn_conv_bytes, gr.zeros)?
+    q4_zero_buf(gr.gdn_ssm_state, gr.gdn_ssm_bytes, gr.zeros)?
+    if gr.config.has_ple {
+        q4_zero_buf(gr.ple_conv_state, gr.ple_conv_bytes, gr.zeros)?
+        gr.ple_hist = q4_init_ple_hist(gr.config)
+    }
+}
+
+pub fn Q4Graph.clear_checkpoint(mut gr: Q4Graph) {
+    gr.snap_valid = false
+    gr.snap_len = 0u32
+    gr.snap_tokens.clear()
+    gr.snap_ple_hist.clear()
+    gr.snap_has_logits = false
+}
+
+/// Saves a copy of all recurrent states (GDN conv/ssm, PLE conv/history) and current logits
+/// at the end of the current prompt so a later turn sharing this prefix can continue without recomputing.
+pub fn Q4Graph.save_checkpoint(mut gr: Q4Graph, has_logits: bool, last_argmax: u32) needs { GpuSys } fails { GpuError } {
+    gr.snap_gdn_conv.copy_from(0, gr.gdn_conv_state, 0, gr.gdn_conv_bytes)?
+    gr.snap_gdn_ssm.copy_from(0, gr.gdn_ssm_state, 0, gr.gdn_ssm_bytes)?
+    if gr.config.has_ple {
+        gr.snap_ple_conv.copy_from(0, gr.ple_conv_state, 0, gr.ple_conv_bytes)?
+        gr.snap_ple_hist = gr.ple_hist.clone()
+    }
+    if has_logits {
+        gr.snap_logits.copy_from(0, gr.logits, 0, gr.config.n_vocab.to_u64() * 4u64)?
+    }
+    gr.snap_tokens = gr.history_tokens.clone()
+    gr.snap_len = gr.pos
+    gr.snap_argmax = last_argmax
+    gr.snap_has_logits = has_logits
+    gr.snap_valid = true
+}
+
+/// Restores recurrent states from the saved prompt checkpoint and truncates all attention caches to `snap_len`.
+pub fn Q4Graph.rollback_to_checkpoint(mut gr: Q4Graph) needs { GpuSys } fails { GpuError } {
+    if !gr.snap_valid {
+        fail GpuError { message: "q4_graph: no prompt checkpoint saved to roll back to" }
+    }
+    if gr.pos < gr.snap_len {
+        fail GpuError { message: "q4_graph: cannot roll back forward from pos ${gr.pos} to ${gr.snap_len}" }
+    }
+    for i in 0u64..gr.attn_caches.len() {
+        gr.attn_caches[i].truncate(gr.snap_len)?
+    }
+    if gr.mtp_cache is .Some(mc) {
+        let mut_mc = mc
+        let want_mtp = if gr.snap_len > 0u32 { gr.snap_len - 1u32 } else { 0u32 }
+        if mut_mc.len > want_mtp {
+            mut_mc.truncate(want_mtp)?
+        }
+        gr.mtp_cache = .Some(mut_mc)
+    }
+    gr.gdn_conv_state.copy_from(0, gr.snap_gdn_conv, 0, gr.gdn_conv_bytes)?
+    gr.gdn_ssm_state.copy_from(0, gr.snap_gdn_ssm, 0, gr.gdn_ssm_bytes)?
+    if gr.config.has_ple {
+        gr.ple_conv_state.copy_from(0, gr.snap_ple_conv, 0, gr.ple_conv_bytes)?
+        gr.ple_hist = gr.snap_ple_hist.clone()
+    }
+    if gr.snap_has_logits {
+        gr.logits.copy_from(0, gr.snap_logits, 0, gr.config.n_vocab.to_u64() * 4u64)?
+        let ab: [u8; 4] = [
+            (gr.snap_argmax & 0xFFu32).to_u8(),
+            ((gr.snap_argmax >> 8) & 0xFFu32).to_u8(),
+            ((gr.snap_argmax >> 16) & 0xFFu32).to_u8(),
+            ((gr.snap_argmax >> 24) & 0xFFu32).to_u8(),
+        ]
+        gr.argmax_buf.write(0, ab)?
+    }
+    gr.history_tokens.truncate(gr.snap_len.to_u64())
+    gr.pending_mtp_toks.clear()
+    gr.mtp_ready = false
+    gr.pos = gr.snap_len
+}
+
+/// Reads the current `[n_vocab]` logits row from the GPU.
+pub fn Q4Graph.logits_row(gr: Q4Graph) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let nv = gr.config.n_vocab.to_u64()
+    let raw: Vec<u8> = Vec.filled(nv * 4u64, 0u8)
+    gr.logits.read(0, mut raw)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(nv)
+    for i in 0u64..nv {
+        out.push(f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64)))
+    }
+    out
+}
+
+/// Reads the argmax token ID computed by the GPU for the last logits row.
+pub fn Q4Graph.read_argmax(gr: Q4Graph) -> u32 needs { GpuSys } fails { GpuError } {
+    let raw: [u8; 4] = [0u8; 4]
+    gr.argmax_buf.read(0, mut raw)?
+    std.bytes.load_u32_le(raw, 0)
+}
+
+/// Reads `token_embd` rows via `pread` on CPU (never copying the table to GPU) using an already-open fd.
+priv fn q4_read_embed_rows_fd(fd: std.os.Fd, te: Q4TensorRef, tokens: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+    let dim = te.n_in.to_u64()
+    let rb = te.row_bytes.to_u64()
+    let nv = te.n_out.to_u64()
+    let out: Vec<f32> = Vec.filled(tokens.len() * dim, 0.0f32)
+    if tokens.is_empty() { return out }
+    let raw = std.bytes.Bytes.with_capacity(rb)
+    for i in 0u64..tokens.len() {
+        let tid = tokens[i].to_u64()
+        if tid >= nv { fail GpuError { message: "token id $tid outside vocab $nv" } }
+        raw.clear()
+        let off = te.file_off + tid * rb
+        let got: u64 = 0
+        while got < rb {
+            let n = try { std.sys.Fs.read_at(fd, off + got, rb - got, mut raw)? } catch {
+                std.sys.IoError { .. } => fail GpuError { message: "pread failed for token_embd row $tid" }
+            }
+            if n == 0 { fail GpuError { message: "unexpected EOF reading token_embd row $tid" } }
+            got += n
+        }
+        let base = i * dim
+        let bytes = raw.view_of()
+        if te.ggml_type == 20u32 {
+            q4_dequant_iq4_nl(bytes, mut out.items.slice_mut(base, base + dim))?
+        } else if te.ggml_type == 0u32 {
+            for j in 0u64..dim { out[base + j] = f32.from_bits(std.bytes.load_u32_le(bytes, j * 4u64)) }
+        } else if te.ggml_type == 1u32 {
+            for j in 0u64..dim {
+                let h = bytes[j * 2].to_u16() | (bytes[j * 2 + 1].to_u16() << 8)
+                out[base + j] = q4_f16_to_f32(h)
+            }
+        } else if te.ggml_type == 30u32 {
+            for j in 0u64..dim {
+                let b16 = bytes[j * 2].to_u32() | (bytes[j * 2 + 1].to_u32() << 8)
+                out[base + j] = f32.from_bits(b16 << 16)
+            }
+        } else {
+            fail GpuError { message: "unsupported token_embd type ${te.ggml_type}" }
+        }
+    }
+    out
+}
+
+priv fn Q4Graph.read_embed(gr: Q4Graph, tokens: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+    if tokens.is_empty() { return [] }
+    let fd = try { std.sys.Fs.open(gr.model_path, .Read)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot open ${gr.model_path} for token_embd pread" }
+    }
+    let res = try q4_read_embed_rows_fd(fd, gr.token_embd, tokens)
+    std.sys.Fs.close_quiet(move fd)
+    res?
+}
+
+priv fn Q4Graph.upload_h_from_emb(mut gr: Q4Graph, emb: [f32], n: u32) needs { GpuSys } fails { GpuError } {
+    let e = gr.config.n_embd.to_u64()
+    let hc = gr.config.hc_mult.to_u64()
+    let row_bytes = e * 4u64
+    if n == 1u32 {
+        gr.host_io.clear()
+        if gr.host_io.cap() < row_bytes {
+            gr.host_io = Vec.with_capacity<u8>(row_bytes)
+        }
+        for j in 0u64..e { gr.host_io.push_u32_le(emb[j].to_bits()) }
+        for s in 0u64..hc {
+            gr.h.write(s * row_bytes, gr.host_io)?
+        }
+        return
+    }
+    let need_bytes = n.to_u64() * hc * row_bytes
+    gr.host_io.clear()
+    if gr.host_io.cap() < need_bytes {
+        gr.host_io = Vec.with_capacity<u8>(need_bytes)
+    }
+    for r in 0u64..n.to_u64() {
+        let base = r * e
+        let start = gr.host_io.len()
+        for j in 0u64..e { gr.host_io.push_u32_le(emb[base + j].to_bits()) }
+        for _s in 1u64..hc {
+            for b in 0u64..row_bytes { gr.host_io.push(gr.host_io[start + b]) }
+        }
+    }
+    gr.h.write(0, gr.host_io)?
+}
+
+priv fn Q4Graph.upload_ple(mut gr: Q4Graph, vals: [f32]) needs { GpuSys } fails { GpuError } {
+    let need_bytes = vals.len() * 4u64
+    gr.host_io.clear()
+    if gr.host_io.cap() < need_bytes {
+        gr.host_io = Vec.with_capacity<u8>(need_bytes)
+    }
+    for v in vals { gr.host_io.push_u32_le(v.to_bits()) }
+    gr.ple_emb.write(0, gr.host_io)?
+}
+
+priv fn Q4Graph.mat(gr: Q4Graph, e: Enc, r: Q4TensorRef, x: At, y: At, n: u32) needs { GpuSys } fails { GpuError } {
+    if r.win == Q4_WIN_CPU || r.win.to_u64() >= gr.windows.len() {
+        fail GpuError { message: "q4_graph: matrix tensor not mapped in GPU window (win=${r.win})" }
+    }
+    gr.mm.enc(e, gr.windows[r.win.to_u64()].buf, q4_to_tref(r), x, y, n)?
+}
+
+/// Encodes HC pre-mix from `gr.xn` [n, hc * n_embd] -> `gr.hc_inject` [n, hc] and `gr.mixed` [n, n_embd].
+/// Leaves a trailing barrier so `gr.mixed` and `gr.hc_inject` are ready.
+priv fn Q4Graph.enc_hc_pre(
+    gr: Q4Graph,
+    e: Enc,
+    down_inject: Q4TensorRef,
+    down: Q4TensorRef,
+    inject: Q4TensorRef,
+    up: Q4TensorRef,
+    n: u32,
+) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let hc = c.hc_mult
+    let lr = c.hc_low_rank
+    if n == 1u32 && down_inject.is_present() && down_inject.ggml_type == 8u32 && down_inject.win != Q4_WIN_CPU {
+        let w_di = gr.windows[down_inject.win.to_u64()].buf
+        e.pipe(gr.hc_down_q8_0_pipe)?
+        e.buf(0, w_di, down_inject.off)?
+        e.buf(1, gr.xn, 0)?
+        e.buf(2, gr.hc_lo, 0)?
+        e.buf(3, gr.hc_inject, 0)?
+        e.params(4, [down_inject.n_in, down_inject.n_out, down_inject.row_bytes, hc, lr, hc])?
+        e.dispatch([(down_inject.n_out + 1) / 2, 1u32, 1u32], [128u32, 1u32, 1u32])?
+        e.barrier()?
+    } else if n >= 2u32 && n <= 5u32 && down_inject.is_present() && down_inject.ggml_type == 8u32 && down_inject.win != Q4_WIN_CPU {
+        let w_di = gr.windows[down_inject.win.to_u64()].buf
+        e.pipe(gr.hc_down_sb_q8_0[(n - 2u32).to_u64()])?
+        e.buf(0, w_di, down_inject.off)?
+        e.buf(1, gr.xn, 0)?
+        e.buf(2, gr.hc_lo, 0)?
+        e.buf(3, gr.hc_inject, 0)?
+        e.params(4, [down_inject.n_in, down_inject.n_out, down_inject.row_bytes, hc, lr, hc])?
+        e.dispatch([down_inject.n_out, 1u32, 1u32], [128u32, 1u32, 1u32])?
+        e.barrier()?
+    } else if down_inject.is_present() {
+        gr.mat(e, down_inject, q4_at(gr.xn, 0), q4_at(gr.hc_raw, 0), n)?
+        e.barrier()?
+        gr.hybrid.enc_hc_low(e, q4_at(gr.hc_raw, 0), q4_at(gr.hc_lo, 0), q4_at(gr.hc_inject, 0), n, hc, lr, hc)?
+        e.barrier()?
+    } else {
+        // Split down + inject fallback: assemble interleaved rows in `hc_raw` per row so `enc_hc_low` scales both.
+        let x_stride = hc.to_u64() * c.n_embd.to_u64() * 4u64
+        let raw_stride = (lr + hc).to_u64() * 4u64
+        for r in 0u64..n.to_u64() {
+            let xr = q4_at(gr.xn, r * x_stride)
+            gr.mat(e, down, xr, q4_at(gr.hc_raw, r * raw_stride), 1u32)?
+            gr.mat(e, inject, xr, q4_at(gr.hc_raw, r * raw_stride + lr.to_u64() * 4u64), 1u32)?
+        }
+        e.barrier()?
+        gr.hybrid.enc_hc_low(e, q4_at(gr.hc_raw, 0), q4_at(gr.hc_lo, 0), q4_at(gr.hc_inject, 0), n, hc, lr, hc)?
+        e.barrier()?
+    }
+    if n == 1u32 && up.ggml_type == 12u32 && lr == 256u32 && hc == 4u32 && up.win != Q4_WIN_CPU {
+        let w_up = gr.windows[up.win.to_u64()].buf
+        e.pipe(gr.hc_up_q4_k_pipe)?
+        e.buf(0, w_up, up.off)?
+        e.buf(1, gr.hc_lo, 0)?
+        e.buf(2, gr.xn, 0)?
+        e.buf(3, gr.mixed, 0)?
+        e.params(4, [up.n_in, c.n_embd, up.row_bytes, hc])?
+        e.dispatch([(c.n_embd + 3) / 4, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        e.barrier()?
+    } else if n >= 2u32 && n <= 5u32 && up.ggml_type == 12u32 && lr == 256u32 && hc == 4u32 && up.win != Q4_WIN_CPU {
+        let w_up = gr.windows[up.win.to_u64()].buf
+        e.pipe(gr.hc_up_sb_q4_k[(n - 2u32).to_u64()])?
+        e.buf(0, w_up, up.off)?
+        e.buf(1, gr.hc_lo, 0)?
+        e.buf(2, gr.xn, 0)?
+        e.buf(3, gr.mixed, 0)?
+        e.params(4, [up.n_in, c.n_embd, up.row_bytes, hc])?
+        e.dispatch([(c.n_embd + 1) / 2, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        e.barrier()?
+    } else {
+        gr.mat(e, up, q4_at(gr.hc_lo, 0), q4_at(gr.mix_a, 0), n)?
+        e.barrier()?
+        gr.hybrid.enc_hc_mix(e, q4_at(gr.xn, 0), q4_at(gr.mix_a, 0), q4_at(gr.mixed, 0), n, c.n_embd, hc)?
+        e.barrier()?
+    }
+}
+
+/// Encodes PLE injection on `gr.h` in place (before `hc_attn_norm` of the PLE layer).
+priv fn Q4Graph.enc_ple_layer(gr: Q4Graph, e: Enc, ly: Q4Layer, n: u32) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    gr.mat(e, ly.ple_key, q4_at(gr.ple_emb, 0), q4_at(gr.mix_a, 0), n)?
+    gr.mat(e, ly.ple_value, q4_at(gr.ple_emb, 0), q4_at(gr.mix_c, 0), n)?
+    e.barrier()?
+    let s = Q4PleShape {
+        n_rows: n,
+        n_embd: c.n_embd,
+        hc: c.hc_mult,
+        kernel_size: c.ple_conv_kernel,
+        dilation: c.ple_ngram_size,
+        eps: c.norm_eps,
+    }
+    gr.hybrid.enc_ple(
+        e, s,
+        q4_at(gr.h, 0),
+        q4_at(gr.mix_a, 0),
+        q4_at(gr.mix_c, 0),
+        ly.ple_norm_key.at(gr.windows)?,
+        ly.ple_norm_query.at(gr.windows)?,
+        ly.ple_norm_conv.at(gr.windows)?,
+        gr.ple_conv_at,
+        q4_at(gr.ple_conv_state, 0),
+        q4_at(gr.mix_b, 0),
+    )?
+    e.barrier()?
+}
+
+/// Encodes GDN linear-attention token mixer (writes `[n, val_dim]` to `gr.mix_c` and updates recurrent states).
+priv fn Q4Graph.enc_gdn_mixer(gr: Q4Graph, e: Enc, ly: Q4Layer, gi: u32, n: u32) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let cd = gr.conv_dim
+    let vd = gr.val_dim
+    let vh = c.ssm_dt_rank
+    let qkv_at = q4_at(gr.mix_a, 0)
+    let z_at = q4_at(gr.mix_a, cd.to_u64() * 4u64)
+    let qkv_st = cd + vd
+    let z_st = cd + vd
+    if ly.attn_qkv_gate.is_present() {
+        gr.mat(e, ly.attn_qkv_gate, q4_at(gr.mixed, 0), q4_at(gr.mix_a, 0), n)?
+    } else {
+        let z_off = n.to_u64() * cd.to_u64() * 4u64
+        gr.mat(e, ly.attn_qkv, q4_at(gr.mixed, 0), q4_at(gr.mix_a, 0), n)?
+        gr.mat(e, ly.attn_gate, q4_at(gr.mixed, 0), q4_at(gr.mix_a, z_off), n)?
+        z_at = q4_at(gr.mix_a, z_off)
+        qkv_st = cd
+        z_st = vd
+    }
+    let beta_at = q4_at(gr.ba, 0)
+    let alpha_at = q4_at(gr.ba, vh.to_u64() * 4u64)
+    let ba_st = vh * 2u32
+    let al_st = vh * 2u32
+    if ly.ssm_beta_alpha.is_present() {
+        gr.mat(e, ly.ssm_beta_alpha, q4_at(gr.mixed, 0), q4_at(gr.ba, 0), n)?
+    } else {
+        let al_off = n.to_u64() * vh.to_u64() * 4u64
+        gr.mat(e, ly.ssm_beta, q4_at(gr.mixed, 0), q4_at(gr.ba, 0), n)?
+        gr.mat(e, ly.ssm_alpha, q4_at(gr.mixed, 0), q4_at(gr.ba, al_off), n)?
+        alpha_at = q4_at(gr.ba, al_off)
+        ba_st = vh
+        al_st = vh
+    }
+    e.barrier()?
+    let s = Q4GdnShape {
+        n_rows: n,
+        k_heads: c.ssm_group_count,
+        v_heads: vh,
+        head_dim: c.ssm_state_size,
+        conv_kernel: c.ssm_conv_kernel,
+        eps: c.norm_eps,
+    }
+    let st = Q4GdnStrides { qkv: qkv_st, z: z_st, beta: ba_st, alpha: al_st }
+    let conv_off = gi.to_u64() * 3u64 * cd.to_u64() * 4u64
+    let ssm_off = gi.to_u64() * vh.to_u64() * 128u64 * 128u64 * 4u64
+    gr.hybrid.enc_gdn_strided(
+        e, s, st,
+        qkv_at, z_at, beta_at, alpha_at,
+        gr.ssm_conv_ats[gi.to_u64()],
+        ly.ssm_dt.at(gr.windows)?,
+        ly.ssm_a.at(gr.windows)?,
+        ly.ssm_norm.at(gr.windows)?,
+        q4_at(gr.gdn_conv_state, conv_off),
+        q4_at(gr.gdn_ssm_state, ssm_off),
+        q4_at(gr.mix_b, 0),
+        q4_at(gr.mix_c, 0),
+    )?
+    e.barrier()?
+}
+
+/// Encodes QSA gated sparse attention mixer against an explicit `Q4AttnCache` (trunk layer or MTP block 40).
+priv fn Q4Graph.enc_qsa_with_cache(gr: Q4Graph, e: Enc, ly: Q4Layer, mut cache: Q4AttnCache, n: u32) needs { GpuSys } fails { GpuError } {
+    let .Some(ap) = gr.attn_pipes else { fail GpuError { message: "q4_graph: attention pipelines not open" } }
+    let .Some(sc) = gr.attn_scratch else { fail GpuError { message: "q4_graph: attention scratch not allocated" } }
+    let c = gr.config
+    let kv_bytes = n.to_u64() * c.kv_heads.to_u64() * c.key_dim.to_u64() * 4u64
+    let ik_bytes = n.to_u64() * c.indexer_head_dim.to_u64() * 4u64
+    let k_at = q4_at(gr.mix_b, 0)
+    let v_at = q4_at(gr.mix_b, kv_bytes)
+    let ik_at = q4_at(gr.mix_b, kv_bytes * 2u64)
+    let iq_at = q4_at(gr.mix_b, kv_bytes * 2u64 + ik_bytes)
+    let sparse = cache.len + n > gr.attn_cfg.budget
+
+    gr.mat(e, ly.attn_q, q4_at(gr.mixed, 0), q4_at(gr.mix_a, 0), n)?
+    gr.mat(e, ly.attn_k, q4_at(gr.mixed, 0), k_at, n)?
+    gr.mat(e, ly.attn_v, q4_at(gr.mixed, 0), v_at, n)?
+    gr.mat(e, ly.indexer_k_proj, q4_at(gr.mixed, 0), ik_at, n)?
+    if sparse {
+        gr.mat(e, ly.indexer_q_proj, q4_at(gr.mixed, 0), iq_at, n)?
+    }
+    e.barrier()?
+
+    let inp = Q4AttnInputs {
+        q_full: q4_at(gr.mix_a, 0),
+        k: k_at,
+        v: v_at,
+        index_q: iq_at,
+        index_k: ik_at,
+    }
+    let w = Q4AttnWeights {
+        q_norm: ly.attn_q_norm.at(gr.windows)?,
+        k_norm: ly.attn_k_norm.at(gr.windows)?,
+        index_q_norm: ly.indexer_q_norm.at(gr.windows)?,
+        index_k_norm: ly.indexer_k_norm.at(gr.windows)?,
+    }
+    ap.enc_forward(e, gr.attn_cfg, mut cache, sc, inp, w, q4_at(gr.mix_c, 0), n)?
+    e.barrier()?
+}
+
+/// Encodes QSA gated sparse attention mixer (writes `[n, heads * head_dim]` to `gr.mix_c` and updates KV/index caches).
+priv fn Q4Graph.enc_qsa_mixer(mut gr: Q4Graph, e: Enc, ly: Q4Layer, ai: u32, n: u32) needs { GpuSys } fails { GpuError } {
+    let cache = gr.attn_caches[ai.to_u64()]
+    gr.enc_qsa_with_cache(e, ly, mut cache, n)?
+    gr.attn_caches[ai.to_u64()] = cache
+}
+
+/// Cross-window routed MoE fallback when a layer's MoE tensors span across two Metal windows.
+priv fn Q4Graph.enc_moe_routed_cross(gr: Q4Graph, e: Enc, ly: Q4Layer, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    if !gr.moe_cross.ready { fail GpuError { message: "q4_graph: cross-window MoE pipelines not initialized" } }
+    let c = gr.config
+    let cp = gr.moe_cross
+    let sc = gr.moe_scratch
+    let n_embd = c.n_embd
+    let n_ff = c.n_ff_exp
+    let n_exp = c.n_expert
+    let n_used = c.n_expert_used
+    let w_gate = gr.windows[ly.ffn_gate_exps.win.to_u64()].buf
+    let w_up = gr.windows[ly.ffn_up_exps.win.to_u64()].buf
+    let w_down = gr.windows[ly.ffn_down_exps.win.to_u64()].buf
+
+    gr.mat(e, ly.ffn_gate_inp, x, q4_at(sc.logits, 0), n_rows)?
+    e.barrier()?
+
+    e.pipe(cp.topk)?
+    e.buf(0, sc.logits, 0)?
+    e.buf(1, sc.ids, 0)?
+    e.buf(2, sc.weights, 0)?
+    e.params(3, [n_rows, n_exp, n_used])?
+    e.dispatch([n_rows, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    let gs = q4_type_slot(ly.ffn_gate_exps.ggml_type)?
+    let us = q4_type_slot(ly.ffn_up_exps.ggml_type)?
+    let ds = q4_type_slot(ly.ffn_down_exps.ggml_type)?
+
+    if n_rows == 1u32 {
+        if ly.ffn_gate_exps.ggml_type == ly.ffn_up_exps.ggml_type {
+            e.pipe(cp.gu_r1[gs])?
+            e.buf(0, w_gate, ly.ffn_gate_exps.off)?
+            e.buf(1, w_up, ly.ffn_up_exps.off)?
+            e.buf(2, x.buf, x.off)?
+            e.buf(3, sc.ids, 0)?
+            e.buf(4, sc.gate_out, 0)?
+            e.params(5, [n_embd, n_ff, ly.ffn_gate_exps.row_bytes, n_exp, n_used, 0u32])?
+            let gt = ly.ffn_gate_exps.ggml_type
+            let gu_nt = if gt == 16 || gt == 17 || gt == 22 || gt == 19 || gt == 29 { 128u32 } else { 64u32 }
+            e.dispatch([(n_ff + 7) / 8, 1u32, n_used], [gu_nt, 1u32, 1u32])?
+            e.barrier()?
+        } else {
+            e.pipe(cp.mat_r1[gs])?
+            e.buf(0, w_gate, ly.ffn_gate_exps.off)?
+            e.buf(1, x.buf, x.off)?
+            e.buf(2, sc.ids, 0)?
+            e.buf(3, sc.gate_out, 0)?
+            e.params(4, [n_embd, n_ff, ly.ffn_gate_exps.row_bytes, n_exp, n_used, 0u32])?
+            e.dispatch([(n_ff + 7) / 8, 1u32, n_used], [64u32, 1u32, 1u32])?
+            e.pipe(cp.mat_r1[us])?
+            e.buf(0, w_up, ly.ffn_up_exps.off)?
+            e.buf(1, x.buf, x.off)?
+            e.buf(2, sc.ids, 0)?
+            e.buf(3, sc.up_out, 0)?
+            e.params(4, [n_embd, n_ff, ly.ffn_up_exps.row_bytes, n_exp, n_used, 0u32])?
+            e.dispatch([(n_ff + 7) / 8, 1u32, n_used], [64u32, 1u32, 1u32])?
+            e.barrier()?
+            let total_mid = n_used * n_ff
+            e.pipe(cp.swiglu)?
+            e.buf(0, sc.gate_out, 0)?
+            e.buf(1, sc.up_out, 0)?
+            e.buf(2, sc.gate_out, 0)?
+            e.params(3, [total_mid, 1u32, 0u32])?
+            e.dispatch([(total_mid / 4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            e.barrier()?
+        }
+        let dt = ly.ffn_down_exps.ggml_type
+        let dn_gx = if n_ff == 512 && (dt == 16 || dt == 17 || dt == 22 || dt == 19 || dt == 29) { (n_embd + 15) / 16 } else { (n_embd + 7) / 8 }
+        e.pipe(cp.mat_r1[ds])?
+        e.buf(0, w_down, ly.ffn_down_exps.off)?
+        e.buf(1, sc.gate_out, 0)?
+        e.buf(2, sc.ids, 0)?
+        e.buf(3, sc.down_out, 0)?
+        e.params(4, [n_ff, n_embd, ly.ffn_down_exps.row_bytes, n_exp, n_used, 1u32])?
+        e.dispatch([dn_gx, 1u32, n_used], [64u32, 1u32, 1u32])?
+        e.barrier()?
+    } else {
+        let total_ent = n_rows * n_used
+        let grid_tiles_raw = n_exp + total_ent / 32 + 1
+        let grid_tiles = if grid_tiles_raw < total_ent { grid_tiles_raw } else { total_ent }
+        let max_tiles = if grid_tiles <= sc.max_tiles { grid_tiles } else { sc.max_tiles }
+        e.pipe(cp.group)?
+        e.buf(0, sc.ids, 0)?
+        e.buf(1, sc.tiles, 0)?
+        e.buf(2, sc.entries, 0)?
+        e.params(3, [n_rows, n_exp, n_used, max_tiles])?
+        e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        e.pipe(cp.grp[gs])?
+        e.buf(0, w_gate, ly.ffn_gate_exps.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, sc.tiles, 0)?
+        e.buf(3, sc.entries, 0)?
+        e.buf(4, sc.gate_out, 0)?
+        e.params(5, [n_embd, n_ff, ly.ffn_gate_exps.row_bytes, n_exp, n_used, 0u32])?
+        e.dispatch([(n_ff + 63) / 64, max_tiles, 1u32], [256u32, 1u32, 1u32])?
+
+        e.pipe(cp.grp[us])?
+        e.buf(0, w_up, ly.ffn_up_exps.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, sc.tiles, 0)?
+        e.buf(3, sc.entries, 0)?
+        e.buf(4, sc.up_out, 0)?
+        e.params(5, [n_embd, n_ff, ly.ffn_up_exps.row_bytes, n_exp, n_used, 0u32])?
+        e.dispatch([(n_ff + 63) / 64, max_tiles, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        let total_mid = total_ent * n_ff
+        e.pipe(cp.swiglu)?
+        e.buf(0, sc.gate_out, 0)?
+        e.buf(1, sc.up_out, 0)?
+        e.buf(2, sc.gate_out, 0)?
+        e.params(3, [total_mid, 1u32, 0u32])?
+        e.dispatch([(total_mid / 4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        e.pipe(cp.grp[ds])?
+        e.buf(0, w_down, ly.ffn_down_exps.off)?
+        e.buf(1, sc.gate_out, 0)?
+        e.buf(2, sc.tiles, 0)?
+        e.buf(3, sc.entries, 0)?
+        e.buf(4, sc.down_out, 0)?
+        e.params(5, [n_ff, n_embd, ly.ffn_down_exps.row_bytes, n_exp, n_used, 1u32])?
+        e.dispatch([(n_embd + 63) / 64, max_tiles, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+    }
+
+    e.pipe(cp.reduce)?
+    e.buf(0, sc.down_out, 0)?
+    e.buf(1, sc.weights, 0)?
+    e.buf(2, y.buf, y.off)?
+    e.params(3, [n_rows, n_embd, n_used])?
+    e.dispatch([(n_embd / 4 + 255) / 256, n_rows, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Cross-window shared expert fallback.
+priv fn Q4Graph.enc_moe_shared_cross(gr: Q4Graph, e: Enc, ly: Q4Layer, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    if !gr.moe_cross.ready { fail GpuError { message: "q4_graph: cross-window MoE pipelines not initialized" } }
+    let cp = gr.moe_cross
+    let sc = gr.moe_scratch
+    let n_embd = gr.config.n_embd
+    let n_ff_sh = gr.config.n_ff_shexp
+    gr.mat(e, ly.ffn_gate_shexp, x, q4_at(sc.gate_out, 0), n_rows)?
+    gr.mat(e, ly.ffn_up_shexp, x, q4_at(sc.up_out, 0), n_rows)?
+    e.barrier()?
+    let total_mid = n_rows * n_ff_sh
+    e.pipe(cp.swiglu)?
+    e.buf(0, sc.gate_out, 0)?
+    e.buf(1, sc.up_out, 0)?
+    e.buf(2, sc.gate_out, 0)?
+    e.params(3, [total_mid, 1u32, 0u32])?
+    e.dispatch([(total_mid / 4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+    gr.mat(e, ly.ffn_down_shexp, q4_at(sc.gate_out, 0), q4_at(sc.down_out, 0), n_rows)?
+    e.barrier()?
+    let gi_at = ly.ffn_gate_inp_shexp.at(gr.windows)?
+    e.pipe(cp.shexp_add)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, gi_at.buf, gi_at.off)?
+    e.buf(2, sc.down_out, 0)?
+    e.buf(3, y.buf, y.off)?
+    e.params(4, [n_rows, n_embd])?
+    e.dispatch([n_rows, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Encodes routed + shared MoE concurrently from `gr.mixed` -> `gr.block_out`, with trailing barrier.
+/// Uses `gr.mix_a` (`sh_gate`, `sh_up`) and `gr.mix_c` (`sh_down`) — both dead during MoE — so the shared
+/// expert overlaps with router, top-k, and routed experts and eliminates 3 barriers/layer (120/token).
+/// Automatically handles multi-window layers without extra copies.
+priv fn Q4Graph.enc_moe_layer(gr: Q4Graph, e: Enc, ly: Q4Layer, n: u32, fuse_hc_norm: bool, h_cur: At, next_gamma: At) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let cp = gr.moe_cross
+    let sc = gr.moe_scratch
+    let x = q4_at(gr.mixed, 0)
+    let y = q4_at(gr.block_out, 0)
+    let n_embd = c.n_embd
+    let n_ff = c.n_ff_exp
+    let n_ff_sh = c.n_ff_shexp
+    let n_exp = c.n_expert
+    let n_used = c.n_expert_used
+
+    let sh_mid_bytes = n.to_u64() * n_ff_sh.to_u64() * 4u64
+    let sh_gate = q4_at(gr.mix_a, 0)
+    let sh_up = q4_at(gr.mix_a, sh_mid_bytes)
+    let sh_down = q4_at(gr.mix_c, 0)
+
+    let w_gate = gr.windows[ly.ffn_gate_exps.win.to_u64()].buf
+    let w_up = gr.windows[ly.ffn_up_exps.win.to_u64()].buf
+    let w_down = gr.windows[ly.ffn_down_exps.win.to_u64()].buf
+    let gs = q4_type_slot(ly.ffn_gate_exps.ggml_type)?
+    let us = q4_type_slot(ly.ffn_up_exps.ggml_type)?
+    let ds = q4_type_slot(ly.ffn_down_exps.ggml_type)?
+
+    // Stage 1 (concurrent): router + shared gate + shared up (all read `x`)
+    gr.mat(e, ly.ffn_gate_inp, x, q4_at(sc.logits, 0), n)?
+    gr.mat(e, ly.ffn_gate_shexp, x, sh_gate, n)?
+    gr.mat(e, ly.ffn_up_shexp, x, sh_up, n)?
+    e.barrier()?
+
+    // Stage 2 (concurrent): router top-k + shared SwiGLU
+    e.pipe(cp.topk)?
+    e.buf(0, sc.logits, 0)?
+    e.buf(1, sc.ids, 0)?
+    e.buf(2, sc.weights, 0)?
+    e.params(3, [n, n_exp, n_used])?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+
+    let sh_total = n * n_ff_sh
+    e.pipe(cp.swiglu)?
+    e.buf(0, sh_gate.buf, sh_gate.off)?
+    e.buf(1, sh_up.buf, sh_up.off)?
+    e.buf(2, sh_gate.buf, sh_gate.off)?
+    e.params(3, [sh_total, 1u32, 0u32])?
+    e.dispatch([(sh_total / 4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    if n == 1u32 {
+        // Stage 3 (concurrent): routed gate+up + shared down
+        if ly.ffn_gate_exps.ggml_type == ly.ffn_up_exps.ggml_type {
+            e.pipe(cp.gu_r1[gs])?
+            e.buf(0, w_gate, ly.ffn_gate_exps.off)?
+            e.buf(1, w_up, ly.ffn_up_exps.off)?
+            e.buf(2, x.buf, x.off)?
+            e.buf(3, sc.ids, 0)?
+            e.buf(4, sc.gate_out, 0)?
+            e.params(5, [n_embd, n_ff, ly.ffn_gate_exps.row_bytes, n_exp, n_used, 0u32])?
+            let gt = ly.ffn_gate_exps.ggml_type
+            let gu_nt = if gt == 16 || gt == 17 || gt == 22 || gt == 19 || gt == 29 { 128u32 } else { 64u32 }
+            e.dispatch([(n_ff + 7) / 8, 1u32, n_used], [gu_nt, 1u32, 1u32])?
+            gr.mat(e, ly.ffn_down_shexp, sh_gate, sh_down, 1u32)?
+            e.barrier()?
+        } else {
+            e.pipe(cp.mat_r1[gs])?
+            e.buf(0, w_gate, ly.ffn_gate_exps.off)?
+            e.buf(1, x.buf, x.off)?
+            e.buf(2, sc.ids, 0)?
+            e.buf(3, sc.gate_out, 0)?
+            e.params(4, [n_embd, n_ff, ly.ffn_gate_exps.row_bytes, n_exp, n_used, 0u32])?
+            e.dispatch([(n_ff + 7) / 8, 1u32, n_used], [64u32, 1u32, 1u32])?
+            e.pipe(cp.mat_r1[us])?
+            e.buf(0, w_up, ly.ffn_up_exps.off)?
+            e.buf(1, x.buf, x.off)?
+            e.buf(2, sc.ids, 0)?
+            e.buf(3, sc.up_out, 0)?
+            e.params(4, [n_embd, n_ff, ly.ffn_up_exps.row_bytes, n_exp, n_used, 0u32])?
+            e.dispatch([(n_ff + 7) / 8, 1u32, n_used], [64u32, 1u32, 1u32])?
+            gr.mat(e, ly.ffn_down_shexp, sh_gate, sh_down, 1u32)?
+            e.barrier()?
+            let total_mid = n_used * n_ff
+            e.pipe(cp.swiglu)?
+            e.buf(0, sc.gate_out, 0)?
+            e.buf(1, sc.up_out, 0)?
+            e.buf(2, sc.gate_out, 0)?
+            e.params(3, [total_mid, 1u32, 0u32])?
+            e.dispatch([(total_mid / 4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            e.barrier()?
+        }
+        // Stage 4: routed down
+        let dt = ly.ffn_down_exps.ggml_type
+        let dn_gx = if n_ff == 512 && (dt == 16 || dt == 17 || dt == 22 || dt == 19 || dt == 29) { (n_embd + 15) / 16 } else { (n_embd + 7) / 8 }
+        e.pipe(cp.mat_r1[ds])?
+        e.buf(0, w_down, ly.ffn_down_exps.off)?
+        e.buf(1, sc.gate_out, 0)?
+        e.buf(2, sc.ids, 0)?
+        e.buf(3, sc.down_out, 0)?
+        e.params(4, [n_ff, n_embd, ly.ffn_down_exps.row_bytes, n_exp, n_used, 1u32])?
+        e.dispatch([dn_gx, 1u32, n_used], [64u32, 1u32, 1u32])?
+        e.barrier()?
+    } else if n >= 2u32 && n <= 5u32 {
+        // Small-batch (2..5 rows): group by expert and run fused small-batch GEMV (reads each active expert ONCE).
+        let total_ent = n * n_used
+        let grid_tiles_raw = n_exp + total_ent / 32 + 1
+        let grid_tiles = if grid_tiles_raw < total_ent { grid_tiles_raw } else { total_ent }
+        let max_tiles = if grid_tiles <= sc.max_tiles { grid_tiles } else { sc.max_tiles }
+        e.pipe(cp.group)?
+        e.buf(0, sc.ids, 0)?
+        e.buf(1, sc.tiles, 0)?
+        e.buf(2, sc.entries, 0)?
+        e.params(3, [n, n_exp, n_used, max_tiles])?
+        e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        gr.mat(e, ly.ffn_down_shexp, sh_gate, sh_down, n)?
+        e.barrier()?
+
+        if ly.ffn_gate_exps.ggml_type == ly.ffn_up_exps.ggml_type {
+            e.pipe(cp.gu_sb[gs])?
+            e.buf(0, w_gate, ly.ffn_gate_exps.off)?
+            e.buf(1, w_up, ly.ffn_up_exps.off)?
+            e.buf(2, x.buf, x.off)?
+            e.buf(3, sc.tiles, 0)?
+            e.buf(4, sc.entries, 0)?
+            e.buf(5, sc.gate_out, 0)?
+            e.params(6, [n_embd, n_ff, ly.ffn_gate_exps.row_bytes, n_exp, n_used, 0u32])?
+            e.dispatch([(n_ff + 7) / 8, max_tiles, 1u32], [128u32, 1u32, 1u32])?
+            e.barrier()?
+        } else {
+            let gt = ly.ffn_gate_exps.ggml_type
+            let ut = ly.ffn_up_exps.ggml_type
+            let g_gx = if n_embd == 512 && (gt == 16 || gt == 17 || gt == 22 || gt == 19 || gt == 29) { (n_ff + 15) / 16 } else { (n_ff + 1) / 2 }
+            let u_gx = if n_embd == 512 && (ut == 16 || ut == 17 || ut == 22 || ut == 19 || ut == 29) { (n_ff + 15) / 16 } else { (n_ff + 1) / 2 }
+            e.pipe(cp.mat_sb[gs])?
+            e.buf(0, w_gate, ly.ffn_gate_exps.off)?
+            e.buf(1, x.buf, x.off)?
+            e.buf(2, sc.tiles, 0)?
+            e.buf(3, sc.entries, 0)?
+            e.buf(4, sc.gate_out, 0)?
+            e.params(5, [n_embd, n_ff, ly.ffn_gate_exps.row_bytes, n_exp, n_used, 0u32])?
+            e.dispatch([g_gx, max_tiles, 1u32], [64u32, 1u32, 1u32])?
+            e.pipe(cp.mat_sb[us])?
+            e.buf(0, w_up, ly.ffn_up_exps.off)?
+            e.buf(1, x.buf, x.off)?
+            e.buf(2, sc.tiles, 0)?
+            e.buf(3, sc.entries, 0)?
+            e.buf(4, sc.up_out, 0)?
+            e.params(5, [n_embd, n_ff, ly.ffn_up_exps.row_bytes, n_exp, n_used, 0u32])?
+            e.dispatch([u_gx, max_tiles, 1u32], [64u32, 1u32, 1u32])?
+            e.barrier()?
+            let total_mid = total_ent * n_ff
+            e.pipe(cp.swiglu)?
+            e.buf(0, sc.gate_out, 0)?
+            e.buf(1, sc.up_out, 0)?
+            e.buf(2, sc.gate_out, 0)?
+            e.params(3, [total_mid, 1u32, 0u32])?
+            e.dispatch([(total_mid / 4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            e.barrier()?
+        }
+
+        let dt = ly.ffn_down_exps.ggml_type
+        let dn_gx = if n_ff == 512 && (dt == 16 || dt == 17 || dt == 22 || dt == 19 || dt == 29) { (n_embd + 15) / 16 } else { (n_embd + 1) / 2 }
+        e.pipe(cp.mat_sb[ds])?
+        e.buf(0, w_down, ly.ffn_down_exps.off)?
+        e.buf(1, sc.gate_out, 0)?
+        e.buf(2, sc.tiles, 0)?
+        e.buf(3, sc.entries, 0)?
+        e.buf(4, sc.down_out, 0)?
+        e.params(5, [n_ff, n_embd, ly.ffn_down_exps.row_bytes, n_exp, n_used, 1u32])?
+        e.dispatch([dn_gx, max_tiles, 1u32], [64u32, 1u32, 1u32])?
+        e.barrier()?
+    } else {
+        // Multi-row prompt: group + shared down concurrently, then grouped gate+up, swiglu, grouped down.
+        let total_ent = n * n_used
+        let grid_tiles_raw = n_exp + total_ent / 32 + 1
+        let grid_tiles = if grid_tiles_raw < total_ent { grid_tiles_raw } else { total_ent }
+        let max_tiles = if grid_tiles <= sc.max_tiles { grid_tiles } else { sc.max_tiles }
+        e.pipe(cp.group)?
+        e.buf(0, sc.ids, 0)?
+        e.buf(1, sc.tiles, 0)?
+        e.buf(2, sc.entries, 0)?
+        e.params(3, [n, n_exp, n_used, max_tiles])?
+        e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        gr.mat(e, ly.ffn_down_shexp, sh_gate, sh_down, n)?
+        e.barrier()?
+
+        e.pipe(cp.grp[gs])?
+        e.buf(0, w_gate, ly.ffn_gate_exps.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, sc.tiles, 0)?
+        e.buf(3, sc.entries, 0)?
+        e.buf(4, sc.gate_out, 0)?
+        e.params(5, [n_embd, n_ff, ly.ffn_gate_exps.row_bytes, n_exp, n_used, 0u32])?
+        e.dispatch([(n_ff + 63) / 64, max_tiles, 1u32], [256u32, 1u32, 1u32])?
+
+        e.pipe(cp.grp[us])?
+        e.buf(0, w_up, ly.ffn_up_exps.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, sc.tiles, 0)?
+        e.buf(3, sc.entries, 0)?
+        e.buf(4, sc.up_out, 0)?
+        e.params(5, [n_embd, n_ff, ly.ffn_up_exps.row_bytes, n_exp, n_used, 0u32])?
+        e.dispatch([(n_ff + 63) / 64, max_tiles, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        let total_mid = total_ent * n_ff
+        e.pipe(cp.swiglu)?
+        e.buf(0, sc.gate_out, 0)?
+        e.buf(1, sc.up_out, 0)?
+        e.buf(2, sc.gate_out, 0)?
+        e.params(3, [total_mid, 1u32, 0u32])?
+        e.dispatch([(total_mid / 4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        e.pipe(cp.grp[ds])?
+        e.buf(0, w_down, ly.ffn_down_exps.off)?
+        e.buf(1, sc.gate_out, 0)?
+        e.buf(2, sc.tiles, 0)?
+        e.buf(3, sc.entries, 0)?
+        e.buf(4, sc.down_out, 0)?
+        e.params(5, [n_ff, n_embd, ly.ffn_down_exps.row_bytes, n_exp, n_used, 1u32])?
+        e.dispatch([(n_embd + 63) / 64, max_tiles, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+    }
+
+    // Stage 5: fused routed weighted sum + sigmoid-gated shared expert (+ optional HC combine + next norm)
+    let gi_at = ly.ffn_gate_inp_shexp.at(gr.windows)?
+    if fuse_hc_norm {
+        e.pipe(gr.moe_red_hc_norm_pipe)?
+        e.buf(0, sc.down_out, 0)?
+        e.buf(1, sc.weights, 0)?
+        e.buf(2, x.buf, x.off)?
+        e.buf(3, gi_at.buf, gi_at.off)?
+        e.buf(4, sh_down.buf, sh_down.off)?
+        e.buf(5, h_cur.buf, h_cur.off)?
+        e.buf(6, gr.hc_inject, 0)?
+        e.buf(7, next_gamma.buf, next_gamma.off)?
+        e.buf(8, gr.xn, 0)?
+        e.params(9, [n, n_embd, n_used, c.hc_mult, c.norm_eps.to_bits()])?
+        e.dispatch([c.hc_mult, n, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+    } else {
+        e.pipe(gr.moe_red_shexp_pipe)?
+        e.buf(0, sc.down_out, 0)?
+        e.buf(1, sc.weights, 0)?
+        e.buf(2, x.buf, x.off)?
+        e.buf(3, gi_at.buf, gi_at.off)?
+        e.buf(4, sh_down.buf, sh_down.off)?
+        e.buf(5, y.buf, y.off)?
+        e.params(6, [n, n_embd, n_used])?
+        e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+    }
+}
+
+priv fn Q4Graph.enc_copy_f32(gr: Q4Graph, e: Enc, src: At, dst: At, n_f32: u32) needs { GpuSys } fails { GpuError } {
+    if n_f32 == 0u32 { return }
+    let n_f4 = n_f32 / 4u32
+    e.pipe(gr.copy_f32_pipe)?
+    e.buf(0, src.buf, src.off)?
+    e.buf(1, dst.buf, dst.off)?
+    e.params(2, [n_f4])?
+    e.dispatch([(n_f4 + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Encodes an HC head (`n_inject = 0`), `output.weight` projection, and GPU argmax (plus optional softmax top-1 prob)
+/// for `n` rows (`1..5`). Expects `gr.xn[0..n]` to hold `hc_norm(h, head_norm)`.
+priv fn Q4Graph.enc_head_n(
+    gr: Q4Graph,
+    e: Enc,
+    n: u32,
+    head_down: Q4TensorRef,
+    head_up: Q4TensorRef,
+    with_prob: bool,
+) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let w = gr.weights
+    if n == 1u32 && head_down.ggml_type == 8u32 && head_down.win != Q4_WIN_CPU {
+        let w_od = gr.windows[head_down.win.to_u64()].buf
+        e.pipe(gr.hc_down_q8_0_pipe)?
+        e.buf(0, w_od, head_down.off)?
+        e.buf(1, gr.xn, 0)?
+        e.buf(2, gr.hc_lo, 0)?
+        e.buf(3, gr.hc_lo, 0)?
+        e.params(4, [head_down.n_in, head_down.n_out, head_down.row_bytes, c.hc_mult, c.hc_low_rank, 0u32])?
+        e.dispatch([(head_down.n_out + 1) / 2, 1u32, 1u32], [128u32, 1u32, 1u32])?
+        e.barrier()?
+    } else if n >= 2u32 && n <= 5u32 && head_down.ggml_type == 8u32 && head_down.win != Q4_WIN_CPU {
+        let w_od = gr.windows[head_down.win.to_u64()].buf
+        e.pipe(gr.hc_down_sb_q8_0[(n - 2u32).to_u64()])?
+        e.buf(0, w_od, head_down.off)?
+        e.buf(1, gr.xn, 0)?
+        e.buf(2, gr.hc_lo, 0)?
+        e.buf(3, gr.hc_lo, 0)?
+        e.params(4, [head_down.n_in, head_down.n_out, head_down.row_bytes, c.hc_mult, c.hc_low_rank, 0u32])?
+        e.dispatch([head_down.n_out, 1u32, 1u32], [128u32, 1u32, 1u32])?
+        e.barrier()?
+    } else {
+        gr.mat(e, head_down, q4_at(gr.xn, 0), q4_at(gr.hc_raw, 0), n)?
+        e.barrier()?
+        gr.hybrid.enc_hc_low(e, q4_at(gr.hc_raw, 0), q4_at(gr.hc_lo, 0), q4_at(gr.hc_lo, 0), n, c.hc_mult, c.hc_low_rank, 0u32)?
+        e.barrier()?
+    }
+    if n == 1u32 && head_up.ggml_type == 12u32 && c.hc_low_rank == 256u32 && c.hc_mult == 4u32 && head_up.win != Q4_WIN_CPU {
+        let w_ou = gr.windows[head_up.win.to_u64()].buf
+        e.pipe(gr.hc_up_q4_k_pipe)?
+        e.buf(0, w_ou, head_up.off)?
+        e.buf(1, gr.hc_lo, 0)?
+        e.buf(2, gr.xn, 0)?
+        e.buf(3, gr.mixed, 0)?
+        e.params(4, [head_up.n_in, c.n_embd, head_up.row_bytes, c.hc_mult])?
+        e.dispatch([(c.n_embd + 3) / 4, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        e.barrier()?
+    } else if n >= 2u32 && n <= 5u32 && head_up.ggml_type == 12u32 && c.hc_low_rank == 256u32 && c.hc_mult == 4u32 && head_up.win != Q4_WIN_CPU {
+        let w_ou = gr.windows[head_up.win.to_u64()].buf
+        e.pipe(gr.hc_up_sb_q4_k[(n - 2u32).to_u64()])?
+        e.buf(0, w_ou, head_up.off)?
+        e.buf(1, gr.hc_lo, 0)?
+        e.buf(2, gr.xn, 0)?
+        e.buf(3, gr.mixed, 0)?
+        e.params(4, [head_up.n_in, c.n_embd, head_up.row_bytes, c.hc_mult])?
+        e.dispatch([(c.n_embd + 1) / 2, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        e.barrier()?
+    } else {
+        gr.mat(e, head_up, q4_at(gr.hc_lo, 0), q4_at(gr.mix_a, 0), n)?
+        e.barrier()?
+        gr.hybrid.enc_hc_mix(e, q4_at(gr.xn, 0), q4_at(gr.mix_a, 0), q4_at(gr.mixed, 0), n, c.n_embd, c.hc_mult)?
+        e.barrier()?
+    }
+    gr.mat(e, w.output, q4_at(gr.mixed, 0), q4_at(gr.logits, 0), n)?
+    e.barrier()?
+    let n_parts = 64u32
+    if !with_prob && n == 1u32 {
+        e.pipe(gr.argmax_part_pipe)?
+        e.buf(0, gr.logits, 0)?
+        e.buf(1, gr.argmax_buf, 64u64)?
+        e.buf(2, gr.argmax_buf, 1344u64)?
+        e.params(3, [c.n_vocab, n_parts])?
+        e.dispatch([n_parts, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+        e.pipe(gr.argmax_final_pipe)?
+        e.buf(0, gr.argmax_buf, 64u64)?
+        e.buf(1, gr.argmax_buf, 1344u64)?
+        e.buf(2, gr.argmax_buf, 0u64)?
+        e.params(3, [c.n_vocab, n_parts])?
+        e.dispatch([1u32, 1u32, 1u32], [64u32, 1u32, 1u32])?
+    } else {
+        e.pipe(gr.argmax_prob_part_pipe)?
+        e.buf(0, gr.logits, 0)?
+        e.buf(1, gr.argmax_buf, 64u64)?
+        e.buf(2, gr.argmax_buf, 1344u64)?
+        e.buf(3, gr.argmax_buf, 2624u64)?
+        e.params(4, [c.n_vocab, n_parts, n])?
+        e.dispatch([n_parts, n, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+        e.pipe(gr.argmax_prob_final_pipe)?
+        e.buf(0, gr.argmax_buf, 64u64)?
+        e.buf(1, gr.argmax_buf, 1344u64)?
+        e.buf(2, gr.argmax_buf, 2624u64)?
+        e.buf(3, gr.argmax_buf, 0u64)?
+        e.buf(4, gr.argmax_buf, 32u64)?
+        e.params(5, [c.n_vocab, n_parts, n])?
+        e.dispatch([1u32, n, 1u32], [64u32, 1u32, 1u32])?
+    }
+}
+
+/// Encodes the final head HC mix (`n_inject = 0`), `output.weight` projection, and GPU argmax for 1 row.
+/// Expects `gr.xn[0]` to hold `hc_norm(h_last, output_hc_norm)` already.
+priv fn Q4Graph.enc_head(gr: Q4Graph, e: Enc) needs { GpuSys } fails { GpuError } {
+    gr.enc_head_n(e, 1u32, gr.weights.output_hc_down, gr.weights.output_hc_up, false)?
+}
+
+/// Encodes the Qwen4 MTP block (`config.layers`, block 40 on Qwen4-35B).
+/// Ported from `llama.cpp/src/models/qwen4exp.cpp` (llama.cpp, MIT), `llama_model_qwen4exp::graph_mtp` (lines 604-697).
+/// Reads `n` rows (`1..gr.mtp_chunk`) from `tok_emb_at` `[n, n_embd]` and `h_in_at` `[n, hc * n_embd]`,
+/// updates `gr.mtp_cache` for all `n` rows, and when `need_logits || save_h_cur` runs `attn_output`,
+/// FFN/MoE on row `n - 1`, saves `h_mtp` to `gr.mtp_h_cur`, and (if `need_logits`) computes MTP head
+/// logits + `(argmax, prob)` into `gr.logits[0]` and `gr.argmax_buf`.
+priv fn Q4Graph.enc_mtp_forward(
+    mut gr: Q4Graph,
+    e: Enc,
+    tok_emb_at: At,
+    h_in_at: At,
+    n: u32,
+    need_logits: bool,
+    save_h_cur: bool,
+) needs { GpuSys } fails { GpuError } {
+    let .Some(mtp) = gr.weights.mtp else {
+        fail GpuError { message: "q4_graph: MTP block is not available on this model" }
+    }
+    let .Some(mcache) = gr.mtp_cache else {
+        fail GpuError { message: "q4_graph: MTP attention cache not allocated" }
+    }
+    if n == 0u32 || n > gr.mtp_chunk {
+        fail GpuError { message: "q4_graph: MTP batch size $n out of range 1..${gr.mtp_chunk}" }
+    }
+    let c = gr.config
+    let hc = c.hc_mult
+    let ne = c.n_embd
+    let eps = c.norm_eps
+    let ly = mtp.layer
+
+    // 1. Whole-row hnorm [hc * n_embd], enorm [n_embd] repeated across hc, concat -> eh_in [n * hc, 2 * n_embd].
+    let enorm_at = mtp.enorm.at(gr.windows)?
+    let hnorm_at = mtp.hnorm.at(gr.windows)?
+    e.pipe(gr.mtp_prep_pipe)?
+    e.buf(0, tok_emb_at.buf, tok_emb_at.off)?
+    e.buf(1, h_in_at.buf, h_in_at.off)?
+    e.buf(2, enorm_at.buf, enorm_at.off)?
+    e.buf(3, hnorm_at.buf, hnorm_at.off)?
+    e.buf(4, gr.mtp_eh_in, 0)?
+    e.params(5, [n, ne, hc, eps.to_bits()])?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // 2. eh_proj: [n * hc, 2 * n_embd] -> gr.h [n, hc, n_embd].
+    gr.mat(e, mtp.eh_proj, q4_at(gr.mtp_eh_in, 0), q4_at(gr.h, 0), n * hc)?
+    e.barrier()?
+
+    // 3. Attention HC norm + pre-mix + QSA into gr.mtp_cache.
+    gr.hybrid.enc_hc_norm(e, q4_at(gr.h, 0), ly.hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), n, ne, hc, eps)?
+    e.barrier()?
+    gr.enc_hc_pre(e, ly.hc_attn_down_inject, ly.hc_attn_down, ly.hc_attn_inject, ly.hc_attn_up, n)?
+
+    let cache = mcache
+    gr.enc_qsa_with_cache(e, ly, mut cache, n)?
+    gr.mtp_cache = .Some(cache)
+
+    if !need_logits && !save_h_cur {
+        return
+    }
+
+    // 4. Crop to last row `n - 1` for attn_output, FFN/MoE, h_mtp, and MTP head.
+    let last_idx = (n - 1u32).to_u64()
+    let mix_c_stride = c.heads.to_u64() * c.val_dim.to_u64() * 4u64
+    let mix_c_in = q4_at(gr.mix_c, last_idx * mix_c_stride)
+    let h_cur = q4_at(gr.h, last_idx * hc.to_u64() * ne.to_u64() * 4u64)
+    let inj_cur = q4_at(gr.hc_inject, last_idx * hc.to_u64() * 4u64)
+
+    gr.mat(e, ly.attn_output, mix_c_in, q4_at(gr.block_out, 0), 1u32)?
+    e.barrier()?
+
+    gr.hybrid.enc_hc_combine_norm(e, h_cur, q4_at(gr.block_out, 0), inj_cur, ly.hc_ffn_norm.at(gr.windows)?, q4_at(gr.xn, 0), 1u32, ne, hc, eps)?
+    e.barrier()?
+    gr.enc_hc_pre(e, ly.hc_ffn_down_inject, ly.hc_ffn_down, ly.hc_ffn_inject, ly.hc_ffn_up, 1u32)?
+
+    // MoE + in-place HC combine into `h_cur` (= h_mtp) + MTP head norm into `gr.xn[0]`.
+    gr.enc_moe_layer(e, ly, 1u32, true, h_cur, mtp.hc_head_norm.at(gr.windows)?)?
+
+    if save_h_cur {
+        gr.enc_copy_f32(e, h_cur, q4_at(gr.mtp_h_cur, 0), hc * ne)?
+        e.barrier()?
+    }
+    if need_logits {
+        gr.enc_head_n(e, 1u32, mtp.hc_head_down, mtp.hc_head_up, true)?
+    }
+}
+
+/// Returns the current number of cached positions in the MTP attention cache (0 if MTP is unavailable).
+pub fn Q4Graph.mtp_cache_len(gr: Q4Graph) -> u32 {
+    match gr.mtp_cache {
+        .Some(mc) => mc.len
+        .None => 0u32
+    }
+}
+
+/// Reads `(argmax[0..n], prob[0..n])` computed by `enc_head_n(..., with_prob = true)`.
+pub fn Q4Graph.read_argmax_prob(gr: Q4Graph, n: u32) -> (Vec<u32>, Vec<f32>) needs { GpuSys } fails { GpuError } {
+    if n == 0u32 || n > 5u32 {
+        fail GpuError { message: "q4_graph: read_argmax_prob n=$n out of range 1..5" }
+    }
+    let raw: [u8; 64] = [0u8; 64]
+    gr.argmax_buf.read(0, mut raw)?
+    let ids: Vec<u32> = Vec.with_capacity<u32>(n.to_u64())
+    let probs: Vec<f32> = Vec.with_capacity<f32>(n.to_u64())
+    for r in 0u64..n.to_u64() {
+        ids.push(std.bytes.load_u32_le(raw, r * 4u64))
+        probs.push(f32.from_bits(std.bytes.load_u32_le(raw, 32u64 + r * 4u64)))
+    }
+    (ids, probs)
+}
+
+priv fn Q4Graph.upload_f32_to(mut gr: Q4Graph, dst: Buf, dst_off: u64, vals: [f32]) needs { GpuSys } fails { GpuError } {
+    let need = vals.len() * 4u64
+    gr.host_io.clear()
+    if gr.host_io.cap() < need {
+        gr.host_io = Vec.with_capacity<u8>(need)
+    }
+    for v in vals { gr.host_io.push_u32_le(v.to_bits()) }
+    dst.write(dst_off, gr.host_io)?
+}
+
+/// Standalone MTP forward entry point taking raw `tok_emb` `[n, n_embd]` and `h_in` `[n, hc * n_embd]`.
+/// Appends `n` positions to `gr.mtp_cache` and returns `(h_mtp_last, logits_last, argmax, top1_prob)`.
+pub fn Q4Graph.mtp_forward_raw(mut gr: Q4Graph, tok_emb: [f32], h_in: [f32]) -> (Vec<f32>, Vec<f32>, u32, f32) needs { GpuSys } fails { GpuError } {
+    let ne = gr.config.n_embd.to_u64()
+    let hc_dim = gr.config.hc_mult.to_u64() * ne
+    if tok_emb.is_empty() || tok_emb.len() % ne != 0 {
+        fail GpuError { message: "q4_graph: mtp_forward_raw tok_emb length ${tok_emb.len()} not multiple of $ne" }
+    }
+    let n = (tok_emb.len() / ne).to_u32()
+    if h_in.len() != n.to_u64() * hc_dim {
+        fail GpuError { message: "q4_graph: mtp_forward_raw h_in length ${h_in.len()} != ${n.to_u64() * hc_dim}" }
+    }
+    gr.upload_f32_to(gr.mtp_tok_emb, 0, tok_emb)?
+    gr.upload_f32_to(gr.mtp_h_in, 0, h_in)?
+    let e = gr.g.begin()?
+    gr.enc_mtp_forward(e, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_in, 0), n, true, true)?
+    e.submit()?
+    let _ = e.wait()?
+
+    let h_raw: Vec<u8> = Vec.filled(hc_dim * 4u64, 0u8)
+    gr.mtp_h_cur.read(0, mut h_raw)?
+    let h_out: Vec<f32> = Vec.with_capacity<f32>(hc_dim)
+    for i in 0u64..hc_dim {
+        h_out.push(f32.from_bits(std.bytes.load_u32_le(h_raw, i * 4u64)))
+    }
+    let logits_out = gr.logits_row()?
+    let (ids, probs) = gr.read_argmax_prob(1u32)?
+    (h_out, logits_out, ids[0], probs[0])
+}
+
+/// Encodes layers `from..to` and (when `to == layers && need_logits`) the final head + argmax into `e`.
+/// When `from == 0` (or `layers[from].has_ple`), emits the initial norm cleanly; if `from > 0 && !layers[from].has_ple`,
+/// expects `gr.xn` to have been produced by the prior layer's fused `enc_hc_combine_norm`.
+priv fn Q4Graph.enc_forward_range(mut gr: Q4Graph, e: Enc, n: u32, from: u64, to: u64, need_logits: bool) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let nl = gr.weights.layers.len()
+    let hc = c.hc_mult
+    let ne = c.n_embd
+    let eps = c.norm_eps
+    if from >= to || nl == 0 { return }
+
+    // Initial norm before layer 0 (unless layer 0 itself has PLE, which mutates `h` first).
+    if from == 0u64 {
+        let l0 = gr.weights.layers[0]
+        if !l0.has_ple {
+            gr.hybrid.enc_hc_norm(e, q4_at(gr.h, 0), l0.hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), n, ne, hc, eps)?
+            e.barrier()?
+        }
+    }
+
+    for li in from..to {
+        let ly = gr.weights.layers[li]
+        let st_idx = gr.layer_state_idx[li]
+        let is_last = li + 1 == nl
+
+        if ly.has_ple {
+            gr.enc_ple_layer(e, ly, n)?
+            gr.hybrid.enc_hc_norm(e, q4_at(gr.h, 0), ly.hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), n, ne, hc, eps)?
+            e.barrier()?
+        }
+
+        // Token-mixer HC pre-mix.
+        gr.enc_hc_pre(e, ly.hc_attn_down_inject, ly.hc_attn_down, ly.hc_attn_inject, ly.hc_attn_up, n)?
+
+        // Token mixer (GDN or QSA) -> writes to `gr.mix_c` and updates recurrent/KV state for all `n` rows.
+        if ly.is_recurrent {
+            gr.enc_gdn_mixer(e, ly, st_idx, n)?
+        } else {
+            gr.enc_qsa_mixer(e, ly, st_idx, n)?
+        }
+
+        // Intermediate prefill chunk: no outputs needed past the last layer's state update.
+        if is_last && !need_logits {
+            break
+        }
+
+        // On the last layer, crop to the last token `n - 1` right after the token mixer.
+        let r_out = if is_last { 1u32 } else { n }
+        let last_idx = if is_last { (n - 1u32).to_u64() } else { 0u64 }
+        let mix_c_stride = if ly.is_recurrent { gr.val_dim.to_u64() * 4u64 } else { c.heads.to_u64() * c.val_dim.to_u64() * 4u64 }
+        let mix_c_in = q4_at(gr.mix_c, last_idx * mix_c_stride)
+        let h_cur = q4_at(gr.h, last_idx * hc.to_u64() * ne.to_u64() * 4u64)
+        let inj_cur = q4_at(gr.hc_inject, last_idx * hc.to_u64() * 4u64)
+
+        // Output projection of token mixer -> `gr.block_out` [r_out, n_embd].
+        if ly.is_recurrent {
+            gr.mat(e, ly.ssm_out, mix_c_in, q4_at(gr.block_out, 0), r_out)?
+        } else {
+            gr.mat(e, ly.attn_output, mix_c_in, q4_at(gr.block_out, 0), r_out)?
+        }
+        e.barrier()?
+
+        // Fused combine after token mixer + FFN HC norm.
+        gr.hybrid.enc_hc_combine_norm(e, h_cur, q4_at(gr.block_out, 0), inj_cur, ly.hc_ffn_norm.at(gr.windows)?, q4_at(gr.xn, 0), r_out, ne, hc, eps)?
+        e.barrier()?
+
+        // FFN HC pre-mix -> `gr.mixed` [r_out, n_embd], `gr.hc_inject` [r_out, hc].
+        gr.enc_hc_pre(e, ly.hc_ffn_down_inject, ly.hc_ffn_down, ly.hc_ffn_inject, ly.hc_ffn_up, r_out)?
+
+        // MoE routed + shared + fused post-FFN HC combine + next norm on decode (n == 1);
+        // multi-row prefill keeps reduce separate so large `down_out` [n, 8, 2048] is read once, not 4x.
+        if !is_last {
+            let next_ly = gr.weights.layers[li + 1]
+            if next_ly.has_ple {
+                gr.enc_moe_layer(e, ly, r_out, false, h_cur, h_cur)?
+                gr.hybrid.enc_hc_combine(e, h_cur, q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), r_out, ne, hc)?
+                e.barrier()?
+            } else if r_out <= 5u32 {
+                gr.enc_moe_layer(e, ly, r_out, true, h_cur, next_ly.hc_attn_norm.at(gr.windows)?)?
+            } else {
+                gr.enc_moe_layer(e, ly, r_out, false, h_cur, h_cur)?
+                gr.hybrid.enc_hc_combine_norm(e, h_cur, q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), next_ly.hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), r_out, ne, hc, eps)?
+                e.barrier()?
+            }
+        } else {
+            gr.enc_moe_layer(e, ly, 1u32, true, h_cur, gr.weights.output_hc_norm.at(gr.windows)?)?
+        }
+    }
+
+    if to == nl && need_logits {
+        gr.enc_head(e)?
+    }
+}
+
+priv fn Q4Graph.enc_forward_all(mut gr: Q4Graph, e: Enc, n: u32, need_logits: bool) needs { GpuSys } fails { GpuError } {
+    gr.enc_forward_range(e, n, 0u64, gr.weights.layers.len(), need_logits)?
+}
+
+priv fn Q4Graph.check_tokens(gr: Q4Graph, tokens: [u32]) fails { GpuError } {
+    let nv = gr.config.n_vocab
+    for t in tokens {
+        if t >= nv { fail GpuError { message: "q4_graph: token id $t outside vocab $nv" } }
+    }
+    if gr.pos.to_u64() + tokens.len() > gr.ctx_len.to_u64() {
+        fail GpuError { message: "q4_graph: context limit reached (${gr.pos} + ${tokens.len()} > ${gr.ctx_len})" }
+    }
+}
+
+priv fn Q4Graph.fetch_ple_single(mut gr: Q4Graph, tokens: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+    if !gr.config.has_ple { return [] }
+    match move gr.ple {
+        .Some(p) => {
+            let res = try p.fetch_tokens(mut gr.ple_hist, tokens)
+            gr.ple = .Some(move p)
+            res?
+        }
+        .None => {
+            gr.ple = .None
+            fail GpuError { message: "q4_graph: PLE reader not initialized" }
+        }
+    }
+}
+
+priv fn Q4Graph.fetch_ple_par(mut gr: Q4Graph, tokens: [u32]) -> Vec<f32> needs { std.sys.Fs, std.tasks.Tasks } fails { GpuError } {
+    if !gr.config.has_ple { return [] }
+    match move gr.ple {
+        .Some(p) => {
+            let res = try p.fetch_tokens_par(mut gr.ple_hist, tokens)
+            gr.ple = .Some(move p)
+            res?
+        }
+        .None => {
+            gr.ple = .None
+            fail GpuError { message: "q4_graph: PLE reader not initialized" }
+        }
+    }
+}
+
+/// Runs `tokens` through the graph in chunks of `chunk_size` (0 uses `gr.max_chunk`, up to 512),
+/// overlapping the next chunk's CPU embedding + SSD PLE reads with the current chunk's GPU execution.
+/// If `need_logits` is true, computes logits and argmax for the final token.
+pub fn Q4Graph.forward_chunked(mut gr: Q4Graph, tokens: [u32], chunk_size: u32, need_logits: bool) -> Q4StepStats needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if tokens.is_empty() {
+        fail GpuError { message: "q4_graph: forward_chunked requires at least 1 token" }
+    }
+    gr.check_tokens(tokens)?
+    let cs = if chunk_size == 0u32 || chunk_size > gr.max_chunk { gr.max_chunk } else { chunk_size }
+    let t_start = std.perf.now_ns()
+    let total = tokens.len()
+    let gpu_ns: u64 = 0
+    let ssd_emb_ns: u64 = 0
+    let ssd_ple_ns: u64 = 0
+
+    let end0 = if cs.to_u64() < total { cs.to_u64() } else { total }
+    let te0 = std.perf.now_ns()
+    let cur_emb = gr.read_embed(tokens[0..end0])?
+    let te1 = std.perf.now_ns()
+    ssd_emb_ns += te1 - te0
+    let cur_ple = gr.fetch_ple_single(tokens[0..end0])?
+    let te2 = std.perf.now_ns()
+    ssd_ple_ns += te2 - te1
+
+    let off: u64 = 0
+    while off < total {
+        let end = if off + cs.to_u64() < total { off + cs.to_u64() } else { total }
+        let n = (end - off).to_u32()
+        let is_last = end == total
+
+        gr.upload_h_from_emb(cur_emb, n)?
+        if gr.config.has_ple { gr.upload_ple(cur_ple)? }
+
+        let e = gr.g.begin()?
+        gr.enc_forward_all(e, n, is_last && need_logits)?
+        e.submit()?
+
+        // Overlap next chunk's SSD embedding + PLE reads with current chunk's GPU execution.
+        let next_emb: Vec<f32> = []
+        let next_ple: Vec<f32> = []
+        let prep_res: std.Result<(), GpuError> = .Ok(())
+        if !is_last {
+            let n_end = if end + cs.to_u64() < total { end + cs.to_u64() } else { total }
+            prep_res = try {
+                let p0 = std.perf.now_ns()
+                next_emb = gr.read_embed(tokens[end..n_end])?
+                let p1 = std.perf.now_ns()
+                ssd_emb_ns += p1 - p0
+                next_ple = gr.fetch_ple_single(tokens[end..n_end])?
+                let p2 = std.perf.now_ns()
+                ssd_ple_ns += p2 - p1
+            }
+        }
+
+        let span = e.wait()?
+        gpu_ns += span.end_ns - span.start_ns
+        prep_res?
+
+        gr.pos += n
+        for k in off..end { gr.history_tokens.push(tokens[k]) }
+        cur_emb = move next_emb
+        cur_ple = move next_ple
+        off = end
+    }
+
+    let t_end = std.perf.now_ns()
+    let tot_ns = t_end - t_start
+    let cpu_ns = if tot_ns > gpu_ns { tot_ns - gpu_ns } else { 0u64 }
+    let st = Q4StepStats { gpu_ns: gpu_ns, ssd_embed_ns: ssd_emb_ns, ssd_ple_ns: ssd_ple_ns, cpu_ns: cpu_ns, total_ns: tot_ns }
+    gr.last_stats = st
+    st
+}
+
+/// Multi-threaded (`std.tasks.Tasks`) variant of `forward_chunked` using parallel SSD PLE `pread`.
+pub fn Q4Graph.forward_chunked_par(mut gr: Q4Graph, tokens: [u32], chunk_size: u32, need_logits: bool) -> Q4StepStats needs { GpuSys, std.sys.Fs, std.tasks.Tasks } fails { GpuError } {
+    if tokens.is_empty() {
+        fail GpuError { message: "q4_graph: forward_chunked_par requires at least 1 token" }
+    }
+    gr.check_tokens(tokens)?
+    let cs = if chunk_size == 0u32 || chunk_size > gr.max_chunk { gr.max_chunk } else { chunk_size }
+    let t_start = std.perf.now_ns()
+    let total = tokens.len()
+    let gpu_ns: u64 = 0
+    let ssd_emb_ns: u64 = 0
+    let ssd_ple_ns: u64 = 0
+
+    let nl = gr.weights.layers.len()
+    let overlap_ple0 = gr.config.has_ple && gr.config.ple_layer > 0u32 && gr.config.ple_layer.to_u64() < nl
+
+    let end0 = if cs.to_u64() < total { cs.to_u64() } else { total }
+    let te0 = std.perf.now_ns()
+    let cur_emb = gr.read_embed(tokens[0..end0])?
+    let te1 = std.perf.now_ns()
+    ssd_emb_ns += te1 - te0
+    let cur_ple: Vec<f32> = []
+    if !overlap_ple0 {
+        cur_ple = gr.fetch_ple_par(tokens[0..end0])?
+        let te2 = std.perf.now_ns()
+        ssd_ple_ns += te2 - te1
+    }
+
+    let off: u64 = 0
+    while off < total {
+        let end = if off + cs.to_u64() < total { off + cs.to_u64() } else { total }
+        let n = (end - off).to_u32()
+        let is_last = end == total
+
+        if off == 0u64 && overlap_ple0 {
+            let ple_l = gr.config.ple_layer.to_u64()
+            gr.upload_h_from_emb(cur_emb, n)?
+
+            // Submit layers 0..ple_layer so GPU runs while CPU fetches chunk 0 PLE in parallel.
+            let e0 = gr.g.begin()?
+            gr.enc_forward_range(e0, n, 0u64, ple_l, false)?
+            e0.submit()?
+
+            let e1_opt: Option<Enc> = .None
+            let next_emb: Vec<f32> = []
+            let next_ple: Vec<f32> = []
+            let mid_res = try {
+                let tp0 = std.perf.now_ns()
+                let ple0 = gr.fetch_ple_par(tokens[0..end])?
+                let tp1 = std.perf.now_ns()
+                ssd_ple_ns += tp1 - tp0
+                gr.upload_ple(ple0)?
+                let e1 = gr.g.begin()?
+                gr.enc_forward_range(e1, n, ple_l, nl, is_last && need_logits)?
+                e1.submit()?
+                e1_opt = .Some(e1)
+                if !is_last {
+                    let n_end = if end + cs.to_u64() < total { end + cs.to_u64() } else { total }
+                    let p0 = std.perf.now_ns()
+                    next_emb = gr.read_embed(tokens[end..n_end])?
+                    let p1 = std.perf.now_ns()
+                    ssd_emb_ns += p1 - p0
+                    next_ple = gr.fetch_ple_par(tokens[end..n_end])?
+                    let p2 = std.perf.now_ns()
+                    ssd_ple_ns += p2 - p1
+                }
+            }
+            let sp0 = e0.wait()?
+            gpu_ns += sp0.end_ns - sp0.start_ns
+            if mid_res is .Err(err) {
+                if e1_opt is .Some(e1) { let _ = try e1.wait() }
+                fail err
+            }
+            let .Some(e1) = e1_opt else { fail GpuError { message: "q4_graph: missing second prefill command buffer" } }
+            let sp1 = e1.wait()?
+            gpu_ns += sp1.end_ns - sp1.start_ns
+
+            gr.pos += n
+            for k in off..end { gr.history_tokens.push(tokens[k]) }
+            cur_emb = move next_emb
+            cur_ple = move next_ple
+            off = end
+            continue
+        }
+
+        gr.upload_h_from_emb(cur_emb, n)?
+        if gr.config.has_ple { gr.upload_ple(cur_ple)? }
+
+        let e = gr.g.begin()?
+        gr.enc_forward_all(e, n, is_last && need_logits)?
+        e.submit()?
+
+        let next_emb: Vec<f32> = []
+        let next_ple: Vec<f32> = []
+        let prep_res: std.Result<(), GpuError> = .Ok(())
+        if !is_last {
+            let n_end = if end + cs.to_u64() < total { end + cs.to_u64() } else { total }
+            prep_res = try {
+                let p0 = std.perf.now_ns()
+                next_emb = gr.read_embed(tokens[end..n_end])?
+                let p1 = std.perf.now_ns()
+                ssd_emb_ns += p1 - p0
+                next_ple = gr.fetch_ple_par(tokens[end..n_end])?
+                let p2 = std.perf.now_ns()
+                ssd_ple_ns += p2 - p1
+            }
+        }
+
+        let span = e.wait()?
+        gpu_ns += span.end_ns - span.start_ns
+        prep_res?
+
+        gr.pos += n
+        for k in off..end { gr.history_tokens.push(tokens[k]) }
+        cur_emb = move next_emb
+        cur_ple = move next_ple
+        off = end
+    }
+
+    let t_end = std.perf.now_ns()
+    let tot_ns = t_end - t_start
+    let cpu_ns = if tot_ns > gpu_ns { tot_ns - gpu_ns } else { 0u64 }
+    let st = Q4StepStats { gpu_ns: gpu_ns, ssd_embed_ns: ssd_emb_ns, ssd_ple_ns: ssd_ple_ns, cpu_ns: cpu_ns, total_ns: tot_ns }
+    gr.last_stats = st
+    st
+}
+
+priv fn q4_prefix_matches(tokens: [u32], prefix: [u32]) -> bool {
+    if prefix.is_empty() || tokens.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if tokens[i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// Processes a turn's prompt tokens, reusing the saved prompt-end checkpoint whenever `tokens`
+/// repeats the same beginning (rolling back any generated answer tokens), or starting over otherwise.
+/// Saves a fresh checkpoint at the end of `tokens` and returns `(reused_tokens, computed_tokens, argmax)`.
+pub fn Q4Graph.prefill_prompt(mut gr: Q4Graph, tokens: [u32]) -> (u32, u32, u32) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if tokens.is_empty() { fail GpuError { message: "q4_graph: prompt cannot be empty" } }
+    if tokens.len() > gr.ctx_len.to_u64() {
+        fail GpuError { message: "q4_graph: prompt length (${tokens.len()}) exceeds context limit (${gr.ctx_len})" }
+    }
+    let reused: u32 = 0
+    if gr.snap_valid && q4_prefix_matches(tokens, gr.snap_tokens) && gr.pos >= gr.snap_len {
+        gr.rollback_to_checkpoint()?
+        reused = gr.snap_len
+    } else {
+        gr.reset()?
+    }
+    let rem = tokens.len() - reused.to_u64()
+    if rem == 0 {
+        if !gr.snap_has_logits {
+            gr.reset()?
+            let _ = gr.forward_chunked(tokens, gr.max_chunk, true)?
+            let am = gr.read_argmax()?
+            gr.save_checkpoint(true, am)?
+            return (0u32, tokens.len().to_u32(), am)
+        }
+        return (reused, 0u32, gr.snap_argmax)
+    }
+    let _ = gr.forward_chunked(tokens[reused.to_u64()..tokens.len()], gr.max_chunk, true)?
+    let am = gr.read_argmax()?
+    gr.save_checkpoint(true, am)?
+    (reused, rem.to_u32(), am)
+}
+
+/// Multi-threaded (`std.tasks.Tasks`) variant of `prefill_prompt` using parallel SSD PLE `pread`.
+pub fn Q4Graph.prefill_prompt_par(mut gr: Q4Graph, tokens: [u32]) -> (u32, u32, u32) needs { GpuSys, std.sys.Fs, std.tasks.Tasks } fails { GpuError } {
+    if tokens.is_empty() { fail GpuError { message: "q4_graph: prompt cannot be empty" } }
+    if tokens.len() > gr.ctx_len.to_u64() {
+        fail GpuError { message: "q4_graph: prompt length (${tokens.len()}) exceeds context limit (${gr.ctx_len})" }
+    }
+    let reused: u32 = 0
+    if gr.snap_valid && q4_prefix_matches(tokens, gr.snap_tokens) && gr.pos >= gr.snap_len {
+        gr.rollback_to_checkpoint()?
+        reused = gr.snap_len
+    } else {
+        gr.reset()?
+    }
+    let rem = tokens.len() - reused.to_u64()
+    if rem == 0 {
+        if !gr.snap_has_logits {
+            gr.reset()?
+            let _ = gr.forward_chunked_par(tokens, gr.max_chunk, true)?
+            let am = gr.read_argmax()?
+            gr.save_checkpoint(true, am)?
+            return (0u32, tokens.len().to_u32(), am)
+        }
+        return (reused, 0u32, gr.snap_argmax)
+    }
+    let _ = gr.forward_chunked_par(tokens[reused.to_u64()..tokens.len()], gr.max_chunk, true)?
+    let am = gr.read_argmax()?
+    gr.save_checkpoint(true, am)?
+    (reused, rem.to_u32(), am)
+}
+
+/// Single-token decode step overlapping SSD PLE pread with GPU execution of layer(s) `0..ple_layer`.
+/// Falls back to single command buffer when PLE is disabled or at layer 0.
+pub fn Q4Graph.step_overlapped(mut gr: Q4Graph, token: u32) -> u32 needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let c = gr.config
+    let nl = gr.weights.layers.len()
+    if !c.has_ple || c.ple_layer == 0u32 || c.ple_layer.to_u64() >= nl {
+        let _ = gr.forward_chunked([token], 1u32, true)?
+        return gr.read_argmax()?
+    }
+    gr.check_tokens([token])?
+    let t0 = std.perf.now_ns()
+    let emb = gr.read_embed([token])?
+    let t1 = std.perf.now_ns()
+    gr.upload_h_from_emb(emb, 1u32)?
+
+    // Submit layers 0..ple_layer on GPU first so it runs while CPU reads SSD PLE rows for layer `ple_layer`.
+    let e0 = gr.g.begin()?
+    gr.enc_forward_range(e0, 1u32, 0u64, c.ple_layer.to_u64(), false)?
+    e0.submit()?
+
+    // Concurrent with GPU layer 0: fetch PLE from SSD, upload `gr.ple_emb`, and encode + submit layers `ple_layer..nl` + head.
+    let ple_ns: u64 = 0
+    let e1_opt: Option<Enc> = .None
+    let mid_res = try {
+        let tp0 = std.perf.now_ns()
+        let ple_vals = gr.fetch_ple_single([token])?
+        let tp1 = std.perf.now_ns()
+        ple_ns = tp1 - tp0
+        gr.upload_ple(ple_vals)?
+        let e1 = gr.g.begin()?
+        gr.enc_forward_range(e1, 1u32, c.ple_layer.to_u64(), nl, true)?
+        e1.submit()?
+        e1_opt = .Some(e1)
+    }
+    let sp0 = e0.wait()?
+    if mid_res is .Err(err) {
+        if e1_opt is .Some(e1) { let _ = try e1.wait() }
+        fail err
+    }
+    let .Some(e1) = e1_opt else { fail GpuError { message: "q4_graph: missing second command buffer" } }
+    let sp1 = e1.wait()?
+
+    let t_end = std.perf.now_ns()
+    let gpu_ns = (sp0.end_ns - sp0.start_ns) + (sp1.end_ns - sp1.start_ns)
+    let tot_ns = t_end - t0
+    let cpu_ns = if tot_ns > gpu_ns { tot_ns - gpu_ns } else { 0u64 }
+    gr.last_stats = Q4StepStats { gpu_ns: gpu_ns, ssd_embed_ns: t1 - t0, ssd_ple_ns: ple_ns, cpu_ns: cpu_ns, total_ns: tot_ns }
+    gr.pos += 1u32
+    gr.history_tokens.push(token)
+    gr.read_argmax()?
+}
+
+/// Single-token decode step: feeds `token` at `gr.pos`, returns GPU argmax token ID.
+/// Overlaps SSD PLE reads behind layer 0 GPU execution when PLE is after layer 0.
+pub fn Q4Graph.step(mut gr: Q4Graph, token: u32) -> u32 needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    gr.step_overlapped(token)?
+}
+
+/// Single-token decode step in a single command buffer (for A/B comparison with `step_overlapped`).
+pub fn Q4Graph.step_single_cb(mut gr: Q4Graph, token: u32) -> u32 needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let _ = gr.forward_chunked([token], 1u32, true)?
+    gr.read_argmax()?
+}
+
+/// Single-token decode step with `ignore_eos`: when argmax is an EOG token, reads logits back
+/// and selects the best non-EOG token (ties to lower ID).
+pub fn Q4Graph.step_ex(mut gr: Q4Graph, token: u32, ignore_eos: bool) -> u32 needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let am = gr.step(token)?
+    if !ignore_eos || !gr.eog.contains(am) { return am }
+    let row = gr.logits_row()?
+    let best: u32 = 0
+    let best_v = f32.from_bits(0xFF80_0000u32)
+    for t in 0u64..row.len() {
+        let id = t.to_u32()
+        if !gr.eog.contains(id) && row[t] > best_v {
+            best = id
+            best_v = row[t]
+        }
+    }
+    best
+}
+
+priv fn q4_submit_ns(e: Enc) -> u64 needs { GpuSys } fails { GpuError } {
+    e.submit()?
+    let span = e.wait()?
+    span.end_ns - span.start_ns
+}
+
+/// Runs a single decode step with per-stage command buffers to measure GPU time per kernel category,
+/// plus SSD embedding, SSD PLE, and CPU times. Advances graph state identically to `Q4Graph.step`.
+pub fn Q4Graph.profile_step(mut gr: Q4Graph, token: u32) -> (u32, Q4ProfileBreakdown) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    gr.check_tokens([token])?
+    let t0 = std.perf.now_ns()
+    let emb = gr.read_embed([token])?
+    let t1 = std.perf.now_ns()
+    let ple_vals = gr.fetch_ple_single([token])?
+    let t2 = std.perf.now_ns()
+    gr.upload_h_from_emb(emb, 1u32)?
+    if gr.config.has_ple { gr.upload_ple(ple_vals)? }
+    let t3 = std.perf.now_ns()
+
+    let pb = Q4ProfileBreakdown {
+        hc_ns: 0, gdn_mm_ns: 0, gdn_kern_ns: 0, qsa_mm_ns: 0, qsa_kern_ns: 0,
+        ple_ns: 0, moe_routed_ns: 0, moe_shared_ns: 0, head_ns: 0,
+        ssd_embed_ns: t1 - t0, ssd_ple_ns: t2 - t1, cpu_ns: t3 - t2,
+    }
+    let c = gr.config
+    let nl = gr.weights.layers.len()
+    let hc = c.hc_mult
+    let ne = c.n_embd
+    let eps = c.norm_eps
+
+    if nl > 0 && !gr.weights.layers[0].has_ple {
+        let e = gr.g.begin()?
+        gr.hybrid.enc_hc_norm(e, q4_at(gr.h, 0), gr.weights.layers[0].hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), 1u32, ne, hc, eps)?
+        pb.hc_ns += q4_submit_ns(e)?
+    }
+
+    for li in 0u64..nl {
+        let ly = gr.weights.layers[li]
+        let st_idx = gr.layer_state_idx[li]
+        let is_last = li + 1 == nl
+
+        if ly.has_ple {
+            let ep = gr.g.begin()?
+            gr.enc_ple_layer(ep, ly, 1u32)?
+            pb.ple_ns += q4_submit_ns(ep)?
+            let en = gr.g.begin()?
+            gr.hybrid.enc_hc_norm(en, q4_at(gr.h, 0), ly.hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), 1u32, ne, hc, eps)?
+            pb.hc_ns += q4_submit_ns(en)?
+        }
+
+        let eh1 = gr.g.begin()?
+        gr.enc_hc_pre(eh1, ly.hc_attn_down_inject, ly.hc_attn_down, ly.hc_attn_inject, ly.hc_attn_up, 1u32)?
+        pb.hc_ns += q4_submit_ns(eh1)?
+
+        if ly.is_recurrent {
+            let cd = gr.conv_dim
+            let vd = gr.val_dim
+            let vh = c.ssm_dt_rank
+            let qkv_at = q4_at(gr.mix_a, 0)
+            let z_at = q4_at(gr.mix_a, cd.to_u64() * 4u64)
+            let qkv_st = cd + vd
+            let z_st = cd + vd
+            let em = gr.g.begin()?
+            if ly.attn_qkv_gate.is_present() {
+                gr.mat(em, ly.attn_qkv_gate, q4_at(gr.mixed, 0), q4_at(gr.mix_a, 0), 1u32)?
+            } else {
+                gr.mat(em, ly.attn_qkv, q4_at(gr.mixed, 0), q4_at(gr.mix_a, 0), 1u32)?
+                gr.mat(em, ly.attn_gate, q4_at(gr.mixed, 0), z_at, 1u32)?
+                qkv_st = cd
+                z_st = vd
+            }
+            let beta_at = q4_at(gr.ba, 0)
+            let alpha_at = q4_at(gr.ba, vh.to_u64() * 4u64)
+            let ba_st = vh * 2u32
+            let al_st = vh * 2u32
+            if ly.ssm_beta_alpha.is_present() {
+                gr.mat(em, ly.ssm_beta_alpha, q4_at(gr.mixed, 0), q4_at(gr.ba, 0), 1u32)?
+            } else {
+                gr.mat(em, ly.ssm_beta, q4_at(gr.mixed, 0), beta_at, 1u32)?
+                gr.mat(em, ly.ssm_alpha, q4_at(gr.mixed, 0), alpha_at, 1u32)?
+                ba_st = vh
+                al_st = vh
+            }
+            pb.gdn_mm_ns += q4_submit_ns(em)?
+
+            let ek = gr.g.begin()?
+            let gs = Q4GdnShape { n_rows: 1u32, k_heads: c.ssm_group_count, v_heads: vh, head_dim: c.ssm_state_size, conv_kernel: c.ssm_conv_kernel, eps: eps }
+            let gst = Q4GdnStrides { qkv: qkv_st, z: z_st, beta: ba_st, alpha: al_st }
+            gr.hybrid.enc_gdn_strided(ek, gs, gst, qkv_at, z_at, beta_at, alpha_at,
+                gr.ssm_conv_ats[st_idx.to_u64()], ly.ssm_dt.at(gr.windows)?, ly.ssm_a.at(gr.windows)?, ly.ssm_norm.at(gr.windows)?,
+                q4_at(gr.gdn_conv_state, st_idx.to_u64() * 3u64 * cd.to_u64() * 4u64),
+                q4_at(gr.gdn_ssm_state, st_idx.to_u64() * vh.to_u64() * 128u64 * 128u64 * 4u64),
+                q4_at(gr.mix_b, 0), q4_at(gr.mix_c, 0))?
+            pb.gdn_kern_ns += q4_submit_ns(ek)?
+
+            let eo = gr.g.begin()?
+            gr.mat(eo, ly.ssm_out, q4_at(gr.mix_c, 0), q4_at(gr.block_out, 0), 1u32)?
+            pb.gdn_mm_ns += q4_submit_ns(eo)?
+        } else {
+            let .Some(ap) = gr.attn_pipes else { fail GpuError { message: "no attn pipes" } }
+            let .Some(sc) = gr.attn_scratch else { fail GpuError { message: "no attn scratch" } }
+            let kv_b = c.kv_heads.to_u64() * c.key_dim.to_u64() * 4u64
+            let ik_b = c.indexer_head_dim.to_u64() * 4u64
+            let k_at = q4_at(gr.mix_b, 0)
+            let v_at = q4_at(gr.mix_b, kv_b)
+            let ik_at = q4_at(gr.mix_b, kv_b * 2u64)
+            let iq_at = q4_at(gr.mix_b, kv_b * 2u64 + ik_b)
+            let sparse = gr.attn_caches[st_idx.to_u64()].len + 1u32 > gr.attn_cfg.budget
+
+            let em = gr.g.begin()?
+            gr.mat(em, ly.attn_q, q4_at(gr.mixed, 0), q4_at(gr.mix_a, 0), 1u32)?
+            gr.mat(em, ly.attn_k, q4_at(gr.mixed, 0), k_at, 1u32)?
+            gr.mat(em, ly.attn_v, q4_at(gr.mixed, 0), v_at, 1u32)?
+            gr.mat(em, ly.indexer_k_proj, q4_at(gr.mixed, 0), ik_at, 1u32)?
+            if sparse { gr.mat(em, ly.indexer_q_proj, q4_at(gr.mixed, 0), iq_at, 1u32)? }
+            pb.qsa_mm_ns += q4_submit_ns(em)?
+
+            let ek = gr.g.begin()?
+            let inp = Q4AttnInputs { q_full: q4_at(gr.mix_a, 0), k: k_at, v: v_at, index_q: iq_at, index_k: ik_at }
+            let aw = Q4AttnWeights { q_norm: ly.attn_q_norm.at(gr.windows)?, k_norm: ly.attn_k_norm.at(gr.windows)?, index_q_norm: ly.indexer_q_norm.at(gr.windows)?, index_k_norm: ly.indexer_k_norm.at(gr.windows)? }
+            let cache = gr.attn_caches[st_idx.to_u64()]
+            ap.enc_forward(ek, gr.attn_cfg, mut cache, sc, inp, aw, q4_at(gr.mix_c, 0), 1u32)?
+            gr.attn_caches[st_idx.to_u64()] = cache
+            pb.qsa_kern_ns += q4_submit_ns(ek)?
+
+            let eo = gr.g.begin()?
+            gr.mat(eo, ly.attn_output, q4_at(gr.mix_c, 0), q4_at(gr.block_out, 0), 1u32)?
+            pb.qsa_mm_ns += q4_submit_ns(eo)?
+        }
+
+        let eh2 = gr.g.begin()?
+        gr.hybrid.enc_hc_combine_norm(eh2, q4_at(gr.h, 0), q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), ly.hc_ffn_norm.at(gr.windows)?, q4_at(gr.xn, 0), 1u32, ne, hc, eps)?
+        eh2.barrier()?
+        gr.enc_hc_pre(eh2, ly.hc_ffn_down_inject, ly.hc_ffn_down, ly.hc_ffn_inject, ly.hc_ffn_up, 1u32)?
+        pb.hc_ns += q4_submit_ns(eh2)?
+
+        let er = gr.g.begin()?
+        let rw = ly.ffn_gate_inp.win
+        if ly.ffn_gate_exps.win == rw && ly.ffn_up_exps.win == rw && ly.ffn_down_exps.win == rw {
+            let mw = Q4MoeWeights { router: q4_to_tref(ly.ffn_gate_inp), gate: q4_to_tref(ly.ffn_gate_exps), up: q4_to_tref(ly.ffn_up_exps), down: q4_to_tref(ly.ffn_down_exps), n_experts: c.n_expert, n_used: c.n_expert_used }
+            gr.moe.enc_routed(er, gr.windows[rw.to_u64()].buf, mw, gr.moe_scratch, q4_at(gr.mixed, 0), q4_at(gr.block_out, 0), 1u32)?
+        } else {
+            gr.enc_moe_routed_cross(er, ly, q4_at(gr.mixed, 0), q4_at(gr.block_out, 0), 1u32)?
+        }
+        pb.moe_routed_ns += q4_submit_ns(er)?
+
+        let es = gr.g.begin()?
+        let sw = ly.ffn_gate_shexp.win
+        if ly.ffn_up_shexp.win == sw && ly.ffn_down_shexp.win == sw && ly.ffn_gate_inp_shexp.win == sw {
+            let sh = Q4MoeShared { gate: q4_to_tref(ly.ffn_gate_shexp), up: q4_to_tref(ly.ffn_up_shexp), down: q4_to_tref(ly.ffn_down_shexp), gate_inp: q4_to_tref(ly.ffn_gate_inp_shexp) }
+            gr.moe.enc_shared_add(es, gr.windows[sw.to_u64()].buf, sh, gr.moe_scratch, q4_at(gr.mixed, 0), q4_at(gr.block_out, 0), 1u32)?
+        } else {
+            gr.enc_moe_shared_cross(es, ly, q4_at(gr.mixed, 0), q4_at(gr.block_out, 0), 1u32)?
+        }
+        pb.moe_shared_ns += q4_submit_ns(es)?
+
+        let eh3 = gr.g.begin()?
+        if !is_last {
+            let next_ly = gr.weights.layers[li + 1]
+            if next_ly.has_ple {
+                gr.hybrid.enc_hc_combine(eh3, q4_at(gr.h, 0), q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), 1u32, ne, hc)?
+            } else {
+                gr.hybrid.enc_hc_combine_norm(eh3, q4_at(gr.h, 0), q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), next_ly.hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), 1u32, ne, hc, eps)?
+            }
+        } else {
+            gr.hybrid.enc_hc_combine_norm(eh3, q4_at(gr.h, 0), q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), gr.weights.output_hc_norm.at(gr.windows)?, q4_at(gr.xn, 0), 1u32, ne, hc, eps)?
+        }
+        pb.hc_ns += q4_submit_ns(eh3)?
+    }
+
+    let eh = gr.g.begin()?
+    gr.enc_head(eh)?
+    pb.head_ns += q4_submit_ns(eh)?
+
+    let am = gr.read_argmax()?
+    gr.pos += 1u32
+    gr.history_tokens.push(token)
+    (am, pb)
+}
+
+/// Per-category GPU profile for a small batch `tokens` (1..5 rows) using the fast `enc_*` path.
+pub fn Q4Graph.profile_batch(mut gr: Q4Graph, tokens: [u32]) -> Q4ProfileBreakdown needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let n = tokens.len().to_u32()
+    gr.check_tokens(tokens)?
+    let t0 = std.perf.now_ns()
+    let emb = gr.read_embed(tokens)?
+    let t1 = std.perf.now_ns()
+    let ple_vals = gr.fetch_ple_single(tokens)?
+    let t2 = std.perf.now_ns()
+    gr.upload_h_from_emb(emb, n)?
+    if gr.config.has_ple { gr.upload_ple(ple_vals)? }
+    let t3 = std.perf.now_ns()
+
+    let pb = Q4ProfileBreakdown {
+        hc_ns: 0, gdn_mm_ns: 0, gdn_kern_ns: 0, qsa_mm_ns: 0, qsa_kern_ns: 0,
+        ple_ns: 0, moe_routed_ns: 0, moe_shared_ns: 0, head_ns: 0,
+        ssd_embed_ns: t1 - t0, ssd_ple_ns: t2 - t1, cpu_ns: t3 - t2,
+    }
+    let c = gr.config
+    let nl = gr.weights.layers.len()
+    let hc = c.hc_mult
+    let ne = c.n_embd
+    let eps = c.norm_eps
+
+    if nl > 0 && !gr.weights.layers[0].has_ple {
+        let e = gr.g.begin()?
+        gr.hybrid.enc_hc_norm(e, q4_at(gr.h, 0), gr.weights.layers[0].hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), n, ne, hc, eps)?
+        pb.hc_ns += q4_submit_ns(e)?
+    }
+    for li in 0u64..nl {
+        let ly = gr.weights.layers[li]
+        let st_idx = gr.layer_state_idx[li]
+        let is_last = li + 1 == nl
+        if ly.has_ple {
+            let ep = gr.g.begin()?
+            gr.enc_ple_layer(ep, ly, n)?
+            pb.ple_ns += q4_submit_ns(ep)?
+            let en = gr.g.begin()?
+            gr.hybrid.enc_hc_norm(en, q4_at(gr.h, 0), ly.hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), n, ne, hc, eps)?
+            pb.hc_ns += q4_submit_ns(en)?
+        }
+        let eh1 = gr.g.begin()?
+        gr.enc_hc_pre(eh1, ly.hc_attn_down_inject, ly.hc_attn_down, ly.hc_attn_inject, ly.hc_attn_up, n)?
+        pb.hc_ns += q4_submit_ns(eh1)?
+
+        if ly.is_recurrent {
+            let cd = gr.conv_dim
+            let vd = gr.val_dim
+            let vh = c.ssm_dt_rank
+            let em = gr.g.begin()?
+            gr.mat(em, ly.attn_qkv_gate, q4_at(gr.mixed, 0), q4_at(gr.mix_a, 0), n)?
+            gr.mat(em, ly.ssm_beta_alpha, q4_at(gr.mixed, 0), q4_at(gr.ba, 0), n)?
+            pb.gdn_mm_ns += q4_submit_ns(em)?
+            let ek = gr.g.begin()?
+            let gs = Q4GdnShape { n_rows: n, k_heads: c.ssm_group_count, v_heads: vh, head_dim: c.ssm_state_size, conv_kernel: c.ssm_conv_kernel, eps: eps }
+            let gst = Q4GdnStrides { qkv: cd + vd, z: cd + vd, beta: vh * 2u32, alpha: vh * 2u32 }
+            gr.hybrid.enc_gdn_strided(ek, gs, gst, q4_at(gr.mix_a, 0), q4_at(gr.mix_a, cd.to_u64() * 4u64), q4_at(gr.ba, 0), q4_at(gr.ba, vh.to_u64() * 4u64),
+                gr.ssm_conv_ats[st_idx.to_u64()], ly.ssm_dt.at(gr.windows)?, ly.ssm_a.at(gr.windows)?, ly.ssm_norm.at(gr.windows)?,
+                q4_at(gr.gdn_conv_state, st_idx.to_u64() * 3u64 * cd.to_u64() * 4u64),
+                q4_at(gr.gdn_ssm_state, st_idx.to_u64() * vh.to_u64() * 128u64 * 128u64 * 4u64),
+                q4_at(gr.mix_b, 0), q4_at(gr.mix_c, 0))?
+            pb.gdn_kern_ns += q4_submit_ns(ek)?
+            let eo = gr.g.begin()?
+            gr.mat(eo, ly.ssm_out, q4_at(gr.mix_c, 0), q4_at(gr.block_out, 0), n)?
+            pb.gdn_mm_ns += q4_submit_ns(eo)?
+        } else {
+            let .Some(ap) = gr.attn_pipes else { fail GpuError { message: "no attn pipes" } }
+            let .Some(sc) = gr.attn_scratch else { fail GpuError { message: "no attn scratch" } }
+            let kv_b = n.to_u64() * c.kv_heads.to_u64() * c.key_dim.to_u64() * 4u64
+            let ik_b = n.to_u64() * c.indexer_head_dim.to_u64() * 4u64
+            let k_at = q4_at(gr.mix_b, 0)
+            let v_at = q4_at(gr.mix_b, kv_b)
+            let ik_at = q4_at(gr.mix_b, kv_b * 2u64)
+            let iq_at = q4_at(gr.mix_b, kv_b * 2u64 + ik_b)
+            let sparse = gr.attn_caches[st_idx.to_u64()].len + n > gr.attn_cfg.budget
+            let em = gr.g.begin()?
+            gr.mat(em, ly.attn_q, q4_at(gr.mixed, 0), q4_at(gr.mix_a, 0), n)?
+            gr.mat(em, ly.attn_k, q4_at(gr.mixed, 0), k_at, n)?
+            gr.mat(em, ly.attn_v, q4_at(gr.mixed, 0), v_at, n)?
+            gr.mat(em, ly.indexer_k_proj, q4_at(gr.mixed, 0), ik_at, n)?
+            if sparse { gr.mat(em, ly.indexer_q_proj, q4_at(gr.mixed, 0), iq_at, n)? }
+            pb.qsa_mm_ns += q4_submit_ns(em)?
+            let ek = gr.g.begin()?
+            let inp = Q4AttnInputs { q_full: q4_at(gr.mix_a, 0), k: k_at, v: v_at, index_q: iq_at, index_k: ik_at }
+            let aw = Q4AttnWeights { q_norm: ly.attn_q_norm.at(gr.windows)?, k_norm: ly.attn_k_norm.at(gr.windows)?, index_q_norm: ly.indexer_q_norm.at(gr.windows)?, index_k_norm: ly.indexer_k_norm.at(gr.windows)? }
+            let cache = gr.attn_caches[st_idx.to_u64()]
+            ap.enc_forward(ek, gr.attn_cfg, mut cache, sc, inp, aw, q4_at(gr.mix_c, 0), n)?
+            gr.attn_caches[st_idx.to_u64()] = cache
+            pb.qsa_kern_ns += q4_submit_ns(ek)?
+            let r_out = if is_last { 1u32 } else { n }
+            let last_idx = if is_last { (n - 1u32).to_u64() } else { 0u64 }
+            let eo = gr.g.begin()?
+            gr.mat(eo, ly.attn_output, q4_at(gr.mix_c, last_idx * c.heads.to_u64() * c.val_dim.to_u64() * 4u64), q4_at(gr.block_out, 0), r_out)?
+            pb.qsa_mm_ns += q4_submit_ns(eo)?
+        }
+
+        let r_out = if is_last { 1u32 } else { n }
+        let last_idx = if is_last { (n - 1u32).to_u64() } else { 0u64 }
+        let h_cur = q4_at(gr.h, last_idx * hc.to_u64() * ne.to_u64() * 4u64)
+        let inj_cur = q4_at(gr.hc_inject, last_idx * hc.to_u64() * 4u64)
+        let eh2 = gr.g.begin()?
+        gr.hybrid.enc_hc_combine_norm(eh2, h_cur, q4_at(gr.block_out, 0), inj_cur, ly.hc_ffn_norm.at(gr.windows)?, q4_at(gr.xn, 0), r_out, ne, hc, eps)?
+        eh2.barrier()?
+        gr.enc_hc_pre(eh2, ly.hc_ffn_down_inject, ly.hc_ffn_down, ly.hc_ffn_inject, ly.hc_ffn_up, r_out)?
+        pb.hc_ns += q4_submit_ns(eh2)?
+
+        let emoe = gr.g.begin()?
+        if !is_last {
+            let next_ly = gr.weights.layers[li + 1]
+            if next_ly.has_ple {
+                gr.enc_moe_layer(emoe, ly, r_out, false, h_cur, h_cur)?
+                gr.hybrid.enc_hc_combine(emoe, h_cur, q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), r_out, ne, hc)?
+            } else if r_out <= 5u32 {
+                gr.enc_moe_layer(emoe, ly, r_out, true, h_cur, next_ly.hc_attn_norm.at(gr.windows)?)?
+            } else {
+                gr.enc_moe_layer(emoe, ly, r_out, false, h_cur, h_cur)?
+                gr.hybrid.enc_hc_combine_norm(emoe, h_cur, q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), next_ly.hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), r_out, ne, hc, eps)?
+            }
+        } else {
+            gr.enc_moe_layer(emoe, ly, 1u32, true, h_cur, gr.weights.output_hc_norm.at(gr.windows)?)?
+        }
+        pb.moe_routed_ns += q4_submit_ns(emoe)?
+    }
+    let eh = gr.g.begin()?
+    gr.enc_head(eh)?
+    pb.head_ns += q4_submit_ns(eh)?
+    gr.pos += n
+    for t in tokens { gr.history_tokens.push(t) }
+    pb
+}
+
+// ============================================================================
+// Speculative verification (B = 1..5), exact ping-pong/replay rollback,
+// and MTP prompt prefill + drafting.
+// ============================================================================
+
+/// Out-of-place PLE injection for verify batch: reads `gr.ple_conv_state`, writes `gr.draft_ple_conv`,
+/// and saves `norm_gated` [n, hc * n_embd] to `gr.draft_ple_ng` for exact rollback shift.
+priv fn Q4Graph.enc_ple_layer_verify(gr: Q4Graph, e: Enc, ly: Q4Layer, n: u32) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    gr.mat(e, ly.ple_key, q4_at(gr.ple_emb, 0), q4_at(gr.mix_a, 0), n)?
+    gr.mat(e, ly.ple_value, q4_at(gr.ple_emb, 0), q4_at(gr.mix_c, 0), n)?
+    e.barrier()?
+    let s = Q4PleShape {
+        n_rows: n,
+        n_embd: c.n_embd,
+        hc: c.hc_mult,
+        kernel_size: c.ple_conv_kernel,
+        dilation: c.ple_ngram_size,
+        eps: c.norm_eps,
+    }
+    gr.hybrid.enc_ple_gate_norm(
+        e, s,
+        q4_at(gr.h, 0),
+        q4_at(gr.mix_a, 0),
+        q4_at(gr.mix_c, 0),
+        ly.ple_norm_key.at(gr.windows)?,
+        ly.ple_norm_query.at(gr.windows)?,
+        ly.ple_norm_conv.at(gr.windows)?,
+        q4_at(gr.mix_b, 0),
+    )?
+    e.barrier()?
+
+    let gate_off = s.gate_offset()
+    let hcd4 = (c.hc_mult.to_u64() * (c.n_embd / 4u32).to_u64()).to_u32()
+    e.pipe(gr.ple_conv_add_io_pipe)?
+    e.buf(0, gr.h, 0)?
+    e.buf(1, gr.mix_c, 0)?
+    e.buf(2, gr.mix_b, 0)?
+    e.buf(3, gr.mix_b, gate_off)?
+    e.buf(4, gr.ple_conv_at.buf, gr.ple_conv_at.off)?
+    e.buf(5, gr.ple_conv_state, 0)?
+    e.buf(6, gr.draft_ple_conv, 0)?
+    e.buf(7, gr.draft_ple_ng, 0)?
+    e.params(8, [n, c.n_embd, c.hc_mult, c.ple_conv_kernel, c.ple_ngram_size, c.norm_eps.to_bits()])?
+    e.dispatch([(hcd4 + 63u32) / 64u32, 1u32, 1u32], [64u32, 1u32, 1u32])?
+    e.barrier()?
+}
+
+/// Out-of-place GDN mixer for verify batch (`n <= 5`): reads `gr.gdn_conv_state`/`gr.gdn_ssm_state`
+/// untouched, writes updated states to `gr.draft_gdn_conv`/`gr.draft_gdn_ssm`, and saves raw `qkv` + `ba`
+/// into `gr.draft_gdn_qkv`/`gr.draft_gdn_ba` for exact replay rollback on partial acceptance.
+priv fn Q4Graph.enc_gdn_mixer_verify(gr: Q4Graph, e: Enc, ly: Q4Layer, gi: u32, n: u32) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let cd = gr.conv_dim
+    let vd = gr.val_dim
+    let vh = c.ssm_dt_rank
+    let qkv_at = q4_at(gr.mix_a, 0)
+    let z_at = q4_at(gr.mix_a, cd.to_u64() * 4u64)
+    let qkv_st = cd + vd
+    let z_st = cd + vd
+    if ly.attn_qkv_gate.is_present() {
+        gr.mat(e, ly.attn_qkv_gate, q4_at(gr.mixed, 0), q4_at(gr.mix_a, 0), n)?
+    } else {
+        let z_off = n.to_u64() * cd.to_u64() * 4u64
+        gr.mat(e, ly.attn_qkv, q4_at(gr.mixed, 0), q4_at(gr.mix_a, 0), n)?
+        gr.mat(e, ly.attn_gate, q4_at(gr.mixed, 0), q4_at(gr.mix_a, z_off), n)?
+        z_at = q4_at(gr.mix_a, z_off)
+        qkv_st = cd
+        z_st = vd
+    }
+
+    let ba_base = gi.to_u64() * 5u64 * 2u64 * vh.to_u64() * 4u64
+    let beta_at = q4_at(gr.draft_gdn_ba, ba_base)
+    let alpha_at = q4_at(gr.draft_gdn_ba, ba_base + vh.to_u64() * 4u64)
+    let ba_st = vh * 2u32
+    let al_st = vh * 2u32
+    if ly.ssm_beta_alpha.is_present() {
+        gr.mat(e, ly.ssm_beta_alpha, q4_at(gr.mixed, 0), beta_at, n)?
+    } else {
+        alpha_at = q4_at(gr.draft_gdn_ba, ba_base + 5u64 * vh.to_u64() * 4u64)
+        gr.mat(e, ly.ssm_beta, q4_at(gr.mixed, 0), beta_at, n)?
+        gr.mat(e, ly.ssm_alpha, q4_at(gr.mixed, 0), alpha_at, n)?
+        ba_st = vh
+        al_st = vh
+    }
+    e.barrier()?
+
+    let conv_off = gi.to_u64() * 3u64 * cd.to_u64() * 4u64
+    let ssm_off = gi.to_u64() * vh.to_u64() * 128u64 * 128u64 * 4u64
+    let qkv_sav_off = gi.to_u64() * 5u64 * cd.to_u64() * 4u64
+    let conv_w = gr.ssm_conv_ats[gi.to_u64()]
+    let dt_at = ly.ssm_dt.at(gr.windows)?
+    let a_at = ly.ssm_a.at(gr.windows)?
+    let norm_at = ly.ssm_norm.at(gr.windows)?
+
+    let io_params = [n, c.ssm_group_count, vh, c.ssm_state_size, cd, c.ssm_conv_kernel,
+                     qkv_st, z_st, ba_st, al_st, c.norm_eps.to_bits(), 1u32]
+
+    e.pipe(gr.gdn_prep_io_pipe)?
+    e.buf(0, qkv_at.buf, qkv_at.off)?
+    e.buf(1, conv_w.buf, conv_w.off)?
+    e.buf(2, gr.gdn_conv_state, conv_off)?
+    e.buf(3, gr.draft_gdn_conv, conv_off)?
+    e.buf(4, gr.mix_b, 0)?
+    e.buf(5, gr.draft_gdn_qkv, qkv_sav_off)?
+    e.params(6, io_params)?
+    e.dispatch([2u32 * c.ssm_group_count + vh, 1u32, 1u32], [32u32, 1u32, 1u32])?
+    e.barrier()?
+
+    e.pipe(gr.gdn_recur_io_pipe)?
+    e.buf(0, gr.mix_b, 0)?
+    e.buf(1, beta_at.buf, beta_at.off)?
+    e.buf(2, alpha_at.buf, alpha_at.off)?
+    e.buf(3, dt_at.buf, dt_at.off)?
+    e.buf(4, a_at.buf, a_at.off)?
+    e.buf(5, gr.gdn_ssm_state, ssm_off)?
+    e.buf(6, gr.draft_gdn_ssm, ssm_off)?
+    e.buf(7, gr.mix_c, 0)?
+    e.params(8, io_params)?
+    e.dispatch([8u32, vh, 1u32], [32u32, 4u32, 1u32])?
+    e.barrier()?
+
+    let gs = Q4GdnShape {
+        n_rows: n,
+        k_heads: c.ssm_group_count,
+        v_heads: vh,
+        head_dim: c.ssm_state_size,
+        conv_kernel: c.ssm_conv_kernel,
+        eps: c.norm_eps,
+    }
+    let gst = Q4GdnStrides { qkv: qkv_st, z: z_st, beta: ba_st, alpha: al_st }
+    gr.hybrid.enc_gdn_norm_gate(e, gs, gst, q4_at(gr.mix_c, 0), norm_at, z_at)?
+    e.barrier()?
+}
+
+/// Encodes trunk layers `from..to` (plus multi-row head when `to == nl`) for a speculative verify batch `n` (`1..5`).
+/// Keeps all `n` rows through layer `nl - 1` so `gr.h[0..n]` holds exact `h_nextn[0..n]` and
+/// `gr.logits[0..n]` / `gr.argmax_buf[0..n]` hold logits and argmax for every row.
+priv fn Q4Graph.enc_forward_verify_range(mut gr: Q4Graph, e: Enc, n: u32, from: u64, to: u64) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let nl = gr.weights.layers.len()
+    let hc = c.hc_mult
+    let ne = c.n_embd
+    let eps = c.norm_eps
+    if from >= to || nl == 0 { return }
+
+    if from == 0u64 && !gr.weights.layers[0].has_ple {
+        gr.hybrid.enc_hc_norm(e, q4_at(gr.h, 0), gr.weights.layers[0].hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), n, ne, hc, eps)?
+        e.barrier()?
+    }
+
+    for li in from..to {
+        let ly = gr.weights.layers[li]
+        let st_idx = gr.layer_state_idx[li]
+        let is_last = li + 1 == nl
+
+        if ly.has_ple {
+            gr.enc_ple_layer_verify(e, ly, n)?
+            gr.hybrid.enc_hc_norm(e, q4_at(gr.h, 0), ly.hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), n, ne, hc, eps)?
+            e.barrier()?
+        }
+
+        gr.enc_hc_pre(e, ly.hc_attn_down_inject, ly.hc_attn_down, ly.hc_attn_inject, ly.hc_attn_up, n)?
+
+        if ly.is_recurrent {
+            gr.enc_gdn_mixer_verify(e, ly, st_idx, n)?
+            gr.mat(e, ly.ssm_out, q4_at(gr.mix_c, 0), q4_at(gr.block_out, 0), n)?
+        } else {
+            gr.enc_qsa_mixer(e, ly, st_idx, n)?
+            gr.mat(e, ly.attn_output, q4_at(gr.mix_c, 0), q4_at(gr.block_out, 0), n)?
+        }
+        e.barrier()?
+
+        gr.hybrid.enc_hc_combine_norm(e, q4_at(gr.h, 0), q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), ly.hc_ffn_norm.at(gr.windows)?, q4_at(gr.xn, 0), n, ne, hc, eps)?
+        e.barrier()?
+
+        gr.enc_hc_pre(e, ly.hc_ffn_down_inject, ly.hc_ffn_down, ly.hc_ffn_inject, ly.hc_ffn_up, n)?
+
+        if !is_last {
+            let next_ly = gr.weights.layers[li + 1]
+            if next_ly.has_ple {
+                gr.enc_moe_layer(e, ly, n, false, q4_at(gr.h, 0), q4_at(gr.h, 0))?
+                gr.hybrid.enc_hc_combine(e, q4_at(gr.h, 0), q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), n, ne, hc)?
+                e.barrier()?
+            } else {
+                gr.enc_moe_layer(e, ly, n, true, q4_at(gr.h, 0), next_ly.hc_attn_norm.at(gr.windows)?)?
+            }
+        } else {
+            gr.enc_moe_layer(e, ly, n, true, q4_at(gr.h, 0), gr.weights.output_hc_norm.at(gr.windows)?)?
+        }
+    }
+
+    if to == nl {
+        gr.enc_head_n(e, n, gr.weights.output_hc_down, gr.weights.output_hc_up, true)?
+    }
+}
+
+/// Encodes exact replay rollback for `keep` rows (`1..4`): updates `draft_ple_conv`, `draft_gdn_conv`,
+/// and `draft_gdn_ssm` from untouched pre-batch `ple_conv_state`/`gdn_conv_state`/`gdn_ssm_state`
+/// using the saved verify inputs (`draft_ple_ng`, `draft_gdn_qkv`, `draft_gdn_ba`).
+priv fn Q4Graph.enc_rollback_replay(gr: Q4Graph, e: Enc, keep: u32) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    if c.has_ple {
+        let hcd4 = (c.hc_mult.to_u64() * (c.n_embd / 4u32).to_u64()).to_u32()
+        e.pipe(gr.ple_conv_shift_pipe)?
+        e.buf(0, gr.ple_conv_state, 0)?
+        e.buf(1, gr.draft_ple_ng, 0)?
+        e.buf(2, gr.draft_ple_conv, 0)?
+        e.params(3, [keep, c.n_embd, c.hc_mult, c.ple_conv_kernel, c.ple_ngram_size, c.norm_eps.to_bits()])?
+        e.dispatch([(hcd4 + 63u32) / 64u32, 1u32, 1u32], [64u32, 1u32, 1u32])?
+    }
+    if gr.n_gdn == 0u32 { return }
+
+    let cd = gr.conv_dim
+    let vh = c.ssm_dt_rank
+    let per_layer_proc_bytes = keep.to_u64() * cd.to_u64() * 4u64
+    let batch_all = gr.n_gdn.to_u64() * per_layer_proc_bytes <= gr.mix_b_bytes
+
+    if batch_all {
+        // Dispatch all GDN prep_io kernels in parallel -> 1 barrier -> all GDN recur_io (replay) in parallel.
+        for li in 0u64..gr.weights.layers.len() {
+            let ly = gr.weights.layers[li]
+            if !ly.is_recurrent { continue }
+            let gi = gr.layer_state_idx[li]
+            let conv_off = gi.to_u64() * 3u64 * cd.to_u64() * 4u64
+            let qkv_sav_off = gi.to_u64() * 5u64 * cd.to_u64() * 4u64
+            let proc_off = gi.to_u64() * per_layer_proc_bytes
+            let conv_w = gr.ssm_conv_ats[gi.to_u64()]
+            let ba_st = if ly.ssm_beta_alpha.is_present() { vh * 2u32 } else { vh }
+            let io_params = [keep, c.ssm_group_count, vh, c.ssm_state_size, cd, c.ssm_conv_kernel,
+                             cd, cd, ba_st, ba_st, c.norm_eps.to_bits(), 0u32]
+            e.pipe(gr.gdn_prep_io_pipe)?
+            e.buf(0, gr.draft_gdn_qkv, qkv_sav_off)?
+            e.buf(1, conv_w.buf, conv_w.off)?
+            e.buf(2, gr.gdn_conv_state, conv_off)?
+            e.buf(3, gr.draft_gdn_conv, conv_off)?
+            e.buf(4, gr.mix_b, proc_off)?
+            e.buf(5, gr.draft_gdn_qkv, qkv_sav_off)?
+            e.params(6, io_params)?
+            e.dispatch([2u32 * c.ssm_group_count + vh, 1u32, 1u32], [32u32, 1u32, 1u32])?
+        }
+        e.barrier()?
+        for li in 0u64..gr.weights.layers.len() {
+            let ly = gr.weights.layers[li]
+            if !ly.is_recurrent { continue }
+            let gi = gr.layer_state_idx[li]
+            let ssm_off = gi.to_u64() * vh.to_u64() * 128u64 * 128u64 * 4u64
+            let proc_off = gi.to_u64() * per_layer_proc_bytes
+            let ba_base = gi.to_u64() * 5u64 * 2u64 * vh.to_u64() * 4u64
+            let fused_ba = ly.ssm_beta_alpha.is_present()
+            let alpha_off = ba_base + (if fused_ba { vh.to_u64() * 4u64 } else { 5u64 * vh.to_u64() * 4u64 })
+            let ba_st = if fused_ba { vh * 2u32 } else { vh }
+            let dt_at = ly.ssm_dt.at(gr.windows)?
+            let a_at = ly.ssm_a.at(gr.windows)?
+            let io_params = [keep, c.ssm_group_count, vh, c.ssm_state_size, cd, c.ssm_conv_kernel,
+                             cd, cd, ba_st, ba_st, c.norm_eps.to_bits(), 0u32]
+            e.pipe(gr.gdn_recur_io_pipe)?
+            e.buf(0, gr.mix_b, proc_off)?
+            e.buf(1, gr.draft_gdn_ba, ba_base)?
+            e.buf(2, gr.draft_gdn_ba, alpha_off)?
+            e.buf(3, dt_at.buf, dt_at.off)?
+            e.buf(4, a_at.buf, a_at.off)?
+            e.buf(5, gr.gdn_ssm_state, ssm_off)?
+            e.buf(6, gr.draft_gdn_ssm, ssm_off)?
+            e.buf(7, gr.mix_c, 0)?
+            e.params(8, io_params)?
+            e.dispatch([8u32, vh, 1u32], [32u32, 4u32, 1u32])?
+        }
+    } else {
+        for li in 0u64..gr.weights.layers.len() {
+            let ly = gr.weights.layers[li]
+            if !ly.is_recurrent { continue }
+            let gi = gr.layer_state_idx[li]
+            let conv_off = gi.to_u64() * 3u64 * cd.to_u64() * 4u64
+            let ssm_off = gi.to_u64() * vh.to_u64() * 128u64 * 128u64 * 4u64
+            let qkv_sav_off = gi.to_u64() * 5u64 * cd.to_u64() * 4u64
+            let ba_base = gi.to_u64() * 5u64 * 2u64 * vh.to_u64() * 4u64
+            let fused_ba = ly.ssm_beta_alpha.is_present()
+            let alpha_off = ba_base + (if fused_ba { vh.to_u64() * 4u64 } else { 5u64 * vh.to_u64() * 4u64 })
+            let ba_st = if fused_ba { vh * 2u32 } else { vh }
+            let conv_w = gr.ssm_conv_ats[gi.to_u64()]
+            let dt_at = ly.ssm_dt.at(gr.windows)?
+            let a_at = ly.ssm_a.at(gr.windows)?
+            let io_params = [keep, c.ssm_group_count, vh, c.ssm_state_size, cd, c.ssm_conv_kernel,
+                             cd, cd, ba_st, ba_st, c.norm_eps.to_bits(), 0u32]
+            e.pipe(gr.gdn_prep_io_pipe)?
+            e.buf(0, gr.draft_gdn_qkv, qkv_sav_off)?
+            e.buf(1, conv_w.buf, conv_w.off)?
+            e.buf(2, gr.gdn_conv_state, conv_off)?
+            e.buf(3, gr.draft_gdn_conv, conv_off)?
+            e.buf(4, gr.mix_b, 0)?
+            e.buf(5, gr.draft_gdn_qkv, qkv_sav_off)?
+            e.params(6, io_params)?
+            e.dispatch([2u32 * c.ssm_group_count + vh, 1u32, 1u32], [32u32, 1u32, 1u32])?
+            e.barrier()?
+            e.pipe(gr.gdn_recur_io_pipe)?
+            e.buf(0, gr.mix_b, 0)?
+            e.buf(1, gr.draft_gdn_ba, ba_base)?
+            e.buf(2, gr.draft_gdn_ba, alpha_off)?
+            e.buf(3, dt_at.buf, dt_at.off)?
+            e.buf(4, a_at.buf, a_at.off)?
+            e.buf(5, gr.gdn_ssm_state, ssm_off)?
+            e.buf(6, gr.draft_gdn_ssm, ssm_off)?
+            e.buf(7, gr.mix_c, 0)?
+            e.params(8, io_params)?
+            e.dispatch([8u32, vh, 1u32], [32u32, 4u32, 1u32])?
+            e.barrier()?
+        }
+    }
+}
+
+priv fn Q4Graph.swap_draft_states(mut gr: Q4Graph) {
+    let tc = gr.gdn_conv_state
+    gr.gdn_conv_state = gr.draft_gdn_conv
+    gr.draft_gdn_conv = tc
+    let ts = gr.gdn_ssm_state
+    gr.gdn_ssm_state = gr.draft_gdn_ssm
+    gr.draft_gdn_ssm = ts
+    let tp = gr.ple_conv_state
+    gr.ple_conv_state = gr.draft_ple_conv
+    gr.draft_ple_conv = tp
+}
+
+pub fn Q4Graph.is_eog(gr: Q4Graph, id: u32) -> bool {
+    gr.eog.contains(id)
+}
+
+/// Reads logits row `row_idx` (`0..5`) and returns the best non-EOG token ID (ties to lower ID).
+pub fn Q4Graph.best_non_eog_at(gr: Q4Graph, row_idx: u64) -> u32 needs { GpuSys } fails { GpuError } {
+    let nv = gr.config.n_vocab.to_u64()
+    let raw: Vec<u8> = Vec.filled(nv * 4u64, 0u8)
+    gr.logits.read(row_idx * nv * 4u64, mut raw)?
+    let best: u32 = 0
+    let best_v = f32.from_bits(0xFF80_0000u32)
+    for t in 0u64..nv {
+        let id = t.to_u32()
+        let v = f32.from_bits(std.bytes.load_u32_le(raw, t * 4u64))
+        if !gr.eog.contains(id) && v > best_v {
+            best = id
+            best_v = v
+        }
+    }
+    best
+}
+
+/// Flushes any buffered `(H, tok)` pairs in `gr.pending_mtp_toks` into `gr.mtp_cache` (no logits).
+pub fn Q4Graph.mtp_flush_pending(mut gr: Q4Graph) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if !gr.has_mtp || !gr.mtp_ready || gr.pending_mtp_toks.is_empty() { return }
+    let m = gr.pending_mtp_toks.len().to_u32()
+    let emb = gr.read_embed(gr.pending_mtp_toks)?
+    gr.upload_f32_to(gr.mtp_tok_emb, 0, emb)?
+    let e = gr.g.begin()?
+    gr.enc_mtp_forward(e, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_in, 0), m, false, false)?
+    e.submit()?
+    let sp = e.wait()?
+    gr.last_mtp_ns += sp.end_ns - sp.start_ns
+    gr.pending_mtp_toks.clear()
+}
+
+/// Verifies a batch `tokens = [cur_tok, draft_1, ..., draft_k]` (`1 <= B <= 5`) in one forward pass,
+/// accepts the longest greedy-matching prefix `a in 0..k` (stopping immediately on EOG if `!ignore_eos`),
+/// emits `a + 1` confirmed tokens (`pred[0..=a]`), rolls back ALL trunk states (GDN conv/ssm, PLE conv/hist,
+/// QSA caches) + MTP cache to exact position `pos0 + a + 1`, and queues `H[pos0..=pos0+a]` for MTP.
+pub fn Q4Graph.forward_verify(mut gr: Q4Graph, tokens: [u32], ignore_eos: bool) -> Q4VerifyResult needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let b = tokens.len().to_u32()
+    if b == 0u32 || b > 5u32 {
+        fail GpuError { message: "q4_graph: forward_verify batch size $b must be in 1..5" }
+    }
+    gr.check_tokens(tokens)?
+    let pos0 = gr.pos
+    let ple_hist_before = gr.ple_hist.clone()
+
+    let t0 = std.perf.now_ns()
+    let emb = gr.read_embed(tokens)?
+    let t1 = std.perf.now_ns()
+    gr.upload_h_from_emb(emb, b)?
+
+    let nl = gr.weights.layers.len()
+    let ple_ns: u64 = 0u64
+    let verify_gpu_ns: u64 = 0u64
+    if gr.config.has_ple && gr.config.ple_layer > 0u32 && gr.config.ple_layer.to_u64() < nl {
+        // Overlap SSD PLE pread for all `b` tokens behind GPU execution of layers `0..ple_layer`.
+        let ple_l = gr.config.ple_layer.to_u64()
+        let e0 = gr.g.begin()?
+        gr.enc_forward_verify_range(e0, b, 0u64, ple_l)?
+        e0.submit()?
+
+        let e1_opt: Option<Enc> = .None
+        let mid_res = try {
+            let tp0 = std.perf.now_ns()
+            let ple_vals = gr.fetch_ple_single(tokens)?
+            let tp1 = std.perf.now_ns()
+            ple_ns = tp1 - tp0
+            gr.upload_ple(ple_vals)?
+            let e1 = gr.g.begin()?
+            gr.enc_forward_verify_range(e1, b, ple_l, nl)?
+            e1.submit()?
+            e1_opt = .Some(e1)
+        }
+        let sp0 = e0.wait()?
+        if mid_res is .Err(err) {
+            if e1_opt is .Some(e1) { let _ = try e1.wait() }
+            fail err
+        }
+        let .Some(e1) = e1_opt else { fail GpuError { message: "q4_graph: missing second verify command buffer" } }
+        let sp1 = e1.wait()?
+        verify_gpu_ns = (sp0.end_ns - sp0.start_ns) + (sp1.end_ns - sp1.start_ns)
+    } else {
+        let tp0 = std.perf.now_ns()
+        let ple_vals = gr.fetch_ple_single(tokens)?
+        let tp1 = std.perf.now_ns()
+        ple_ns = tp1 - tp0
+        if gr.config.has_ple { gr.upload_ple(ple_vals)? }
+        let e = gr.g.begin()?
+        gr.enc_forward_verify_range(e, b, 0u64, nl)?
+        e.submit()?
+        let sp = e.wait()?
+        verify_gpu_ns = sp.end_ns - sp.start_ns
+    }
+
+    let (pred_ids, _) = gr.read_argmax_prob(b)?
+    if ignore_eos {
+        for r in 0u64..b.to_u64() {
+            if gr.eog.contains(pred_ids[r]) {
+                pred_ids[r] = gr.best_non_eog_at(r)?
+            }
+        }
+    }
+
+    // Longest greedy-matching prefix `a in 0..k`, stopping immediately if an EOG token is emitted.
+    let k = b - 1u32
+    let a: u32 = 0u32
+    let hit_eos = false
+    while a < k {
+        if !ignore_eos && gr.eog.contains(pred_ids[a.to_u64()]) {
+            hit_eos = true
+            break
+        }
+        if pred_ids[a.to_u64()] != tokens[(a + 1u32).to_u64()] {
+            break
+        }
+        a += 1u32
+    }
+    if !hit_eos && !ignore_eos && gr.eog.contains(pred_ids[a.to_u64()]) {
+        hit_eos = true
+    }
+
+    let keep = a + 1u32
+    let rollback_gpu_ns: u64 = 0u64
+    if keep == b {
+        // Full acceptance: zero-copy ping-pong pointer swap (0.000 ms).
+        gr.swap_draft_states()
+    } else {
+        // Partial/zero acceptance: truncate QSA caches, restore PLE history, replay `keep` rows of GDN+PLE.
+        let new_len = pos0 + keep
+        for i in 0u64..gr.attn_caches.len() {
+            gr.attn_caches[i].truncate(new_len)?
+        }
+        if gr.config.has_ple {
+            let h = ple_hist_before
+            let np = h.len()
+            if np > 0 {
+                for i in 0u64..keep.to_u64() {
+                    for j in 0u64..(np - 1) { h[j] = h[j + 1] }
+                    h[np - 1] = tokens[i]
+                }
+            }
+            gr.ple_hist = h
+        }
+        let er = gr.g.begin()?
+        gr.enc_rollback_replay(er, keep)?
+        er.submit()?
+        let spr = er.wait()?
+        rollback_gpu_ns = spr.end_ns - spr.start_ns
+        gr.swap_draft_states()
+    }
+
+    gr.pos = pos0 + keep
+    for i in 0u64..keep.to_u64() {
+        gr.history_tokens.push(tokens[i])
+    }
+
+    let out_toks: Vec<u32> = Vec.with_capacity<u32>(keep.to_u64())
+    for i in 0u64..keep.to_u64() {
+        out_toks.push(pred_ids[i])
+    }
+
+    // Keep MTP cache & pending queue exact: truncate chained drafts past `pos0`, queue `H[pos0..pos0+keep]`.
+    if gr.has_mtp && gr.mtp_ready {
+        if gr.mtp_cache is .Some(mc) {
+            let mut_mc = mc
+            if mut_mc.len > pos0 {
+                mut_mc.truncate(pos0)?
+            }
+            gr.mtp_cache = .Some(mut_mc)
+        }
+        if gr.pending_mtp_toks.len() + keep.to_u64() > gr.mtp_chunk.to_u64() {
+            gr.mtp_flush_pending()?
+        }
+        let row_bytes = gr.config.hc_mult.to_u64() * gr.config.n_embd.to_u64() * 4u64
+        let dst_off = gr.pending_mtp_toks.len() * row_bytes
+        gr.mtp_h_in.copy_from(dst_off, gr.h, 0, keep.to_u64() * row_bytes)?
+        for i in 0u64..keep.to_u64() {
+            gr.pending_mtp_toks.push(out_toks[i])
+        }
+    }
+
+    let t_end = std.perf.now_ns()
+    let tot_ns = t_end - t0
+    let gpu_tot = verify_gpu_ns + rollback_gpu_ns
+    gr.last_rollback_ns = rollback_gpu_ns
+    gr.last_stats = Q4StepStats {
+        gpu_ns: gpu_tot,
+        ssd_embed_ns: t1 - t0,
+        ssd_ple_ns: ple_ns,
+        cpu_ns: if tot_ns > gpu_tot { tot_ns - gpu_tot } else { 0u64 },
+        total_ns: tot_ns,
+    }
+    Q4VerifyResult {
+        tokens: out_toks,
+        accepted: a,
+        verify_gpu_ns: verify_gpu_ns,
+        rollback_gpu_ns: rollback_gpu_ns,
+        hit_eos: hit_eos,
+    }
+}
+
+/// Encodes trunk layers `0..nl` for a prefill chunk while keeping all `n` rows of `h_nextn` in `gr.h[0..n]`.
+/// When `need_logits` is true, computes trunk head logits/argmax for the final row `n - 1` AFTER `h_nextn`.
+priv fn Q4Graph.enc_forward_keep_h(mut gr: Q4Graph, e: Enc, n: u32, need_logits: bool) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let nl = gr.weights.layers.len()
+    let hc = c.hc_mult
+    let ne = c.n_embd
+    let eps = c.norm_eps
+    if nl == 0 { return }
+
+    if !gr.weights.layers[0].has_ple {
+        gr.hybrid.enc_hc_norm(e, q4_at(gr.h, 0), gr.weights.layers[0].hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), n, ne, hc, eps)?
+        e.barrier()?
+    }
+
+    for li in 0u64..nl {
+        let ly = gr.weights.layers[li]
+        let st_idx = gr.layer_state_idx[li]
+        let is_last = li + 1 == nl
+
+        if ly.has_ple {
+            gr.enc_ple_layer(e, ly, n)?
+            gr.hybrid.enc_hc_norm(e, q4_at(gr.h, 0), ly.hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), n, ne, hc, eps)?
+            e.barrier()?
+        }
+
+        gr.enc_hc_pre(e, ly.hc_attn_down_inject, ly.hc_attn_down, ly.hc_attn_inject, ly.hc_attn_up, n)?
+
+        if ly.is_recurrent {
+            gr.enc_gdn_mixer(e, ly, st_idx, n)?
+            gr.mat(e, ly.ssm_out, q4_at(gr.mix_c, 0), q4_at(gr.block_out, 0), n)?
+        } else {
+            gr.enc_qsa_mixer(e, ly, st_idx, n)?
+            gr.mat(e, ly.attn_output, q4_at(gr.mix_c, 0), q4_at(gr.block_out, 0), n)?
+        }
+        e.barrier()?
+
+        gr.hybrid.enc_hc_combine_norm(e, q4_at(gr.h, 0), q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), ly.hc_ffn_norm.at(gr.windows)?, q4_at(gr.xn, 0), n, ne, hc, eps)?
+        e.barrier()?
+
+        gr.enc_hc_pre(e, ly.hc_ffn_down_inject, ly.hc_ffn_down, ly.hc_ffn_inject, ly.hc_ffn_up, n)?
+
+        if !is_last {
+            let next_ly = gr.weights.layers[li + 1]
+            if next_ly.has_ple {
+                gr.enc_moe_layer(e, ly, n, false, q4_at(gr.h, 0), q4_at(gr.h, 0))?
+                gr.hybrid.enc_hc_combine(e, q4_at(gr.h, 0), q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), n, ne, hc)?
+                e.barrier()?
+            } else if n <= 5u32 {
+                gr.enc_moe_layer(e, ly, n, true, q4_at(gr.h, 0), next_ly.hc_attn_norm.at(gr.windows)?)?
+            } else {
+                gr.enc_moe_layer(e, ly, n, false, q4_at(gr.h, 0), q4_at(gr.h, 0))?
+                gr.hybrid.enc_hc_combine_norm(e, q4_at(gr.h, 0), q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), next_ly.hc_attn_norm.at(gr.windows)?, q4_at(gr.xn, 0), n, ne, hc, eps)?
+                e.barrier()?
+            }
+        } else {
+            // Keep ALL `n` rows of `h_nextn` in `gr.h[0..n]` before cropping to row `n - 1` for logits.
+            gr.enc_moe_layer(e, ly, n, false, q4_at(gr.h, 0), q4_at(gr.h, 0))?
+            gr.hybrid.enc_hc_combine(e, q4_at(gr.h, 0), q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), n, ne, hc)?
+            e.barrier()?
+        }
+    }
+
+    if need_logits {
+        let last_off = (n - 1u32).to_u64() * hc.to_u64() * ne.to_u64() * 4u64
+        gr.hybrid.enc_hc_norm(e, q4_at(gr.h, last_off), gr.weights.output_hc_norm.at(gr.windows)?, q4_at(gr.xn, 0), 1u32, ne, hc, eps)?
+        e.barrier()?
+        gr.enc_head(e)?
+    }
+}
+
+/// Prefills `tokens` through the trunk AND populates `gr.mtp_cache[0..L-2]`, leaving `gr.pending_mtp_toks = [g_0]`
+/// and `gr.mtp_h_in[0] = H[L-1]` ready for speculative drafting. Returns `(reused, computed, first_token)`.
+pub fn Q4Graph.prefill_prompt_mtp(mut gr: Q4Graph, tokens: [u32], ignore_eos: bool) -> (u32, u32, u32) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if !gr.has_mtp {
+        let (r, c, am) = gr.prefill_prompt(tokens)?
+        let tok0 = if ignore_eos && gr.eog.contains(am) { gr.best_non_eog_at(0u64)? } else { am }
+        return (r, c, tok0)
+    }
+    if tokens.is_empty() { fail GpuError { message: "q4_graph: prompt cannot be empty" } }
+    if tokens.len() > gr.ctx_len.to_u64() {
+        fail GpuError { message: "q4_graph: prompt length (${tokens.len()}) exceeds context limit (${gr.ctx_len})" }
+    }
+    gr.reset()?
+    let total = tokens.len()
+    let cs = gr.max_chunk.to_u64()
+    let row_bytes = gr.config.hc_mult.to_u64() * gr.config.n_embd.to_u64() * 4u64
+    let t_start = std.perf.now_ns()
+    let gpu_ns: u64 = 0
+    let ssd_emb_ns: u64 = 0
+    let ssd_ple_ns: u64 = 0
+
+    let off: u64 = 0
+    while off < total {
+        let end = if off + cs < total { off + cs } else { total }
+        let n = (end - off).to_u32()
+        let is_last = end == total
+
+        let te0 = std.perf.now_ns()
+        let emb = gr.read_embed(tokens[off..end])?
+        let te1 = std.perf.now_ns()
+        ssd_emb_ns += te1 - te0
+        let ple_vals = gr.fetch_ple_single(tokens[off..end])?
+        let te2 = std.perf.now_ns()
+        ssd_ple_ns += te2 - te1
+
+        gr.upload_h_from_emb(emb, n)?
+        if gr.config.has_ple { gr.upload_ple(ple_vals)? }
+
+        let e = gr.g.begin()?
+        gr.enc_forward_keep_h(e, n, is_last)?
+        e.submit()?
+        let sp = e.wait()?
+        gpu_ns += sp.end_ns - sp.start_ns
+
+        // Save last prompt row's H[L-1] before MTP sub-chunks overwrite `gr.h[0..m]`.
+        if is_last {
+            gr.mtp_h_cur.copy_from(0, gr.h, (n - 1u32).to_u64() * row_bytes, row_bytes)?
+        }
+
+        // Feed MTP positions `off .. mtp_end` paired with `tokens[off+1 .. mtp_end+1]`.
+        let mtp_end = if is_last { end - 1u64 } else { end }
+        let sub: u64 = 0u64
+        let mtp_n_total = mtp_end - off
+        while sub < mtp_n_total {
+            let m_u64 = if sub + gr.mtp_chunk.to_u64() < mtp_n_total { gr.mtp_chunk.to_u64() } else { mtp_n_total - sub }
+            let m = m_u64.to_u32()
+            let next_toks = tokens[off + sub + 1u64..off + sub + 1u64 + m_u64]
+            let m_emb = gr.read_embed(next_toks)?
+            gr.upload_f32_to(gr.mtp_tok_emb, 0, m_emb)?
+            gr.mtp_h_in.copy_from(0, gr.h, sub * row_bytes, m_u64 * row_bytes)?
+            let em = gr.g.begin()?
+            gr.enc_mtp_forward(em, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_in, 0), m, false, false)?
+            em.submit()?
+            let spm = em.wait()?
+            gpu_ns += spm.end_ns - spm.start_ns
+            sub += m_u64
+        }
+
+        gr.pos += n
+        for k in off..end { gr.history_tokens.push(tokens[k]) }
+        off = end
+    }
+
+    let am = gr.read_argmax()?
+    let first_tok = if ignore_eos && gr.eog.contains(am) { gr.best_non_eog_at(0u64)? } else { am }
+    gr.mtp_h_in.copy_from(0, gr.mtp_h_cur, 0, row_bytes)?
+    gr.pending_mtp_toks.clear()
+    gr.pending_mtp_toks.push(first_tok)
+    gr.mtp_ready = true
+
+    let t_end = std.perf.now_ns()
+    let tot_ns = t_end - t_start
+    gr.last_stats = Q4StepStats {
+        gpu_ns: gpu_ns,
+        ssd_embed_ns: ssd_emb_ns,
+        ssd_ple_ns: ssd_ple_ns,
+        cpu_ns: if tot_ns > gpu_ns { tot_ns - gpu_ns } else { 0u64 },
+        total_ns: tot_ns,
+    }
+    gr.save_checkpoint(true, am)?
+    (0u32, total.to_u32(), first_tok)
+}
+
+/// Runs MTP to draft `1..max_draft` tokens starting from `gr.pending_mtp_toks` (syncing `gr.mtp_cache`
+/// with exact trunk hidden states on draft 1, then chaining `gr.mtp_h_cur` for drafts `2..max_draft`).
+/// Stops early if cumulative top-1 softmax probability drops below `min_cum_prob`, if context limit
+/// would be exceeded by the verify batch, or if an EOG token is drafted (when `!ignore_eos`).
+pub fn Q4Graph.mtp_draft(
+    mut gr: Q4Graph,
+    max_draft: u32,
+    min_cum_prob: f32,
+    ignore_eos: bool,
+) -> (Vec<u32>, Vec<f32>, u64) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if !gr.has_mtp || !gr.mtp_ready || max_draft == 0u32 {
+        return ([], [], 0u64)
+    }
+    let avail = if gr.ctx_len > gr.pos + 1u32 { gr.ctx_len - gr.pos - 1u32 } else { 0u32 }
+    let limit = if max_draft < avail { max_draft } else { avail }
+    if limit == 0u32 || gr.pending_mtp_toks.is_empty() {
+        return ([], [], 0u64)
+    }
+
+    let drafts: Vec<u32> = Vec.with_capacity<u32>(limit.to_u64())
+    let probs: Vec<f32> = Vec.with_capacity<f32>(limit.to_u64())
+    let mtp_gpu_ns: u64 = 0u64
+
+    // Draft 1: sync all pending `(H, tok)` pairs into `gr.mtp_cache`, produce `h_mtp` + `(d_1, p_1)`.
+    let m = gr.pending_mtp_toks.len().to_u32()
+    let emb0 = gr.read_embed(gr.pending_mtp_toks)?
+    gr.upload_f32_to(gr.mtp_tok_emb, 0, emb0)?
+    let e0 = gr.g.begin()?
+    gr.enc_mtp_forward(e0, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_in, 0), m, true, true)?
+    e0.submit()?
+    let sp0 = e0.wait()?
+    mtp_gpu_ns += sp0.end_ns - sp0.start_ns
+    gr.pending_mtp_toks.clear()
+
+    let (ids0, ps0) = gr.read_argmax_prob(1u32)?
+    let d0 = if ignore_eos && gr.eog.contains(ids0[0]) { gr.best_non_eog_at(0u64)? } else { ids0[0] }
+    let p0 = ps0[0]
+    drafts.push(d0)
+    probs.push(p0)
+
+    let cum_p = p0
+    let prev_d = d0
+    let j = 1u32
+    while j < limit {
+        if !ignore_eos && gr.eog.contains(prev_d) { break }
+        if cum_p < min_cum_prob { break }
+        if gr.mtp_cache_len() >= gr.ctx_len { break }
+        let emb_j = gr.read_embed([prev_d])?
+        gr.upload_f32_to(gr.mtp_tok_emb, 0, emb_j)?
+        let ej = gr.g.begin()?
+        gr.enc_mtp_forward(ej, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_cur, 0), 1u32, true, true)?
+        ej.submit()?
+        let spj = ej.wait()?
+        mtp_gpu_ns += spj.end_ns - spj.start_ns
+
+        let (ids_j, ps_j) = gr.read_argmax_prob(1u32)?
+        let dj = if ignore_eos && gr.eog.contains(ids_j[0]) { gr.best_non_eog_at(0u64)? } else { ids_j[0] }
+        let pj = ps_j[0]
+        drafts.push(dj)
+        probs.push(pj)
+        cum_p = cum_p * pj
+        prev_d = dj
+        j += 1u32
+    }
+
+    gr.last_mtp_ns = mtp_gpu_ns
+    (drafts, probs, mtp_gpu_ns)
+}
+
+/// Adaptive MTP drafting helper used by `Q4DraftCtrl`:
+/// - Runs draft 1 (syncing `pending_mtp_toks` into `gr.mtp_cache`). If `p_1 < keep_thresh`, returns `([], [p_1], gpu_ns)`
+///   without chaining further drafts so the caller can take the fast `B = 1` plain decode path.
+/// - Otherwise chains up to `max_draft` while `cum_p >= cont_thresh`, dropping any tail draft whose `cum_p < keep_thresh`.
+pub fn Q4Graph.mtp_draft_adaptive(
+    mut gr: Q4Graph,
+    max_draft: u32,
+    cont_thresh: f32,
+    keep_thresh: f32,
+    ignore_eos: bool,
+) -> (Vec<u32>, Vec<f32>, u64) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if !gr.has_mtp || !gr.mtp_ready || max_draft == 0u32 {
+        return ([], [], 0u64)
+    }
+    let avail = if gr.ctx_len > gr.pos + 1u32 { gr.ctx_len - gr.pos - 1u32 } else { 0u32 }
+    let limit = if max_draft < avail { max_draft } else { avail }
+    if limit == 0u32 || gr.pending_mtp_toks.is_empty() {
+        return ([], [], 0u64)
+    }
+
+    let drafts: Vec<u32> = Vec.with_capacity<u32>(limit.to_u64())
+    let probs: Vec<f32> = Vec.with_capacity<f32>(limit.to_u64())
+    let mtp_gpu_ns: u64 = 0u64
+
+    let m = gr.pending_mtp_toks.len().to_u32()
+    let emb0 = gr.read_embed(gr.pending_mtp_toks)?
+    gr.upload_f32_to(gr.mtp_tok_emb, 0, emb0)?
+    let e0 = gr.g.begin()?
+    gr.enc_mtp_forward(e0, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_in, 0), m, true, true)?
+    e0.submit()?
+    let sp0 = e0.wait()?
+    mtp_gpu_ns += sp0.end_ns - sp0.start_ns
+    gr.pending_mtp_toks.clear()
+
+    let (ids0, ps0) = gr.read_argmax_prob(1u32)?
+    let d0 = if ignore_eos && gr.eog.contains(ids0[0]) { gr.best_non_eog_at(0u64)? } else { ids0[0] }
+    let p0 = ps0[0]
+    probs.push(p0)
+    if p0 < keep_thresh {
+        gr.last_mtp_ns = mtp_gpu_ns
+        return (drafts, probs, mtp_gpu_ns)
+    }
+    drafts.push(d0)
+
+    let cum_p = p0
+    let prev_d = d0
+    let j = 1u32
+    while j < limit {
+        if !ignore_eos && gr.eog.contains(prev_d) { break }
+        if cum_p < cont_thresh { break }
+        if gr.mtp_cache_len() >= gr.ctx_len { break }
+        let emb_j = gr.read_embed([prev_d])?
+        gr.upload_f32_to(gr.mtp_tok_emb, 0, emb_j)?
+        let ej = gr.g.begin()?
+        gr.enc_mtp_forward(ej, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_cur, 0), 1u32, true, true)?
+        ej.submit()?
+        let spj = ej.wait()?
+        mtp_gpu_ns += spj.end_ns - spj.start_ns
+
+        let (ids_j, ps_j) = gr.read_argmax_prob(1u32)?
+        let dj = if ignore_eos && gr.eog.contains(ids_j[0]) { gr.best_non_eog_at(0u64)? } else { ids_j[0] }
+        let pj = ps_j[0]
+        cum_p = cum_p * pj
+        if cum_p < keep_thresh {
+            break
+        }
+        drafts.push(dj)
+        probs.push(pj)
+        prev_d = dj
+        j += 1u32
+    }
+
+    gr.last_mtp_ns = mtp_gpu_ns
+    (drafts, probs, mtp_gpu_ns)
+}
+
+/// Runs a plain single-token overlapped decode step (0 ms MTP overhead) while recording `(H, next_tok)`
+/// into the pending MTP queue so speculative drafting can resume seamlessly on a later probe step.
+pub fn Q4Graph.step_plain_sync_mtp(mut gr: Q4Graph, token: u32, ignore_eos: bool) -> u32 needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let next_tok = gr.step_ex(token, ignore_eos)?
+    if gr.has_mtp && gr.mtp_ready {
+        if gr.pending_mtp_toks.len() >= gr.mtp_chunk.to_u64() {
+            gr.mtp_flush_pending()?
+        }
+        let row_bytes = gr.config.hc_mult.to_u64() * gr.config.n_embd.to_u64() * 4u64
+        let dst_off = gr.pending_mtp_toks.len() * row_bytes
+        gr.mtp_h_in.copy_from(dst_off, gr.h, 0, row_bytes)?
+        gr.pending_mtp_toks.push(next_tok)
+    }
+    next_tok
+}
+
+/// Reads live recurrent states (`gdn_conv`, `gdn_ssm`, `ple_conv`) and `ple_hist` for exact rollback verification.
+pub fn Q4Graph.read_recurrent_states(gr: Q4Graph) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u32>) needs { GpuSys } fails { GpuError } {
+    let gc: Vec<u8> = Vec.filled(gr.gdn_conv_bytes, 0u8)
+    let gs: Vec<u8> = Vec.filled(gr.gdn_ssm_bytes, 0u8)
+    let pc: Vec<u8> = Vec.filled(gr.ple_conv_bytes, 0u8)
+    gr.gdn_conv_state.read(0, mut gc)?
+    gr.gdn_ssm_state.read(0, mut gs)?
+    gr.ple_conv_state.read(0, mut pc)?
+    (gc, gs, pc, gr.ple_hist.clone())
+}
+
+/// Reads active KV + pooled indexer bytes `[0..len)` of trunk QSA layer `ai` for exact rollback verification.
+pub fn Q4Graph.read_attn_cache_len(gr: Q4Graph, ai: u64) -> u32 {
+    gr.attn_caches[ai].len
+}

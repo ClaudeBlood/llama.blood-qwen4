@@ -1,0 +1,960 @@
+namespace bcpp
+
+/// Holds the exact F32 weights of the synthetic MTP block + `output.weight` so an independent float64
+/// reference (ported directly from `llama.cpp/src/models/qwen4exp.cpp` lines 604-697) can check GPU MTP outputs.
+priv struct Q4MtpRefWeights {
+    enorm: Vec<f64>
+    hnorm: Vec<f64>
+    eh_proj: Vec<f64>
+    hc_attn_norm: Vec<f64>
+    hc_attn_down_inject: Vec<f64>
+    hc_attn_up: Vec<f64>
+    attn_q: Vec<f64>
+    attn_k: Vec<f64>
+    attn_v: Vec<f64>
+    attn_output: Vec<f64>
+    attn_q_norm: Vec<f64>
+    attn_k_norm: Vec<f64>
+    hc_ffn_norm: Vec<f64>
+    hc_ffn_down_inject: Vec<f64>
+    hc_ffn_up: Vec<f64>
+    ffn_gate_inp: Vec<f64>
+    ffn_gate_exps: Vec<f64>
+    ffn_up_exps: Vec<f64>
+    ffn_down_exps: Vec<f64>
+    ffn_gate_inp_shexp: Vec<f64>
+    ffn_gate_shexp: Vec<f64>
+    ffn_up_shexp: Vec<f64>
+    ffn_down_shexp: Vec<f64>
+    hc_head_norm: Vec<f64>
+    hc_head_down: Vec<f64>
+    hc_head_up: Vec<f64>
+    output: Vec<f64>
+}
+
+priv fn q4m_put_u64(mut b: Vec<u8>, v: u64) {
+    b.push_u32_le((v & 0xFFFF_FFFFu64).to_u32())
+    b.push_u32_le((v >> 32).to_u32())
+}
+
+priv fn q4m_put_str(mut b: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    q4m_put_u64(mut b, raw.len())
+    for x in raw { b.push(x) }
+}
+
+@overflow(wrap)
+priv fn q4m_next_u64(mut s: u64) -> u64 {
+    s = s * 6364136223846793005u64 + 1442695040888963407u64
+    s
+}
+
+priv fn q4m_rand_f32(mut s: u64, scale: f32) -> f32 {
+    let u = (q4m_next_u64(mut s) >> 40).to_f32() / 16777216.0f32
+    (u * 2.0f32 - 1.0f32) * scale
+}
+
+priv struct Q4MtpGg {
+    kv: Vec<u8>
+    n_kv: u64
+    ti: Vec<u8>
+    n_t: u64
+    data: Vec<u8>
+    seed: u64
+}
+
+priv fn Q4MtpGg.new(seed: u64) -> Q4MtpGg {
+    Q4MtpGg { kv: [], n_kv: 0, ti: [], n_t: 0, data: [], seed: seed }
+}
+priv fn Q4MtpGg.key(mut g: Q4MtpGg, k: str, ty: u32) { q4m_put_str(mut g.kv, k); g.kv.push_u32_le(ty); g.n_kv += 1 }
+priv fn Q4MtpGg.u16(mut g: Q4MtpGg, k: str, v: u16) { g.key(k, 2); g.kv.push((v & 255u16).to_u8()); g.kv.push((v >> 8).to_u8()) }
+priv fn Q4MtpGg.u32(mut g: Q4MtpGg, k: str, v: u32) { g.key(k, 4); g.kv.push_u32_le(v) }
+priv fn Q4MtpGg.f32(mut g: Q4MtpGg, k: str, v: f32) { g.key(k, 6); g.kv.push_u32_le(v.to_bits()) }
+priv fn Q4MtpGg.flag(mut g: Q4MtpGg, k: str, v: bool) { g.key(k, 7); g.kv.push(if v { 1u8 } else { 0u8 }) }
+priv fn Q4MtpGg.text(mut g: Q4MtpGg, k: str, v: str) { g.key(k, 8); q4m_put_str(mut g.kv, v) }
+priv fn Q4MtpGg.bools(mut g: Q4MtpGg, k: str, vs: [bool]) {
+    g.key(k, 9); g.kv.push_u32_le(7); q4m_put_u64(mut g.kv, vs.len())
+    for v in vs { g.kv.push(if v { 1u8 } else { 0u8 }) }
+}
+priv fn Q4MtpGg.i32s(mut g: Q4MtpGg, k: str, vs: [u32]) {
+    g.key(k, 9); g.kv.push_u32_le(5); q4m_put_u64(mut g.kv, vs.len())
+    for v in vs { g.kv.push_u32_le(v) }
+}
+priv fn Q4MtpGg.u64s(mut g: Q4MtpGg, k: str, vs: [u64]) {
+    g.key(k, 9); g.kv.push_u32_le(10); q4m_put_u64(mut g.kv, vs.len())
+    for v in vs { q4m_put_u64(mut g.kv, v) }
+}
+priv fn Q4MtpGg.push_meta(mut g: Q4MtpGg, name: str, ty: u32, dims: [u64]) {
+    q4m_put_str(mut g.ti, name)
+    g.ti.push_u32_le(dims.len().to_u32())
+    for d in dims { q4m_put_u64(mut g.ti, d) }
+    g.ti.push_u32_le(ty)
+    q4m_put_u64(mut g.ti, g.data.len())
+    g.n_t += 1
+}
+priv fn Q4MtpGg.pad32(mut g: Q4MtpGg) { while g.data.len() % 32 != 0 { g.data.push(0u8) } }
+priv fn Q4MtpGg.add_f32_const(mut g: Q4MtpGg, name: str, dims: [u64], base: f32, jitter: f32) {
+    g.push_meta(name, 0u32, dims)
+    let n: u64 = 1
+    for d in dims { n = n * d }
+    for _ in 0u64..n { g.data.push_u32_le((base + q4m_rand_f32(mut g.seed, jitter)).to_bits()) }
+    g.pad32()
+}
+priv fn Q4MtpGg.add_f32_rec(mut g: Q4MtpGg, name: str, dims: [u64], base: f32, jitter: f32) -> Vec<f64> {
+    g.push_meta(name, 0u32, dims)
+    let n: u64 = 1
+    for d in dims { n = n * d }
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    for _ in 0u64..n {
+        let v = base + q4m_rand_f32(mut g.seed, jitter)
+        g.data.push_u32_le(v.to_bits())
+        out.push(v.to_f64())
+    }
+    g.pad32()
+    out
+}
+priv fn Q4MtpGg.add_bf16(mut g: Q4MtpGg, name: str, dims: [u64], scale: f32) {
+    g.push_meta(name, 30u32, dims)
+    let n: u64 = 1
+    for d in dims { n = n * d }
+    for _ in 0u64..n {
+        let hi = (q4m_rand_f32(mut g.seed, scale).to_bits() >> 16).to_u16()
+        g.data.push((hi & 0xFFu16).to_u8())
+        g.data.push((hi >> 8).to_u8())
+    }
+    g.pad32()
+}
+priv fn Q4MtpGg.add_f16_small(mut g: Q4MtpGg, name: str, dims: [u64]) {
+    g.push_meta(name, 1u32, dims)
+    let n: u64 = 1
+    for d in dims { n = n * d }
+    for _ in 0u64..n {
+        let r = q4m_next_u64(mut g.seed)
+        let h: u16 = ((r & 1u64) << 15).to_u16() | ((12u16 + ((r >> 1) & 1u64).to_u16()) << 10) | ((r >> 2) & 0x3FFu64).to_u16()
+        g.data.push((h & 0xFFu16).to_u8())
+        g.data.push((h >> 8).to_u8())
+    }
+    g.pad32()
+}
+priv fn Q4MtpGg.add_iq4_nl(mut g: Q4MtpGg, name: str, dims: [u64]) {
+    g.push_meta(name, 20u32, dims)
+    let n: u64 = 1
+    for d in dims { n = n * d }
+    for _ in 0u64..(n / 32u64) {
+        g.data.push(0x00u8); g.data.push(0x18u8)
+        for _j in 0u64..16 { g.data.push((q4m_next_u64(mut g.seed) & 0xFFu64).to_u8()) }
+    }
+    g.pad32()
+}
+priv fn Q4MtpGg.build(g: Q4MtpGg) -> Vec<u8> {
+    let b: Vec<u8> = [71u8, 71, 85, 70]
+    b.push_u32_le(3)
+    q4m_put_u64(mut b, g.n_t)
+    q4m_put_u64(mut b, g.n_kv)
+    for x in g.kv { b.push(x) }
+    for x in g.ti { b.push(x) }
+    while b.len() % 32 != 0 { b.push(0u8) }
+    for x in g.data { b.push(x) }
+    b
+}
+
+/// Builds a tiny valid 4-layer + full valid MTP block 4 split `qwen4exp` model (F32 MTP weights for exact float64 check).
+priv fn build_tiny_q4_mtp_model() -> (Vec<u8>, Vec<u8>, Q4MtpRefWeights) {
+    let g1 = Q4MtpGg.new(0x1357_9BDF_2468_ACE1u64)
+    g1.text("general.architecture", "qwen4exp")
+    g1.u16("split.count", 2u16)
+    g1.u16("split.no", 0u16)
+    g1.u32("qwen4exp.block_count", 5)
+    g1.u32("qwen4exp.nextn_predict_layers", 1)
+    g1.u32("qwen4exp.context_length", 1024)
+    g1.u32("qwen4exp.embedding_length", 256)
+    g1.u32("qwen4exp.attention.head_count", 4)
+    g1.u32("qwen4exp.attention.head_count_kv", 2)
+    g1.u32("qwen4exp.attention.key_length", 256)
+    g1.u32("qwen4exp.attention.value_length", 256)
+    g1.f32("qwen4exp.rope.freq_base", 1_000_000.0f32)
+    g1.u32("qwen4exp.rope.dimension_count", 64)
+    g1.i32s("qwen4exp.rope.dimension_sections", [11u32, 11, 10, 0])
+    g1.f32("qwen4exp.attention.layer_norm_rms_epsilon", 0.000001f32)
+    g1.u32("qwen4exp.expert_count", 4)
+    g1.u32("qwen4exp.expert_used_count", 2)
+    g1.u32("qwen4exp.expert_feed_forward_length", 256)
+    g1.u32("qwen4exp.expert_shared_feed_forward_length", 256)
+    g1.u32("qwen4exp.ssm.conv_kernel", 4)
+    g1.u32("qwen4exp.ssm.state_size", 128)
+    g1.u32("qwen4exp.ssm.group_count", 2)
+    g1.u32("qwen4exp.ssm.time_step_rank", 4)
+    g1.u32("qwen4exp.ssm.inner_size", 512)
+    g1.u32("qwen4exp.hyper_connection.count", 4)
+    g1.u32("qwen4exp.hyper_connection.low_rank", 256)
+    g1.u32("qwen4exp.attention.indexer.head_count", 2)
+    g1.u32("qwen4exp.attention.indexer.key_length", 128)
+    g1.u32("qwen4exp.attention.indexer.top_k", 16)
+    g1.bools("qwen4exp.attention.recurrent_layers", [true, true, true, false, false])
+    g1.i32s("qwen4exp.attention.compress_ratios", [0u32, 0, 0, 4, 4])
+    g1.i32s("qwen4exp.ple.layers", [1u32])
+    g1.u32("qwen4exp.ple.ngram_size", 3)
+    g1.u32("qwen4exp.ple.heads_per_ngram", 4)
+    g1.u32("qwen4exp.ple.conv_kernel", 4)
+    g1.u32("qwen4exp.ple.eos_token_id", 7)
+    g1.u32("qwen4exp.embedding_length_per_layer_input", 32)
+    g1.u64s("qwen4exp.ple.layer_multipliers", [101u64, 211, 307])
+    g1.u64s("qwen4exp.ple.head_offsets", [0u64, 8, 16, 24, 32, 40, 48, 56])
+    g1.u64s("qwen4exp.ple.head_vocab_sizes", [8u64, 8, 8, 8, 8, 8, 8, 8])
+    g1.u32("tokenizer.ggml.eos_token_id", 7)
+    g1.flag("tokenizer.ggml.add_bos_token", false)
+
+    for l in 0u32..4 {
+        let p = "blk.$l."
+        g1.add_f32_const("${p}hc_attn_norm.weight", [1024u64], 1.0f32, 0.05f32)
+        g1.add_bf16("${p}hc_attn_up.weight", [256u64, 1024], 0.05f32)
+        g1.add_bf16("${p}hc_attn_down_inject.weight", [1024u64, 260], 0.05f32)
+        g1.add_f32_const("${p}hc_ffn_norm.weight", [1024u64], 1.0f32, 0.05f32)
+        g1.add_bf16("${p}hc_ffn_up.weight", [256u64, 1024], 0.05f32)
+        g1.add_bf16("${p}hc_ffn_down_inject.weight", [1024u64, 260], 0.05f32)
+        if l < 3 {
+            g1.add_bf16("${p}attn_qkv_gate.weight", [256u64, 1536], 0.05f32)
+            g1.add_f32_const("${p}ssm_conv1d.weight", [4u64, 1024], 0.1f32, 0.15f32)
+            g1.add_f32_const("${p}ssm_dt.bias", [4u64], -0.2f32, 0.1f32)
+            g1.add_f32_const("${p}ssm_a", [4u64], -0.5f32, 0.2f32)
+            g1.add_bf16("${p}ssm_beta_alpha.weight", [256u64, 8], 0.05f32)
+            g1.add_f32_const("${p}ssm_norm.weight", [128u64], 1.0f32, 0.05f32)
+            g1.add_bf16("${p}ssm_out.weight", [512u64, 256], 0.05f32)
+        } else {
+            g1.add_bf16("${p}attn_q.weight", [256u64, 2048], 0.05f32)
+            g1.add_bf16("${p}attn_k.weight", [256u64, 512], 0.05f32)
+            g1.add_bf16("${p}attn_v.weight", [256u64, 512], 0.05f32)
+            g1.add_bf16("${p}attn_output.weight", [1024u64, 256], 0.05f32)
+            g1.add_f32_const("${p}attn_q_norm.weight", [256u64], 1.0f32, 0.05f32)
+            g1.add_f32_const("${p}attn_k_norm.weight", [256u64], 1.0f32, 0.05f32)
+            g1.add_bf16("${p}indexer.q_proj.weight", [256u64, 256], 0.08f32)
+            g1.add_bf16("${p}indexer.k_proj.weight", [256u64, 128], 0.08f32)
+            g1.add_f32_const("${p}indexer.q_norm.weight", [128u64], 1.0f32, 0.05f32)
+            g1.add_f32_const("${p}indexer.k_norm.weight", [128u64], 1.0f32, 0.05f32)
+        }
+        if l == 1 {
+            g1.add_bf16("${p}ple_key.weight", [256u64, 1024], 0.05f32)
+            g1.add_bf16("${p}ple_value.weight", [256u64, 256], 0.05f32)
+            g1.add_f32_const("${p}ple_norm_key.weight", [1024u64], 1.0f32, 0.05f32)
+            g1.add_f32_const("${p}ple_norm_query.weight", [1024u64], 1.0f32, 0.05f32)
+            g1.add_f32_const("${p}ple_norm_conv.weight", [1024u64], 1.0f32, 0.05f32)
+            g1.add_f16_small("${p}ple_conv1d.weight", [4u64, 1024])
+        }
+        g1.add_f32_const("${p}ffn_gate_inp.weight", [256u64, 4], 0.0f32, 0.1f32)
+        g1.add_bf16("${p}ffn_gate_exps.weight", [256u64, 256, 4], 0.04f32)
+        g1.add_bf16("${p}ffn_up_exps.weight", [256u64, 256, 4], 0.04f32)
+        g1.add_bf16("${p}ffn_down_exps.weight", [256u64, 256, 4], 0.04f32)
+        g1.add_f32_const("${p}ffn_gate_inp_shexp.weight", [256u64], 0.0f32, 0.05f32)
+        g1.add_bf16("${p}ffn_gate_shexp.weight", [256u64, 256], 0.04f32)
+        g1.add_bf16("${p}ffn_up_shexp.weight", [256u64, 256], 0.04f32)
+        g1.add_bf16("${p}ffn_down_shexp.weight", [256u64, 256], 0.04f32)
+    }
+
+    // Full valid MTP block 4 (all F32 so float64 reference has no quant error).
+    let mp = "blk.4."
+    let enorm = g1.add_f32_rec("${mp}nextn.enorm.weight", [256u64], 1.0f32, 0.1f32)
+    let hnorm = g1.add_f32_rec("${mp}nextn.hnorm.weight", [1024u64], 1.0f32, 0.1f32)
+    let eh_proj = g1.add_f32_rec("${mp}nextn.eh_proj.weight", [512u64, 256], 0.0f32, 0.05f32)
+    let hc_attn_norm = g1.add_f32_rec("${mp}hc_attn_norm.weight", [1024u64], 1.0f32, 0.1f32)
+    let hc_attn_di = g1.add_f32_rec("${mp}hc_attn_down_inject.weight", [1024u64, 260], 0.0f32, 0.05f32)
+    let hc_attn_up = g1.add_f32_rec("${mp}hc_attn_up.weight", [256u64, 1024], 0.0f32, 0.05f32)
+    let attn_q = g1.add_f32_rec("${mp}attn_q.weight", [256u64, 2048], 0.0f32, 0.05f32)
+    let attn_k = g1.add_f32_rec("${mp}attn_k.weight", [256u64, 512], 0.0f32, 0.05f32)
+    let attn_v = g1.add_f32_rec("${mp}attn_v.weight", [256u64, 512], 0.0f32, 0.05f32)
+    let attn_output = g1.add_f32_rec("${mp}attn_output.weight", [1024u64, 256], 0.0f32, 0.05f32)
+    let attn_q_norm = g1.add_f32_rec("${mp}attn_q_norm.weight", [256u64], 1.0f32, 0.1f32)
+    let attn_k_norm = g1.add_f32_rec("${mp}attn_k_norm.weight", [256u64], 1.0f32, 0.1f32)
+    g1.add_bf16("${mp}indexer.q_proj.weight", [256u64, 256], 0.08f32)
+    g1.add_bf16("${mp}indexer.k_proj.weight", [256u64, 128], 0.08f32)
+    g1.add_f32_const("${mp}indexer.q_norm.weight", [128u64], 1.0f32, 0.05f32)
+    g1.add_f32_const("${mp}indexer.k_norm.weight", [128u64], 1.0f32, 0.05f32)
+    let hc_ffn_norm = g1.add_f32_rec("${mp}hc_ffn_norm.weight", [1024u64], 1.0f32, 0.1f32)
+    let hc_ffn_di = g1.add_f32_rec("${mp}hc_ffn_down_inject.weight", [1024u64, 260], 0.0f32, 0.05f32)
+    let hc_ffn_up = g1.add_f32_rec("${mp}hc_ffn_up.weight", [256u64, 1024], 0.0f32, 0.05f32)
+    let ffn_gate_inp = g1.add_f32_rec("${mp}ffn_gate_inp.weight", [256u64, 4], 0.0f32, 0.2f32)
+    let ffn_gate_exps = g1.add_f32_rec("${mp}ffn_gate_exps.weight", [256u64, 256, 4], 0.0f32, 0.05f32)
+    let ffn_up_exps = g1.add_f32_rec("${mp}ffn_up_exps.weight", [256u64, 256, 4], 0.0f32, 0.05f32)
+    let ffn_down_exps = g1.add_f32_rec("${mp}ffn_down_exps.weight", [256u64, 256, 4], 0.0f32, 0.05f32)
+    let ffn_gate_inp_shexp = g1.add_f32_rec("${mp}ffn_gate_inp_shexp.weight", [256u64], 0.0f32, 0.1f32)
+    let ffn_gate_shexp = g1.add_f32_rec("${mp}ffn_gate_shexp.weight", [256u64, 256], 0.0f32, 0.05f32)
+    let ffn_up_shexp = g1.add_f32_rec("${mp}ffn_up_shexp.weight", [256u64, 256], 0.0f32, 0.05f32)
+    let ffn_down_shexp = g1.add_f32_rec("${mp}ffn_down_shexp.weight", [256u64, 256], 0.0f32, 0.05f32)
+    let hc_head_norm = g1.add_f32_rec("${mp}nextn.hc_head_norm.weight", [1024u64], 1.0f32, 0.1f32)
+    let hc_head_down = g1.add_f32_rec("${mp}nextn.hc_head_down.weight", [1024u64, 256], 0.0f32, 0.05f32)
+    let hc_head_up = g1.add_f32_rec("${mp}nextn.hc_head_up.weight", [256u64, 1024], 0.0f32, 0.05f32)
+
+    // Global head & embedding
+    g1.add_f32_const("output_hc_norm.weight", [1024u64], 1.0f32, 0.05f32)
+    g1.add_bf16("output_hc_down.weight", [1024u64, 256], 0.05f32)
+    g1.add_bf16("output_hc_up.weight", [256u64, 1024], 0.05f32)
+    let output = g1.add_f32_rec("output.weight", [256u64, 64], 0.0f32, 0.25f32)
+    g1.add_iq4_nl("token_embd.weight", [256u64, 64])
+
+    let g2 = Q4MtpGg.new(0x5544_3322_1100_FFEEu64)
+    g2.u16("split.count", 2u16)
+    g2.u16("split.no", 1u16)
+    g2.add_iq4_nl("per_layer_token_embd.weight", [32u64, 64])
+
+    let rw = Q4MtpRefWeights {
+        enorm: enorm, hnorm: hnorm, eh_proj: eh_proj,
+        hc_attn_norm: hc_attn_norm, hc_attn_down_inject: hc_attn_di, hc_attn_up: hc_attn_up,
+        attn_q: attn_q, attn_k: attn_k, attn_v: attn_v, attn_output: attn_output,
+        attn_q_norm: attn_q_norm, attn_k_norm: attn_k_norm,
+        hc_ffn_norm: hc_ffn_norm, hc_ffn_down_inject: hc_ffn_di, hc_ffn_up: hc_ffn_up,
+        ffn_gate_inp: ffn_gate_inp, ffn_gate_exps: ffn_gate_exps, ffn_up_exps: ffn_up_exps, ffn_down_exps: ffn_down_exps,
+        ffn_gate_inp_shexp: ffn_gate_inp_shexp, ffn_gate_shexp: ffn_gate_shexp, ffn_up_shexp: ffn_up_shexp, ffn_down_shexp: ffn_down_shexp,
+        hc_head_norm: hc_head_norm, hc_head_down: hc_head_down, hc_head_up: hc_head_up,
+        output: output,
+    }
+    (g1.build(), g2.build(), rw)
+}
+
+priv fn ref_sigmoid(x: f64) -> f64 { 1.0 / (1.0 + std.f64.exp(-x)) }
+priv fn ref_silu(x: f64) -> f64 { x * ref_sigmoid(x) }
+
+priv fn ref_rms_norm(x: [f64], w: [f64], eps: f64) -> Vec<f64> {
+    let n = x.len()
+    let sq = 0.0
+    for i in 0u64..n { sq += x[i] * x[i] }
+    let inv = 1.0 / std.f64.sqrt(sq / n.to_f64() + eps)
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0u64..n { out.push(x[i] * inv * w[i]) }
+    out
+}
+
+priv fn ref_matvec(w: [f64], x: [f64], n_in: u64, n_out: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(n_out)
+    for o in 0u64..n_out {
+        let base = o * n_in
+        let acc = 0.0
+        for i in 0u64..n_in { acc += w[base + i] * x[i] }
+        out.push(acc)
+    }
+    out
+}
+
+priv fn ref_hc_mix(
+    h: [f64], norm_w: [f64], down_w: [f64], up_w: [f64],
+    ne: u64, hc: u64, lr: u64, n_inject: u64, eps: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    // Grouped RMSNorm per stream
+    let xn: Vec<f64> = Vec.with_capacity<f64>(hc * ne)
+    for s in 0u64..hc {
+        let ns = ref_rms_norm(h[s * ne..(s + 1) * ne], norm_w[s * ne..(s + 1) * ne], eps)
+        for v in ns { xn.push(v) }
+    }
+    let raw = ref_matvec(down_w, xn, hc * ne, lr + n_inject)
+    let lo: Vec<f64> = Vec.with_capacity<f64>(lr)
+    for i in 0u64..lr { lo.push(ref_silu(raw[i] / hc.to_f64())) }
+    let inj: Vec<f64> = Vec.with_capacity<f64>(n_inject)
+    for s in 0u64..n_inject { inj.push(raw[lr + s] / hc.to_f64()) }
+    let gate = ref_matvec(up_w, lo, lr, hc * ne)
+    let mixed: Vec<f64> = Vec.filled(ne, 0.0)
+    for s in 0u64..hc {
+        for d in 0u64..ne {
+            mixed[d] += xn[s * ne + d] * ref_sigmoid(gate[s * ne + d])
+        }
+    }
+    for d in 0u64..ne { mixed[d] = mixed[d] / hc.to_f64() }
+    (mixed, inj)
+}
+
+priv fn ref_rope_inplace(mut v: Vec<f64>, off: u64, rope_dim: u64, rope_base: f64, pos: u64) {
+    let half = rope_dim / 2
+    for i in 0u64..half {
+        let freq = std.f64.pow(rope_base, -(2.0 * i.to_f64()) / rope_dim.to_f64())
+        let theta = pos.to_f64() * freq
+        let c = std.f64.cos(theta)
+        let s = std.f64.sin(theta)
+        let a = v[off + i]
+        let b = v[off + i + half]
+        v[off + i] = a * c - b * s
+        v[off + i + half] = a * s + b * c
+    }
+}
+
+/// Independent float64 reference of `llama_model_qwen4exp::graph_mtp` (`llama.cpp/src/models/qwen4exp.cpp:604-697`)
+/// for one position `pos`, appending K/V to `kv_k` / `kv_v` caches.
+priv fn ref_mtp_step_f64(
+    w: Q4MtpRefWeights,
+    tok_emb: [f64],
+    h_in: [f64],
+    pos: u64,
+    mut kv_k: Vec<Vec<f64>>,
+    mut kv_v: Vec<Vec<f64>>,
+) -> (Vec<f64>, Vec<f64>, u32, f64) {
+    let ne = 256u64
+    let hc = 4u64
+    let lr = 256u64
+    let heads = 4u64
+    let kv_heads = 2u64
+    let hd = 256u64
+    let rope_dim = 64u64
+    let rope_base = 1_000_000.0
+    let eps = 0.000001
+    let n_exp = 4u64
+    let n_used = 2u64
+    let n_ff = 256u64
+    let n_vocab = 64u64
+
+    // 1. Whole-vector hnorm [hc * ne], enorm [ne] repeated across hc, concat -> eh_proj
+    let h_norm = ref_rms_norm(h_in, w.hnorm, eps)
+    let e_norm = ref_rms_norm(tok_emb, w.enorm, eps)
+    let res_hc: Vec<f64> = Vec.with_capacity<f64>(hc * ne)
+    for s in 0u64..hc {
+        let eh_in: Vec<f64> = Vec.with_capacity<f64>(2 * ne)
+        for d in 0u64..ne { eh_in.push(e_norm[d]) }
+        for d in 0u64..ne { eh_in.push(h_norm[s * ne + d]) }
+        let out_s = ref_matvec(w.eh_proj, eh_in, 2 * ne, ne)
+        for v in out_s { res_hc.push(v) }
+    }
+
+    // 2. Attention HC mix + QSA + HC combine
+    let (attn_in, attn_inj) = ref_hc_mix(res_hc, w.hc_attn_norm, w.hc_attn_down_inject, w.hc_attn_up, ne, hc, lr, hc, eps)
+    let q_full = ref_matvec(w.attn_q, attn_in, ne, heads * 2 * hd)
+    let k_raw = ref_matvec(w.attn_k, attn_in, ne, kv_heads * hd)
+    let v_raw = ref_matvec(w.attn_v, attn_in, ne, kv_heads * hd)
+
+    let q_ready: Vec<f64> = Vec.with_capacity<f64>(heads * hd)
+    for h in 0u64..heads {
+        let qh = ref_rms_norm(q_full[h * 2 * hd..h * 2 * hd + hd], w.attn_q_norm, eps)
+        ref_rope_inplace(mut qh, 0, rope_dim, rope_base, pos)
+        for v in qh { q_ready.push(v) }
+    }
+    let k_ready: Vec<f64> = Vec.with_capacity<f64>(kv_heads * hd)
+    for kh in 0u64..kv_heads {
+        let kk = ref_rms_norm(k_raw[kh * hd..(kh + 1) * hd], w.attn_k_norm, eps)
+        ref_rope_inplace(mut kk, 0, rope_dim, rope_base, pos)
+        for v in kk { k_ready.push(v) }
+    }
+    kv_k.push(k_ready)
+    kv_v.push(v_raw)
+
+    let scale = 1.0 / std.f64.sqrt(hd.to_f64())
+    let seq_len = kv_k.len()
+    let attn_gated: Vec<f64> = Vec.filled(heads * hd, 0.0)
+    for h in 0u64..heads {
+        let kh = h / (heads / kv_heads)
+        let scores: Vec<f64> = Vec.with_capacity<f64>(seq_len)
+        let max_s = -1.0e30
+        for t in 0u64..seq_len {
+            let dot_qk = 0.0
+            for d in 0u64..hd { dot_qk += q_ready[h * hd + d] * kv_k[t][kh * hd + d] }
+            let sc = dot_qk * scale
+            if sc > max_s { max_s = sc }
+            scores.push(sc)
+        }
+        let sum_e = 0.0
+        for t in 0u64..seq_len {
+            scores[t] = std.f64.exp(scores[t] - max_s)
+            sum_e += scores[t]
+        }
+        for d in 0u64..hd {
+            let acc = 0.0
+            for t in 0u64..seq_len { acc += (scores[t] / sum_e) * kv_v[t][kh * hd + d] }
+            let g = ref_sigmoid(q_full[h * 2 * hd + hd + d])
+            attn_gated[h * hd + d] = acc * g
+        }
+    }
+    let attn_out = ref_matvec(w.attn_output, attn_gated, heads * hd, ne)
+    for s in 0u64..hc {
+        let ws = 2.0 * ref_sigmoid(attn_inj[s])
+        for d in 0u64..ne { res_hc[s * ne + d] += attn_out[d] * ws }
+    }
+
+    // 3. FFN HC mix + MoE (routed + shared) + HC combine -> h_mtp
+    let (ffn_in, ffn_inj) = ref_hc_mix(res_hc, w.hc_ffn_norm, w.hc_ffn_down_inject, w.hc_ffn_up, ne, hc, lr, hc, eps)
+    let r_logits = ref_matvec(w.ffn_gate_inp, ffn_in, ne, n_exp)
+    let r_max = r_logits[0]
+    for e in 1u64..n_exp { if r_logits[e] > r_max { r_max = r_logits[e] } }
+    let r_probs: Vec<f64> = Vec.with_capacity<f64>(n_exp)
+    let r_sum = 0.0
+    for e in 0u64..n_exp {
+        let p = std.f64.exp(r_logits[e] - r_max)
+        r_probs.push(p)
+        r_sum += p
+    }
+    for e in 0u64..n_exp { r_probs[e] = r_probs[e] / r_sum }
+    // Pick top-2 experts
+    let top_ids: Vec<u64> = []
+    let top_ws: Vec<f64> = []
+    let used: Vec<bool> = Vec.filled(n_exp, false)
+    for _k in 0u64..n_used {
+        let best_e = 0u64
+        let best_p = -1.0
+        for e in 0u64..n_exp {
+            if !used[e] && r_probs[e] > best_p { best_p = r_probs[e]; best_e = e }
+        }
+        used[best_e] = true
+        top_ids.push(best_e)
+        top_ws.push(best_p)
+    }
+    let tw_sum = 0.0
+    for tw in top_ws { tw_sum += tw }
+    for k in 0u64..n_used { top_ws[k] = top_ws[k] / tw_sum }
+
+    let ffn_out: Vec<f64> = Vec.filled(ne, 0.0)
+    for k in 0u64..n_used {
+        let eid = top_ids[k]
+        let gu_stride = n_ff * ne
+        let dn_stride = ne * n_ff
+        let g_exp = ref_matvec(w.ffn_gate_exps[eid * gu_stride..(eid + 1) * gu_stride], ffn_in, ne, n_ff)
+        let u_exp = ref_matvec(w.ffn_up_exps[eid * gu_stride..(eid + 1) * gu_stride], ffn_in, ne, n_ff)
+        let mid: Vec<f64> = Vec.with_capacity<f64>(n_ff)
+        for j in 0u64..n_ff { mid.push(ref_silu(g_exp[j]) * u_exp[j]) }
+        let d_exp = ref_matvec(w.ffn_down_exps[eid * dn_stride..(eid + 1) * dn_stride], mid, n_ff, ne)
+        for d in 0u64..ne { ffn_out[d] += top_ws[k] * d_exp[d] }
+    }
+    // Shared expert
+    let sh_g = ref_matvec(w.ffn_gate_shexp, ffn_in, ne, n_ff)
+    let sh_u = ref_matvec(w.ffn_up_shexp, ffn_in, ne, n_ff)
+    let sh_mid: Vec<f64> = Vec.with_capacity<f64>(n_ff)
+    for j in 0u64..n_ff { sh_mid.push(ref_silu(sh_g[j]) * sh_u[j]) }
+    let sh_d = ref_matvec(w.ffn_down_shexp, sh_mid, n_ff, ne)
+    let sh_dot = 0.0
+    for d in 0u64..ne { sh_dot += ffn_in[d] * w.ffn_gate_inp_shexp[d] }
+    let sh_gate = ref_sigmoid(sh_dot)
+    for d in 0u64..ne { ffn_out[d] += sh_gate * sh_d[d] }
+
+    for s in 0u64..hc {
+        let ws = 2.0 * ref_sigmoid(ffn_inj[s])
+        for d in 0u64..ne { res_hc[s * ne + d] += ffn_out[d] * ws }
+    }
+
+    // 4. MTP HC head + output.weight -> logits, argmax, top1_prob
+    let (head_in, _) = ref_hc_mix(res_hc, w.hc_head_norm, w.hc_head_down, w.hc_head_up, ne, hc, lr, 0, eps)
+    let logits = ref_matvec(w.output, head_in, ne, n_vocab)
+    let best_id = 0u32
+    let best_v = logits[0]
+    for i in 1u64..n_vocab {
+        if logits[i] > best_v { best_v = logits[i]; best_id = i.to_u32() }
+    }
+    let z = 0.0
+    for i in 0u64..n_vocab { z += std.f64.exp(logits[i] - best_v) }
+    let prob = 1.0 / z
+    (res_hc, logits, best_id, prob)
+}
+
+priv fn q4m_rel_l2_f64(got: [f32], want: [f64]) -> f64 {
+    let d2 = 0.0
+    let n2 = 0.0
+    for i in 0u64..got.len() {
+        let d = got[i].to_f64() - want[i]
+        d2 += d * d
+        n2 += want[i] * want[i]
+    }
+    if n2 == 0.0 { std.f64.sqrt(d2) } else { std.f64.sqrt(d2 / n2) }
+}
+
+test "q4 mtp: standalone synthetic MTP block matches independent float64 reference" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, rw) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-mtp-ref")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        let res = try {
+            assert m.weights.mtp is .Some(_)
+            assert m.mtp_error is .None
+            let gr = Q4Graph.open(g, m, 256u32)?
+            let run_res = try {
+                assert gr.has_mtp
+                assert gr.mtp_cache_len() == 0u32
+
+                // Generate 3 distinct (tok_emb, h_in) pairs with non-uniform stream norms so whole-8192 hnorm is truly tested!
+                let seed: u64 = 0xCAFE_BABE_1234_5678u64
+                let all_e_f32: Vec<f32> = []
+                let all_h_f32: Vec<f32> = []
+                let e_steps: Vec<Vec<f64>> = []
+                let h_steps: Vec<Vec<f64>> = []
+                for step in 0u64..3u64 {
+                    let ev: Vec<f64> = []
+                    for _i in 0u64..256u64 {
+                        let v = q4m_rand_f32(mut seed, 0.5f32)
+                        all_e_f32.push(v)
+                        ev.push(v.to_f64())
+                    }
+                    let hv: Vec<f64> = []
+                    for s in 0u64..4u64 {
+                        // Deliberately give each stream a very different amplitude (0.2, 0.8, 2.0, 0.4)
+                        // so a buggy per-stream hnorm would fail by >30% relative error!
+                        let amp = if s == 0 { 0.2f32 } else if s == 1 { 0.8f32 } else if s == 2 { 2.0f32 } else { 0.4f32 }
+                        for _i in 0u64..256u64 {
+                            let v = q4m_rand_f32(mut seed, amp)
+                            all_h_f32.push(v)
+                            hv.push(v.to_f64())
+                        }
+                    }
+                    e_steps.push(ev)
+                    h_steps.push(hv)
+                }
+
+                // 1. Sequential steps t = 0, 1, 2 vs independent float64 reference
+                let kv_k: Vec<Vec<f64>> = []
+                let kv_v: Vec<Vec<f64>> = []
+                let last_ref_h: Vec<f64> = []
+                let last_ref_l: Vec<f64> = []
+                let last_ref_id = 0u32
+                let last_ref_p = 0.0
+                for t in 0u64..3u64 {
+                    let (ref_h, ref_l, ref_id, ref_p) = ref_mtp_step_f64(rw, e_steps[t], h_steps[t], t, mut kv_k, mut kv_v)
+                    let (got_h, got_l, got_id, got_p) = gr.mtp_forward_raw(
+                        all_e_f32[t * 256u64..(t + 1) * 256u64],
+                        all_h_f32[t * 1024u64..(t + 1) * 1024u64],
+                    )?
+                    assert gr.mtp_cache_len() == (t + 1).to_u32()
+                    let err_h = q4m_rel_l2_f64(got_h, ref_h)
+                    let err_l = q4m_rel_l2_f64(got_l, ref_l)
+                    let err_p = std.f64.abs(got_p.to_f64() - ref_p)
+                    if !(err_h < 0.001) { std.test.fail_msg("step $t h_mtp rel_l2=$err_h") }
+                    if !(err_l < 0.001) { std.test.fail_msg("step $t logits rel_l2=$err_l") }
+                    if got_id != ref_id { std.test.fail_msg("step $t argmax got=$got_id want=$ref_id") }
+                    if !(err_p < 0.001) { std.test.fail_msg("step $t prob got=$got_p want=$ref_p (diff=$err_p)") }
+                    last_ref_h = ref_h
+                    last_ref_l = ref_l
+                    last_ref_id = ref_id
+                    last_ref_p = ref_p
+                }
+
+                // 2. Multi-row batch call (n = 3) after reset must match step 2 of sequential reference!
+                gr.reset()?
+                assert gr.mtp_cache_len() == 0u32
+                let (bat_h, bat_l, bat_id, bat_p) = gr.mtp_forward_raw(all_e_f32, all_h_f32)?
+                assert gr.mtp_cache_len() == 3u32
+                let b_err_h = q4m_rel_l2_f64(bat_h, last_ref_h)
+                let b_err_l = q4m_rel_l2_f64(bat_l, last_ref_l)
+                if !(b_err_h < 0.001) { std.test.fail_msg("batch3 h_mtp rel_l2=$b_err_h") }
+                if !(b_err_l < 0.001) { std.test.fail_msg("batch3 logits rel_l2=$b_err_l") }
+                if bat_id != last_ref_id { std.test.fail_msg("batch3 argmax got=$bat_id want=$last_ref_id") }
+                assert std.f64.abs(bat_p.to_f64() - last_ref_p) < 0.001
+            }
+            gr.release()
+            run_res?
+        }
+        m.release()
+        res?
+    }
+}
+
+priv fn q4m_bytes_max_f32_diff(a: [u8], b: [u8]) -> f32 {
+    if a.len() != b.len() { return 999.0f32 }
+    let mx = 0.0f32
+    let n = a.len() / 4u64
+    for i in 0u64..n {
+        let va = f32.from_bits(std.bytes.load_u32_le(a, i * 4u64))
+        let vb = f32.from_bits(std.bytes.load_u32_le(b, i * 4u64))
+        let d = if va > vb { va - vb } else { vb - va }
+        if d > mx { mx = d }
+    }
+    mx
+}
+
+test "q4 mtp: exact state rollback at every acceptance position 0..4 (GDN, PLE, QSA sparse, MTP)" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-mtp-rb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        let res = try {
+            let gr = Q4Graph.open(g, m, 64u32)?
+            let run_res = try {
+                // 17-token prompt crosses QSA budget=16 into sparse mode + pooled indexer (non-multiple of 4)!
+                let prompt: Vec<u32> = [3u32, 11, 5, 19, 7, 2, 31, 40, 12, 9, 15, 22, 6, 18, 27, 33, 4]
+                // Baseline: run clean greedy decode for 9 tokens after prompt.
+                let (_, _, first_tok) = gr.prefill_prompt_mtp(prompt, true)?
+                let clean_toks: Vec<u32> = [first_tok]
+                let cur = first_tok
+                for _i in 0u32..8u32 {
+                    cur = gr.step_ex(cur, true)?
+                    clean_toks.push(cur)
+                }
+
+                // Test every acceptance position acc in 0..=4 (keep = acc + 1 in 1..=5).
+                for acc in 0u32..5u32 {
+                    let keep = acc + 1u32
+                    // 1. Clean reference run that NEVER saw any rejected tokens: prefill + `keep` single steps + 3 follow-up steps.
+                    let (_, _, ft_clean) = gr.prefill_prompt_mtp(prompt, true)?
+                    assert ft_clean == first_tok
+                    let c_tok = ft_clean
+                    for _s in 0u32..keep {
+                        c_tok = gr.step_plain_sync_mtp(c_tok, true)?
+                    }
+                    let (ref_gc, ref_gs, ref_pc, ref_ph) = gr.read_recurrent_states()?
+                    let ref_pos = gr.pos
+                    let ref_qsa_len = gr.read_attn_cache_len(0u64)
+                    // Run 3 more tokens and check final logits
+                    let ref_follow: Vec<u32> = [c_tok]
+                    let rf_cur = c_tok
+                    for _f in 0u32..3u32 {
+                        rf_cur = gr.step_ex(rf_cur, true)?
+                        ref_follow.push(rf_cur)
+                    }
+                    let ref_final_logits = gr.logits_row()?
+
+                    // 2. Speculative verify run: draft 4 tokens via MTP (advancing mtp_cache), then build a 5-token
+                    // verify batch where drafts 0..acc match clean_toks and draft acc (if acc < 4) is deliberately wrong!
+                    let (_, _, ft_spec) = gr.prefill_prompt_mtp(prompt, true)?
+                    assert ft_spec == first_tok
+                    let _ = gr.mtp_draft(4u32, 0.0f32, true)?
+                    assert gr.mtp_cache_len() > prompt.len().to_u32()
+
+                    let batch: Vec<u32> = [clean_toks[0]]
+                    for d in 0u32..4u32 {
+                        let truth = clean_toks[(d + 1u32).to_u64()]
+                        if d < acc {
+                            batch.push(truth)
+                        } else {
+                            // Deliberately wrong token (guaranteed != truth and != eos=7)
+                            let bad = (truth + 13u32) % 64u32
+                            let bad2 = if bad == truth || bad == 7u32 { (bad + 1u32) % 64u32 } else { bad }
+                            batch.push(bad2)
+                        }
+                    }
+                    let vr = gr.forward_verify(batch, true)?
+                    if vr.accepted != acc {
+                        std.test.fail_msg("acc=$acc: got accepted=${vr.accepted}")
+                    }
+                    assert vr.tokens.len() == keep.to_u64()
+                    for i in 0u64..keep.to_u64() {
+                        if vr.tokens[i] != clean_toks[i + 1u64] {
+                            std.test.fail_msg("acc=$acc tok[$i]: got=${vr.tokens[i]} want=${clean_toks[i + 1u64]}")
+                        }
+                    }
+                    assert gr.pos == ref_pos
+                    assert gr.read_attn_cache_len(0u64) == ref_qsa_len
+                    // MTP cache must have rolled back to prompt.len() (17) so pending (keep) + mtp_cache == pos!
+                    assert gr.mtp_cache_len() == prompt.len().to_u32()
+
+                    // Assert exact recurrent state equality (GDN conv, GDN ssm, PLE conv, PLE hist)!
+                    let (got_gc, got_gs, got_pc, got_ph) = gr.read_recurrent_states()?
+                    let d_gc = q4m_bytes_max_f32_diff(got_gc, ref_gc)
+                    let d_gs = q4m_bytes_max_f32_diff(got_gs, ref_gs)
+                    let d_pc = q4m_bytes_max_f32_diff(got_pc, ref_pc)
+                    if !(d_gc < 0.001f32) { std.test.fail_msg("acc=$acc gdn_conv max_diff=$d_gc") }
+                    if !(d_gs < 0.001f32) { std.test.fail_msg("acc=$acc gdn_ssm max_diff=$d_gs") }
+                    if !(d_pc < 0.001f32) { std.test.fail_msg("acc=$acc ple_conv max_diff=$d_pc") }
+                    assert got_ph.len() == ref_ph.len()
+                    for i in 0u64..ref_ph.len() { assert got_ph[i] == ref_ph[i] }
+
+                    // Follow up 3 more tokens and verify exact token + logits parity after rollback!
+                    let sp_cur = vr.tokens[vr.tokens.len() - 1u64]
+                    assert sp_cur == ref_follow[0]
+                    for f in 0u64..3u64 {
+                        sp_cur = gr.step_ex(sp_cur, true)?
+                        if sp_cur != ref_follow[f + 1u64] {
+                            std.test.fail_msg("acc=$acc follow[$f]: got=$sp_cur want=${ref_follow[f + 1u64]}")
+                        }
+                    }
+                    let got_final_logits = gr.logits_row()?
+                    let l_err = q4g_rel_l2(got_final_logits, ref_final_logits)
+                    if !(l_err < 0.002) { std.test.fail_msg("acc=$acc post-rollback logits rel_l2=$l_err") }
+                }
+            }
+            gr.release()
+            run_res?
+        }
+        m.release()
+        res?
+    }
+}
+
+test "q4 mtp: synthetic end-to-end parity, end-of-context, stop token in accepted run, and missing MTP fallback" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-mtp-edge")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        let res = try {
+            // 1. End-of-context test (ctx_len = 24, prompt = 10, generate 14 tokens up to exact ctx_len = 24)
+            let gr = Q4Graph.open(g, m, 24u32)?
+            let run_res = try {
+                let prompt: Vec<u32> = [3u32, 11, 5, 19, 2, 31, 40, 12, 9, 15]
+                let (_, _, am0) = gr.prefill_prompt(prompt)?
+                let plain: Vec<u32> = [if gr.is_eog(am0) { gr.best_non_eog_at(0u64)? } else { am0 }]
+                let cur = plain[0]
+                while plain.len() < 15u64 && gr.pos < gr.ctx_len {
+                    cur = gr.step_ex(cur, true)?
+                    plain.push(cur)
+                }
+
+                // Now run full MTP draft+verify right up to ctx_len = 24!
+                let (_, _, sp0) = gr.prefill_prompt_mtp(prompt, true)?
+                let spec: Vec<u32> = [sp0]
+                let s_cur = sp0
+                while spec.len() < 15u64 && gr.pos < gr.ctx_len {
+                    let (drafts, _, _) = gr.mtp_draft(4u32, 0.0f32, true)?
+                    let batch: Vec<u32> = [s_cur]
+                    for d in drafts { batch.push(d) }
+                    let vr = gr.forward_verify(batch, true)?
+                    for t in vr.tokens {
+                        if spec.len() < 15u64 { spec.push(t) }
+                    }
+                    s_cur = vr.tokens[vr.tokens.len() - 1u64]
+                }
+                assert spec.len() == plain.len()
+                for i in 0u64..plain.len() {
+                    if spec[i] != plain[i] {
+                        std.test.fail_msg("eoc parity[$i]: spec=${spec[i]} plain=${plain[i]}")
+                    }
+                }
+                assert gr.pos == 24u32
+
+                // 2. Stop token inside an accepted run (`!ignore_eos`):
+                // Set EOG to include `plain[2]` so `pred[1]` is an EOG token inside `[plain[0], plain[1], plain[2], plain[3]]`!
+                gr.set_eog([7u32, plain[2]])?
+                let (_, _, _) = gr.prefill_prompt_mtp(prompt, false)?
+                let stop_batch: Vec<u32> = [plain[0], plain[1], plain[2], plain[3]]
+                let vr_stop = gr.forward_verify(stop_batch, false)?
+                assert vr_stop.hit_eos
+                // Must accept draft 0 (`plain[1]`), emit `[plain[1], plain[2]]`, and STOP before `plain[3]` -> pos == 12!
+                assert vr_stop.accepted == 1u32
+                assert vr_stop.tokens.len() == 2u64
+                assert vr_stop.tokens[0] == plain[1]
+                assert vr_stop.tokens[1] == plain[2]
+                assert gr.pos == 12u32
+                // And with ignore_eos = true, must replace EOG `plain[2]` with a non-EOG token (no hit_eos)!
+                let (_, _, _) = gr.prefill_prompt_mtp(prompt, true)?
+                let vr_ign = gr.forward_verify(stop_batch, true)?
+                assert !vr_ign.hit_eos
+                assert vr_ign.tokens.len() >= 2u64
+                assert vr_ign.tokens[1] != plain[2]
+            }
+            gr.release()
+            run_res?
+        }
+        m.release()
+        res?
+
+        // 3. Missing/stub MTP block falls back cleanly without crashing
+        let (b1, b2) = build_tiny_q4_model()
+        let sf1 = dir.join("nomtp-00001-of-00002.gguf")?
+        let sf2 = dir.join("nomtp-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(sf1, b1)?
+        std.sys.Fs.write_atomic(sf2, b2)?
+        let m2 = Q4Model.open(g, sf1)?
+        let r2 = try {
+            assert m2.weights.mtp is .None
+            assert m2.mtp_error is .Some(_)
+            let gr2 = Q4Graph.open(g, m2, 64u32)?
+            let rr2 = try {
+                assert !gr2.has_mtp
+                assert gr2.mtp_error is .Some(_)
+                let (_, _, t0) = gr2.prefill_prompt_mtp([3u32, 11, 5], true)?
+                let (d_empty, _, _) = gr2.mtp_draft(4u32, 0.0f32, true)?
+                assert d_empty.is_empty()
+                let t1 = gr2.step_plain_sync_mtp(t0, true)?
+                assert t1 < 64u32
+            }
+            gr2.release()
+            rr2?
+        }
+        m2.release()
+        r2?
+    }
+}
+
+test "q4 mtp: adaptive controller 128-token parity and CLI --draft flags" {
+    provide { GpuSys, std.sys.Host, std.tasks.PoolTasks } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-mtp-ctrl")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        let res = try {
+            let gr = Q4Graph.open(g, m, 160u32)?
+            let run_res = try {
+                let prompt: Vec<u32> = [3u32, 11, 5, 19, 2, 31, 40, 12]
+                let n_gen = 128u32
+
+                // 1. Plain decode reference (128 tokens)
+                let (_, _, p_am0) = gr.prefill_prompt(prompt)?
+                let p_cur = if gr.is_eog(p_am0) { gr.best_non_eog_at(0u64)? } else { p_am0 }
+                let plain: Vec<u32> = Vec.with_capacity<u32>(n_gen.to_u64())
+                plain.push(p_cur)
+                while plain.len() < n_gen.to_u64() {
+                    p_cur = gr.step_ex(p_cur, true)?
+                    plain.push(p_cur)
+                }
+
+                // 2. Adaptive Q4DraftCtrl(4) parity (128 tokens)
+                let (_, _, s_am0) = gr.prefill_prompt_mtp(prompt, true)?
+                let spec: Vec<u32> = Vec.with_capacity<u32>(n_gen.to_u64())
+                spec.push(s_am0)
+                let s_cur = s_am0
+                let ctrl = Q4DraftCtrl.new(Q4_DEFAULT_DRAFT)
+                while spec.len() < n_gen.to_u64() {
+                    let rem = n_gen - spec.len().to_u32()
+                    let (emitted, _) = ctrl.step_round(mut gr, s_cur, rem, true)?
+                    for t in emitted {
+                        if spec.len() < n_gen.to_u64() { spec.push(t) }
+                    }
+                    s_cur = emitted[emitted.len() - 1u64]
+                }
+                assert spec.len() == plain.len()
+                for i in 0u64..plain.len() {
+                    if spec[i] != plain[i] {
+                        std.test.fail_msg("ctrl(4) 128-tok parity[$i]: spec=${spec[i]} plain=${plain[i]}")
+                    }
+                }
+                assert ctrl.stats.verify_rounds + ctrl.stats.plain_steps > 0u64
+
+                // 3. Q4DraftCtrl(0) parity (plain mode, 0 guesses made)
+                let (_, _, z_am0) = gr.prefill_prompt(prompt)?
+                let z_cur = if gr.is_eog(z_am0) { gr.best_non_eog_at(0u64)? } else { z_am0 }
+                let zero_toks: Vec<u32> = [z_cur]
+                let ctrl0 = Q4DraftCtrl.new(0u32)
+                while zero_toks.len() < 16u64 {
+                    let rem = 16u32 - zero_toks.len().to_u32()
+                    let (emitted, _) = ctrl0.step_round(mut gr, z_cur, rem, true)?
+                    for t in emitted {
+                        if zero_toks.len() < 16u64 { zero_toks.push(t) }
+                    }
+                    z_cur = emitted[emitted.len() - 1u64]
+                }
+                assert ctrl0.stats.guesses_made == 0u64
+                for i in 0u64..16u64 {
+                    assert zero_toks[i] == plain[i]
+                }
+            }
+            gr.release()
+            run_res?
+        }
+        m.release()
+        res?
+
+        // 4. CLI --draft flags on q4-bench and q4-run (0..4 valid, >4 rejected, sampling disables drafting)
+        q4_bench_cmd(["q4-bench", "--model", f1.clone(), "--prompt-tokens", "12", "--n", "8", "--ctx", "64", "--draft", "0"])?
+        q4_bench_cmd(["q4-bench", "--model", f1.clone(), "--prompt-tokens", "12", "--n", "8", "--ctx", "64", "--draft", "4"])?
+        let bad_bench = try {
+            q4_bench_cmd(["q4-bench", "--model", f1.clone(), "--draft", "5"])?
+        }
+        assert bad_bench is .Err(_)
+        let bad_run = try {
+            q4_run_cmd(["q4-run", "--model", f1.clone(), "--prompt", "hi", "--draft", "5"])?
+        }
+        assert bad_run is .Err(_)
+        let sp_greedy = SampleParams.greedy()
+        assert sp_greedy.is_plain_greedy()
+        let sp_temp = SampleParams { temperature: 0.8f32, top_k: 40, top_p: 0.95f32, min_p: 0.05f32, repeat_penalty: 1.0f32, repeat_last_n: 0, seed: 1u64 }
+        assert !sp_temp.is_plain_greedy()
+    }
+}

@@ -1,0 +1,1098 @@
+/// Tests for Qwen4 gated sparse attention (`q4_attn.metal` and `enc_q4attn.blood`).
+namespace bcpp
+
+@derive(std.Json)
+priv struct Q4CaseJson {
+    past: u32
+    rows: u32
+    heads: u32
+    kv_heads: u32
+    head_dim: u32
+    rope_dim: u32
+    rope_base: f64
+    eps: f64
+    index_heads: u32
+    index_dim: u32
+    block: u32
+    budget: u32
+}
+
+priv fn q4_load_case(dir: str) -> Q4CaseJson needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let txt = std.sys.Fs.read_text("${dir}/case.json")?
+    std.json.decode<Q4CaseJson>(txt)?
+}
+
+priv fn q4_case_cfg(c: Q4CaseJson) -> Q4AttnConfig {
+    Q4AttnConfig {
+        heads: c.heads,
+        kv_heads: c.kv_heads,
+        head_dim: c.head_dim,
+        rope_dim: c.rope_dim,
+        rope_base: c.rope_base.to_f32(),
+        eps: c.eps.to_f32(),
+        index_heads: c.index_heads,
+        index_dim: c.index_dim,
+        block: c.block,
+        budget: c.budget,
+    }
+}
+
+priv fn q4_read_f32(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(raw.len() / 4)
+    for i in 0u64..(raw.len() / 4) {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)))
+    }
+    out
+}
+
+priv fn q4_read_u32(path: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let out: Vec<u32> = Vec.with_capacity<u32>(raw.len() / 4)
+    for i in 0u64..(raw.len() / 4) {
+        out.push(std.bytes.load_u32_le(raw, i * 4))
+    }
+    out
+}
+
+priv fn q4_upload_bytes(g: Gpu, raw: [u8]) -> Buf needs { GpuSys } fails { GpuError } {
+    let b = g.buffer(raw.len())?
+    b.write(0, raw)?
+    b
+}
+
+priv fn q4_download_f32(b: Buf, count: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.filled(count * 4, 0u8)
+    b.read(0, mut raw)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    for i in 0u64..count {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)))
+    }
+    out
+}
+
+priv fn q4_rel_err_l2(got: [f32], want: [f32]) -> f64 {
+    assert got.len() == want.len()
+    let diff2: f64 = 0.0
+    let ref2: f64 = 0.0
+    for i in 0u64..got.len() {
+        let g = got[i].to_f64()
+        let w = want[i].to_f64()
+        let d = g - w
+        diff2 += d * d
+        ref2 += w * w
+    }
+    if ref2 == 0.0 { std.f64.sqrt(diff2) } else { std.f64.sqrt(diff2 / ref2) }
+}
+
+priv fn q4_check_prepare_sheet(name: str) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let dir = "tests/qwen4/vec/${name}"
+    let jc = q4_load_case(dir)?
+    let cfg = q4_case_cfg(jc)
+    let total = jc.past + jc.rows
+    let g = Gpu.open()?
+    let pipes = Q4AttnPipes.open(g, cfg)?
+    let cap = total + 16
+    let cache = Q4AttnCache.alloc(g, cfg, cap)?
+    let sc = Q4AttnScratch.alloc(g, cfg, total, cap)?
+
+    let q_full = q4_upload_bytes(g, std.sys.Fs.read("${dir}/q_full.f32")?)?
+    let k_buf = q4_upload_bytes(g, std.sys.Fs.read("${dir}/k.f32")?)?
+    let v_buf = q4_upload_bytes(g, std.sys.Fs.read("${dir}/v.f32")?)?
+    let idx_q = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_q.f32")?)?
+    let idx_k = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_k.f32")?)?
+    let q_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/q_norm.f32")?)?
+    let k_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/k_norm.f32")?)?
+    let iq_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_q_norm.f32")?)?
+    let ik_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_k_norm.f32")?)?
+
+    let w = Q4AttnWeights {
+        q_norm: At { buf: q_norm, off: 0 },
+        k_norm: At { buf: k_norm, off: 0 },
+        index_q_norm: At { buf: iq_norm, off: 0 },
+        index_k_norm: At { buf: ik_norm, off: 0 },
+    }
+
+    // Fill past tokens first if past > 0
+    if jc.past > 0 {
+        let inp0 = Q4AttnInputs {
+            q_full: At { buf: q_full, off: 0 },
+            k: At { buf: k_buf, off: 0 },
+            v: At { buf: v_buf, off: 0 },
+            index_q: At { buf: idx_q, off: 0 },
+            index_k: At { buf: idx_k, off: 0 },
+        }
+        let e0 = g.begin()?
+        pipes.enc_prepare(e0, cfg, cache, sc, inp0, w, jc.past, false)?
+        e0.submit()?
+        let _s0 = e0.wait()?
+        cache.len = jc.past
+    }
+
+    // Now run the last `rows` tokens starting at offset `past`
+    let q_row_bytes = cfg.heads.to_u64() * cfg.head_dim.to_u64() * 2 * 4
+    let kv_row_bytes = cfg.kv_heads.to_u64() * cfg.head_dim.to_u64() * 4
+    let iq_row_bytes = cfg.index_heads.to_u64() * cfg.index_dim.to_u64() * 4
+    let ik_row_bytes = cfg.index_dim.to_u64() * 4
+    let p64 = jc.past.to_u64()
+    let inp1 = Q4AttnInputs {
+        q_full: At { buf: q_full, off: p64 * q_row_bytes },
+        k: At { buf: k_buf, off: p64 * kv_row_bytes },
+        v: At { buf: v_buf, off: p64 * kv_row_bytes },
+        index_q: At { buf: idx_q, off: p64 * iq_row_bytes },
+        index_k: At { buf: idx_k, off: p64 * ik_row_bytes },
+    }
+    let e1 = g.begin()?
+    pipes.enc_prepare(e1, cfg, cache, sc, inp1, w, jc.rows, true)?
+    e1.submit()?
+    let _s1 = e1.wait()?
+    cache.len = total
+
+    // Check q_ready
+    let want_q = q4_read_f32("${dir}/q_ready.f32")?
+    let got_q = q4_download_f32(sc.q_ready, want_q.len())?
+    let err_q = q4_rel_err_l2(got_q, want_q)
+
+    // Check pooled
+    let want_p = q4_read_f32("${dir}/pooled.f32")?
+    let got_p = q4_download_f32(cache.idx_k_pooled, want_p.len())?
+    let err_p = q4_rel_err_l2(got_p, want_p)
+
+    std.sys.Stdio.eprintln("q4 prepare ${name}: q_ready rel_err=${err_q}, pooled rel_err=${err_p}")
+    assert err_q <= 0.0001
+    assert err_p <= 0.0001
+
+    q_full.release()
+    k_buf.release()
+    v_buf.release()
+    idx_q.release()
+    idx_k.release()
+    q_norm.release()
+    k_norm.release()
+    iq_norm.release()
+    ik_norm.release()
+    sc.release()
+    cache.release()
+}
+
+test "q4 prepare matches q_ready and pooled on all four sheets" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            q4_check_prepare_sheet("attn_dense_prefill")?
+            q4_check_prepare_sheet("attn_dense_step")?
+            q4_check_prepare_sheet("attn_sparse_chunk")?
+            q4_check_prepare_sheet("attn_sparse_step")?
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("GpuError: ${message}")
+                assert false
+            }
+            _ => ?
+        }
+    }
+}
+
+priv fn q4_check_dense_sheet(name: str) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let dir = "tests/qwen4/vec/${name}"
+    let jc = q4_load_case(dir)?
+    let cfg = q4_case_cfg(jc)
+    let total = jc.past + jc.rows
+    let g = Gpu.open()?
+    let pipes = Q4AttnPipes.open(g, cfg)?
+    let cap = total + 16
+    let cache = Q4AttnCache.alloc(g, cfg, cap)?
+    let sc = Q4AttnScratch.alloc(g, cfg, total, cap)?
+
+    let q_full = q4_upload_bytes(g, std.sys.Fs.read("${dir}/q_full.f32")?)?
+    let k_buf = q4_upload_bytes(g, std.sys.Fs.read("${dir}/k.f32")?)?
+    let v_buf = q4_upload_bytes(g, std.sys.Fs.read("${dir}/v.f32")?)?
+    let idx_q = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_q.f32")?)?
+    let idx_k = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_k.f32")?)?
+    let q_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/q_norm.f32")?)?
+    let k_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/k_norm.f32")?)?
+    let iq_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_q_norm.f32")?)?
+    let ik_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_k_norm.f32")?)?
+    let out_buf = g.buffer(jc.rows.to_u64() * cfg.heads.to_u64() * cfg.head_dim.to_u64() * 4)?
+
+    let w = Q4AttnWeights {
+        q_norm: At { buf: q_norm, off: 0 },
+        k_norm: At { buf: k_norm, off: 0 },
+        index_q_norm: At { buf: iq_norm, off: 0 },
+        index_k_norm: At { buf: ik_norm, off: 0 },
+    }
+
+    if jc.past > 0 {
+        let inp0 = Q4AttnInputs {
+            q_full: At { buf: q_full, off: 0 },
+            k: At { buf: k_buf, off: 0 },
+            v: At { buf: v_buf, off: 0 },
+            index_q: At { buf: idx_q, off: 0 },
+            index_k: At { buf: idx_k, off: 0 },
+        }
+        let e0 = g.begin()?
+        pipes.enc_prepare(e0, cfg, cache, sc, inp0, w, jc.past, false)?
+        e0.submit()?
+        let _s0 = e0.wait()?
+        cache.len = jc.past
+    }
+
+    let q_row_bytes = cfg.heads.to_u64() * cfg.head_dim.to_u64() * 2 * 4
+    let kv_row_bytes = cfg.kv_heads.to_u64() * cfg.head_dim.to_u64() * 4
+    let iq_row_bytes = cfg.index_heads.to_u64() * cfg.index_dim.to_u64() * 4
+    let ik_row_bytes = cfg.index_dim.to_u64() * 4
+    let p64 = jc.past.to_u64()
+    let inp1 = Q4AttnInputs {
+        q_full: At { buf: q_full, off: p64 * q_row_bytes },
+        k: At { buf: k_buf, off: p64 * kv_row_bytes },
+        v: At { buf: v_buf, off: p64 * kv_row_bytes },
+        index_q: At { buf: idx_q, off: p64 * iq_row_bytes },
+        index_k: At { buf: idx_k, off: p64 * ik_row_bytes },
+    }
+    let e1 = g.begin()?
+    pipes.enc_prepare(e1, cfg, cache, sc, inp1, w, jc.rows, false)?
+    e1.barrier()?
+    pipes.enc_attend_dense(e1, cfg, cache, sc, inp1.q_full, At { buf: out_buf, off: 0 }, jc.rows)?
+    e1.submit()?
+    let _s1 = e1.wait()?
+
+    let want_out = q4_read_f32("${dir}/out.f32")?
+    let got_out = q4_download_f32(out_buf, want_out.len())?
+    let err_out = q4_rel_err_l2(got_out, want_out)
+    std.sys.Stdio.eprintln("q4 dense ${name}: out rel_err=${err_out}")
+    assert err_out <= 0.002
+
+    out_buf.release()
+    q_full.release()
+    k_buf.release()
+    v_buf.release()
+    idx_q.release()
+    idx_k.release()
+    q_norm.release()
+    k_norm.release()
+    iq_norm.release()
+    ik_norm.release()
+    sc.release()
+    cache.release()
+}
+
+test "q4 dense gated attention matches attn_dense_prefill and attn_dense_step" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            q4_check_dense_sheet("attn_dense_prefill")?
+            q4_check_dense_sheet("attn_dense_step")?
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("GpuError: ${message}")
+                assert false
+            }
+            _ => ?
+        }
+    }
+}
+
+priv fn q4_download_u32(b: Buf, count: u64) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.filled(count * 4, 0u8)
+    b.read(0, mut raw)?
+    let out: Vec<u32> = Vec.with_capacity<u32>(count)
+    for i in 0u64..count {
+        out.push(std.bytes.load_u32_le(raw, i * 4))
+    }
+    out
+}
+
+priv fn q4_check_keep_sheet(name: str) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let dir = "tests/qwen4/vec/${name}"
+    let jc = q4_load_case(dir)?
+    let cfg = q4_case_cfg(jc)
+    let total = jc.past + jc.rows
+    let g = Gpu.open()?
+    let pipes = Q4AttnPipes.open(g, cfg)?
+    let cap = total + 16
+    let cache = Q4AttnCache.alloc(g, cfg, cap)?
+    let sc = Q4AttnScratch.alloc(g, cfg, total, cap)?
+
+    let q_full = q4_upload_bytes(g, std.sys.Fs.read("${dir}/q_full.f32")?)?
+    let k_buf = q4_upload_bytes(g, std.sys.Fs.read("${dir}/k.f32")?)?
+    let v_buf = q4_upload_bytes(g, std.sys.Fs.read("${dir}/v.f32")?)?
+    let idx_q = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_q.f32")?)?
+    let idx_k = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_k.f32")?)?
+    let q_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/q_norm.f32")?)?
+    let k_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/k_norm.f32")?)?
+    let iq_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_q_norm.f32")?)?
+    let ik_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_k_norm.f32")?)?
+
+    let w = Q4AttnWeights {
+        q_norm: At { buf: q_norm, off: 0 },
+        k_norm: At { buf: k_norm, off: 0 },
+        index_q_norm: At { buf: iq_norm, off: 0 },
+        index_k_norm: At { buf: ik_norm, off: 0 },
+    }
+
+    if jc.past > 0 {
+        let inp0 = Q4AttnInputs {
+            q_full: At { buf: q_full, off: 0 },
+            k: At { buf: k_buf, off: 0 },
+            v: At { buf: v_buf, off: 0 },
+            index_q: At { buf: idx_q, off: 0 },
+            index_k: At { buf: idx_k, off: 0 },
+        }
+        let e0 = g.begin()?
+        pipes.enc_prepare(e0, cfg, cache, sc, inp0, w, jc.past, false)?
+        e0.submit()?
+        let _s0 = e0.wait()?
+        cache.len = jc.past
+    }
+
+    let q_row_bytes = cfg.heads.to_u64() * cfg.head_dim.to_u64() * 2 * 4
+    let kv_row_bytes = cfg.kv_heads.to_u64() * cfg.head_dim.to_u64() * 4
+    let iq_row_bytes = cfg.index_heads.to_u64() * cfg.index_dim.to_u64() * 4
+    let ik_row_bytes = cfg.index_dim.to_u64() * 4
+    let p64 = jc.past.to_u64()
+    let inp1 = Q4AttnInputs {
+        q_full: At { buf: q_full, off: p64 * q_row_bytes },
+        k: At { buf: k_buf, off: p64 * kv_row_bytes },
+        v: At { buf: v_buf, off: p64 * kv_row_bytes },
+        index_q: At { buf: idx_q, off: p64 * iq_row_bytes },
+        index_k: At { buf: idx_k, off: p64 * ik_row_bytes },
+    }
+
+    let sparse = total > cfg.budget
+    let e1 = g.begin()?
+    pipes.enc_prepare(e1, cfg, cache, sc, inp1, w, jc.rows, sparse)?
+    if sparse {
+        e1.barrier()?
+        pipes.enc_select(e1, cfg, cache, sc, jc.rows)?
+    }
+    e1.submit()?
+    let _s1 = e1.wait()?
+
+    let want_keep = q4_read_u32("${dir}/keep.u32")?
+    let got_keep: Vec<u32> = Vec.filled(jc.rows.to_u64() * total.to_u64(), 0u32)
+    if !sparse {
+        for r in 0u64..jc.rows.to_u64() {
+            let pos = p64 + r
+            for c_i in 0u64..(pos + 1) {
+                got_keep[r * total.to_u64() + c_i] = 1u32
+            }
+        }
+    } else {
+        let top_blocks = (cfg.budget / cfg.block).to_u64()
+        let sel = q4_download_u32(sc.sel_blocks, jc.rows.to_u64() * top_blocks)?
+        for r in 0u64..jc.rows.to_u64() {
+            let pos = p64 + r
+            let n_vis = (pos + 1) / 4
+            let n_keep = if n_vis < top_blocks { n_vis } else { top_blocks }
+            for bi in 0u64..n_keep {
+                let b = sel[r * top_blocks + bi].to_u64()
+                for m in 0u64..4u64 {
+                    got_keep[r * total.to_u64() + b * 4 + m] = 1u32
+                }
+            }
+            for t in (n_vis * 4)..(pos + 1) {
+                got_keep[r * total.to_u64() + t] = 1u32
+            }
+        }
+    }
+
+    let mismatches: u64 = 0
+    for i in 0u64..want_keep.len() {
+        if got_keep[i] != want_keep[i] { mismatches += 1 }
+    }
+    std.sys.Stdio.eprintln("q4 keep ${name}: mismatches=${mismatches} / ${want_keep.len()}")
+    assert mismatches == 0
+
+    q_full.release()
+    k_buf.release()
+    v_buf.release()
+    idx_q.release()
+    idx_k.release()
+    q_norm.release()
+    k_norm.release()
+    iq_norm.release()
+    ik_norm.release()
+    sc.release()
+    cache.release()
+}
+
+test "q4 sparse selection keep matches all four sheets exactly" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            q4_check_keep_sheet("attn_dense_prefill")?
+            q4_check_keep_sheet("attn_dense_step")?
+            q4_check_keep_sheet("attn_sparse_chunk")?
+            q4_check_keep_sheet("attn_sparse_step")?
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("GpuError: ${message}")
+                assert false
+            }
+            _ => ?
+        }
+    }
+}
+
+priv fn q4_check_full_sheet(name: str) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let dir = "tests/qwen4/vec/${name}"
+    let jc = q4_load_case(dir)?
+    let cfg = q4_case_cfg(jc)
+    let total = jc.past + jc.rows
+    let g = Gpu.open()?
+    let pipes = Q4AttnPipes.open(g, cfg)?
+    let cap = total + 16
+    let cache = Q4AttnCache.alloc(g, cfg, cap)?
+    let sc = Q4AttnScratch.alloc(g, cfg, total, cap)?
+
+    let q_full = q4_upload_bytes(g, std.sys.Fs.read("${dir}/q_full.f32")?)?
+    let k_buf = q4_upload_bytes(g, std.sys.Fs.read("${dir}/k.f32")?)?
+    let v_buf = q4_upload_bytes(g, std.sys.Fs.read("${dir}/v.f32")?)?
+    let idx_q = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_q.f32")?)?
+    let idx_k = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_k.f32")?)?
+    let q_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/q_norm.f32")?)?
+    let k_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/k_norm.f32")?)?
+    let iq_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_q_norm.f32")?)?
+    let ik_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_k_norm.f32")?)?
+    let out_past = g.buffer((if jc.past > 0 { jc.past } else { 1u32 }).to_u64() * cfg.heads.to_u64() * cfg.head_dim.to_u64() * 4)?
+    let out_buf = g.buffer(jc.rows.to_u64() * cfg.heads.to_u64() * cfg.head_dim.to_u64() * 4)?
+
+    let w = Q4AttnWeights {
+        q_norm: At { buf: q_norm, off: 0 },
+        k_norm: At { buf: k_norm, off: 0 },
+        index_q_norm: At { buf: iq_norm, off: 0 },
+        index_k_norm: At { buf: ik_norm, off: 0 },
+    }
+
+    if jc.past > 0 {
+        let inp0 = Q4AttnInputs {
+            q_full: At { buf: q_full, off: 0 },
+            k: At { buf: k_buf, off: 0 },
+            v: At { buf: v_buf, off: 0 },
+            index_q: At { buf: idx_q, off: 0 },
+            index_k: At { buf: idx_k, off: 0 },
+        }
+        let e0 = g.begin()?
+        pipes.enc_forward(e0, cfg, mut cache, sc, inp0, w, At { buf: out_past, off: 0 }, jc.past)?
+        e0.submit()?
+        let _s0 = e0.wait()?
+        assert cache.len == jc.past
+    }
+
+    let q_row_bytes = cfg.heads.to_u64() * cfg.head_dim.to_u64() * 2 * 4
+    let kv_row_bytes = cfg.kv_heads.to_u64() * cfg.head_dim.to_u64() * 4
+    let iq_row_bytes = cfg.index_heads.to_u64() * cfg.index_dim.to_u64() * 4
+    let ik_row_bytes = cfg.index_dim.to_u64() * 4
+    let p64 = jc.past.to_u64()
+    let inp1 = Q4AttnInputs {
+        q_full: At { buf: q_full, off: p64 * q_row_bytes },
+        k: At { buf: k_buf, off: p64 * kv_row_bytes },
+        v: At { buf: v_buf, off: p64 * kv_row_bytes },
+        index_q: At { buf: idx_q, off: p64 * iq_row_bytes },
+        index_k: At { buf: idx_k, off: p64 * ik_row_bytes },
+    }
+    let e1 = g.begin()?
+    pipes.enc_forward(e1, cfg, mut cache, sc, inp1, w, At { buf: out_buf, off: 0 }, jc.rows)?
+    e1.submit()?
+    let _s1 = e1.wait()?
+    assert cache.len == total
+
+    let want_q = q4_read_f32("${dir}/q_ready.f32")?
+    let got_q = q4_download_f32(sc.q_ready, want_q.len())?
+    let err_q = q4_rel_err_l2(got_q, want_q)
+
+    let want_p = q4_read_f32("${dir}/pooled.f32")?
+    let got_p = q4_download_f32(cache.idx_k_pooled, want_p.len())?
+    let err_p = q4_rel_err_l2(got_p, want_p)
+
+    let want_out = q4_read_f32("${dir}/out.f32")?
+    let got_out = q4_download_f32(out_buf, want_out.len())?
+    let err_out = q4_rel_err_l2(got_out, want_out)
+
+    let want_keep = q4_read_u32("${dir}/keep.u32")?
+    let got_keep: Vec<u32> = Vec.filled(jc.rows.to_u64() * total.to_u64(), 0u32)
+    let sparse = total > cfg.budget
+    if !sparse {
+        for r in 0u64..jc.rows.to_u64() {
+            let pos = p64 + r
+            for c_i in 0u64..(pos + 1) {
+                got_keep[r * total.to_u64() + c_i] = 1u32
+            }
+        }
+    } else {
+        let top_blocks = (cfg.budget / cfg.block).to_u64()
+        let sel = q4_download_u32(sc.sel_blocks, jc.rows.to_u64() * top_blocks)?
+        for r in 0u64..jc.rows.to_u64() {
+            let pos = p64 + r
+            let n_vis = (pos + 1) / 4
+            let n_keep = if n_vis < top_blocks { n_vis } else { top_blocks }
+            for bi in 0u64..n_keep {
+                let b = sel[r * top_blocks + bi].to_u64()
+                for m in 0u64..4u64 {
+                    got_keep[r * total.to_u64() + b * 4 + m] = 1u32
+                }
+            }
+            for t in (n_vis * 4)..(pos + 1) {
+                got_keep[r * total.to_u64() + t] = 1u32
+            }
+        }
+    }
+    let mismatches: u64 = 0
+    for i in 0u64..want_keep.len() {
+        if got_keep[i] != want_keep[i] { mismatches += 1 }
+    }
+
+    std.sys.Stdio.eprintln("q4 full ${name}: q_ready=${err_q} pooled=${err_p} out=${err_out} keep_miss=${mismatches}")
+    assert err_q <= 0.0001
+    assert err_p <= 0.0001
+    assert err_out <= 0.002
+    assert mismatches == 0
+
+    out_past.release()
+    out_buf.release()
+    q_full.release()
+    k_buf.release()
+    v_buf.release()
+    idx_q.release()
+    idx_k.release()
+    q_norm.release()
+    k_norm.release()
+    iq_norm.release()
+    ik_norm.release()
+    sc.release()
+    cache.release()
+}
+
+test "q4 full forward matches all four sheets (dense and sparse)" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            q4_check_full_sheet("attn_dense_prefill")?
+            q4_check_full_sheet("attn_dense_step")?
+            q4_check_full_sheet("attn_sparse_chunk")?
+            q4_check_full_sheet("attn_sparse_step")?
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("GpuError: ${message}")
+                assert false
+            }
+            _ => ?
+        }
+    }
+}
+
+test "q4 rollback mid-block overwrites cells and re-pools blocks accurately" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            let dir = "tests/qwen4/vec/attn_sparse_chunk"
+            let jc = q4_load_case(dir)?
+            let cfg = q4_case_cfg(jc)
+            let total = jc.past + jc.rows // 96
+            let g = Gpu.open()?
+            let pipes = Q4AttnPipes.open(g, cfg)?
+            let cap = total + 16
+            let cache = Q4AttnCache.alloc(g, cfg, cap)?
+            let sc = Q4AttnScratch.alloc(g, cfg, total, cap)?
+
+            let q_full_bytes = std.sys.Fs.read("${dir}/q_full.f32")?
+            let k_bytes = std.sys.Fs.read("${dir}/k.f32")?
+            let v_bytes = std.sys.Fs.read("${dir}/v.f32")?
+            let iq_bytes = std.sys.Fs.read("${dir}/index_q.f32")?
+            let ik_bytes = std.sys.Fs.read("${dir}/index_k.f32")?
+
+            let q_full = q4_upload_bytes(g, q_full_bytes)?
+            let k_buf = q4_upload_bytes(g, k_bytes)?
+            let v_buf = q4_upload_bytes(g, v_bytes)?
+            let idx_q = q4_upload_bytes(g, iq_bytes)?
+            let idx_k = q4_upload_bytes(g, ik_bytes)?
+            let q_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/q_norm.f32")?)?
+            let k_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/k_norm.f32")?)?
+            let iq_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_q_norm.f32")?)?
+            let ik_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_k_norm.f32")?)?
+            let out_tmp = g.buffer(total.to_u64() * cfg.heads.to_u64() * cfg.head_dim.to_u64() * 4)?
+
+            let w = Q4AttnWeights {
+                q_norm: At { buf: q_norm, off: 0 },
+                k_norm: At { buf: k_norm, off: 0 },
+                index_q_norm: At { buf: iq_norm, off: 0 },
+                index_k_norm: At { buf: ik_norm, off: 0 },
+            }
+
+            // 1. Fill tokens 0..84 (85 tokens: 21 full blocks + cell 84 of block 21)
+            let inp_a = Q4AttnInputs {
+                q_full: At { buf: q_full, off: 0 },
+                k: At { buf: k_buf, off: 0 },
+                v: At { buf: v_buf, off: 0 },
+                index_q: At { buf: idx_q, off: 0 },
+                index_k: At { buf: idx_k, off: 0 },
+            }
+            let ea = g.begin()?
+            pipes.enc_forward(ea, cfg, mut cache, sc, inp_a, w, At { buf: out_tmp, off: 0 }, 85u32)?
+            ea.submit()?
+            let _sa = ea.wait()?
+            assert cache.len == 85
+
+            // 2. Append 11 garbage tokens (positions 85..95), polluting blocks 21, 22, 23 and KV cells 85..95
+            let junk_q_bytes: Vec<u8> = []
+            for _i in 0u64..(11u64 * cfg.heads.to_u64() * cfg.head_dim.to_u64() * 2) {
+                junk_q_bytes.push_u32_le(7.5f32.to_bits())
+            }
+            let junk_kv_bytes: Vec<u8> = []
+            for _i in 0u64..(11u64 * cfg.kv_heads.to_u64() * cfg.head_dim.to_u64()) {
+                junk_kv_bytes.push_u32_le((-9.25f32).to_bits())
+            }
+            let junk_iq_bytes: Vec<u8> = []
+            for _i in 0u64..(11u64 * cfg.index_heads.to_u64() * cfg.index_dim.to_u64()) {
+                junk_iq_bytes.push_u32_le(3.25f32.to_bits())
+            }
+            let junk_ik_bytes: Vec<u8> = []
+            for _i in 0u64..(11u64 * cfg.index_dim.to_u64()) {
+                junk_ik_bytes.push_u32_le(13.5f32.to_bits())
+            }
+            let jq = q4_upload_bytes(g, junk_q_bytes)?
+            let jk = q4_upload_bytes(g, junk_kv_bytes)?
+            let jv = q4_upload_bytes(g, junk_kv_bytes)?
+            let jiq = q4_upload_bytes(g, junk_iq_bytes)?
+            let jik = q4_upload_bytes(g, junk_ik_bytes)?
+            let inp_junk = Q4AttnInputs {
+                q_full: At { buf: jq, off: 0 },
+                k: At { buf: jk, off: 0 },
+                v: At { buf: jv, off: 0 },
+                index_q: At { buf: jiq, off: 0 },
+                index_k: At { buf: jik, off: 0 },
+            }
+            let ej = g.begin()?
+            pipes.enc_forward(ej, cfg, mut cache, sc, inp_junk, w, At { buf: out_tmp, off: 0 }, 11u32)?
+            ej.submit()?
+            let _sj = ej.wait()?
+            assert cache.len == 96
+
+            // 3. Roll back 11 tokens (back to 85, mid-block 21!)
+            cache.rollback(11u32)?
+            assert cache.len == 85
+
+            // 4. Feed real tokens 85..89 (re-pools block 21 from kept cell 84 + new 85..87)
+            let q_row = cfg.heads.to_u64() * cfg.head_dim.to_u64() * 2 * 4
+            let kv_row = cfg.kv_heads.to_u64() * cfg.head_dim.to_u64() * 4
+            let iq_row = cfg.index_heads.to_u64() * cfg.index_dim.to_u64() * 4
+            let ik_row = cfg.index_dim.to_u64() * 4
+            let inp_b = Q4AttnInputs {
+                q_full: At { buf: q_full, off: 85u64 * q_row },
+                k: At { buf: k_buf, off: 85u64 * kv_row },
+                v: At { buf: v_buf, off: 85u64 * kv_row },
+                index_q: At { buf: idx_q, off: 85u64 * iq_row },
+                index_k: At { buf: idx_k, off: 85u64 * ik_row },
+            }
+            let eb = g.begin()?
+            pipes.enc_forward(eb, cfg, mut cache, sc, inp_b, w, At { buf: out_tmp, off: 0 }, 5u32)?
+            eb.submit()?
+            let _sb = eb.wait()?
+            assert cache.len == 90
+
+            // 5. Feed real tokens 90..95 (re-pools blocks 22, 23 and runs sparse chunk)
+            let out_final = g.buffer(6u64 * cfg.heads.to_u64() * cfg.head_dim.to_u64() * 4)?
+            let inp_c = Q4AttnInputs {
+                q_full: At { buf: q_full, off: 90u64 * q_row },
+                k: At { buf: k_buf, off: 90u64 * kv_row },
+                v: At { buf: v_buf, off: 90u64 * kv_row },
+                index_q: At { buf: idx_q, off: 90u64 * iq_row },
+                index_k: At { buf: idx_k, off: 90u64 * ik_row },
+            }
+            let ec = g.begin()?
+            pipes.enc_forward(ec, cfg, mut cache, sc, inp_c, w, At { buf: out_final, off: 0 }, 6u32)?
+            ec.submit()?
+            let _sc = ec.wait()?
+            assert cache.len == 96
+
+            let want_p = q4_read_f32("${dir}/pooled.f32")?
+            let got_p = q4_download_f32(cache.idx_k_pooled, want_p.len())?
+            assert q4_rel_err_l2(got_p, want_p) <= 0.0001
+
+            let want_out = q4_read_f32("${dir}/out.f32")?
+            let got_out = q4_download_f32(out_final, want_out.len())?
+            assert q4_rel_err_l2(got_out, want_out) <= 0.002
+
+            // Also test tiled mat scorer (rows=12 >= 8) after rolling back 12 tokens to 84
+            cache.rollback(12u32)?
+            assert cache.len == 84
+            let out_12 = g.buffer(12u64 * cfg.heads.to_u64() * cfg.head_dim.to_u64() * 4)?
+            let inp_d = Q4AttnInputs {
+                q_full: At { buf: q_full, off: 84u64 * q_row },
+                k: At { buf: k_buf, off: 84u64 * kv_row },
+                v: At { buf: v_buf, off: 84u64 * kv_row },
+                index_q: At { buf: idx_q, off: 84u64 * iq_row },
+                index_k: At { buf: idx_k, off: 84u64 * ik_row },
+            }
+            let ed = g.begin()?
+            pipes.enc_forward(ed, cfg, mut cache, sc, inp_d, w, At { buf: out_12, off: 0 }, 12u32)?
+            ed.submit()?
+            let _sd = ed.wait()?
+            let got_12 = q4_download_f32(out_12, 12u64 * cfg.heads.to_u64() * cfg.head_dim.to_u64())?
+            let stride = cfg.heads.to_u64() * cfg.head_dim.to_u64()
+            let last_6 = got_12.slice(6u64 * stride, 12u64 * stride)
+            assert q4_rel_err_l2(last_6, want_out) <= 0.002
+
+            // Check exact keep on rows 6..11 from the 12-row tiled mat path
+            let want_keep = q4_read_u32("${dir}/keep.u32")?
+            let top_blocks = (cfg.budget / cfg.block).to_u64()
+            let sel = q4_download_u32(sc.sel_blocks, 12u64 * top_blocks)?
+            let got_keep: Vec<u32> = Vec.filled(6u64 * 96u64, 0u32)
+            for r in 0u64..6u64 {
+                let row12 = r + 6
+                let pos = 90u64 + r
+                let n_vis = (pos + 1) / 4
+                let n_keep = if n_vis < top_blocks { n_vis } else { top_blocks }
+                for bi in 0u64..n_keep {
+                    let b = sel[row12 * top_blocks + bi].to_u64()
+                    for m in 0u64..4u64 { got_keep[r * 96u64 + b * 4 + m] = 1u32 }
+                }
+                for t in (n_vis * 4)..(pos + 1) { got_keep[r * 96u64 + t] = 1u32 }
+            }
+            for i in 0u64..want_keep.len() { assert got_keep[i] == want_keep[i] }
+
+            out_12.release()
+            out_final.release()
+            out_tmp.release()
+            jq.release()
+            jk.release()
+            jv.release()
+            jiq.release()
+            jik.release()
+            q_full.release()
+            k_buf.release()
+            v_buf.release()
+            idx_q.release()
+            idx_k.release()
+            q_norm.release()
+            k_norm.release()
+            iq_norm.release()
+            ik_norm.release()
+            sc.release()
+            cache.release()
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("GpuError: ${message}")
+                assert false
+            }
+            _ => ?
+        }
+    }
+}
+
+priv fn q4_check_r8_sheet(name: str) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    // Replicate heads 4 -> 16 (R=2 -> R=8) to verify the Q4_FULL8=true ("f8") fast path!
+    // Original heads [0, 1] use kv_head 0; [2, 3] use kv_head 1.
+    // Replicated heads [0,1,0,1,0,1,0,1] use kv_head 0; [2,3,2,3,2,3,2,3] use kv_head 1.
+    let dir = "tests/qwen4/vec/${name}"
+    let jc = q4_load_case(dir)?
+    let cfg = q4_case_cfg(jc)
+    cfg.heads = 16u32
+    let total = jc.past + jc.rows
+    let g = Gpu.open()?
+    let pipes = Q4AttnPipes.open(g, cfg)?
+    let cap = total + 16
+    let cache = Q4AttnCache.alloc(g, cfg, cap)?
+    let sc = Q4AttnScratch.alloc(g, cfg, total, cap)?
+
+    let orig_q = std.sys.Fs.read("${dir}/q_full.f32")?
+    let head_bytes = 512u64 * 4u64
+    let rep_q: Vec<u8> = Vec.with_capacity<u8>(total.to_u64() * 16u64 * head_bytes)
+    for row in 0u64..total.to_u64() {
+        let r_off = row * 4u64 * head_bytes
+        for _rep in 0u64..4u64 {
+            for j in 0u64..(2u64 * head_bytes) { rep_q.push(orig_q[r_off + j]) }
+        }
+        for _rep in 0u64..4u64 {
+            for j in (2u64 * head_bytes)..(4u64 * head_bytes) { rep_q.push(orig_q[r_off + j]) }
+        }
+    }
+
+    let q_full = q4_upload_bytes(g, rep_q)?
+    let k_buf = q4_upload_bytes(g, std.sys.Fs.read("${dir}/k.f32")?)?
+    let v_buf = q4_upload_bytes(g, std.sys.Fs.read("${dir}/v.f32")?)?
+    let idx_q = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_q.f32")?)?
+    let idx_k = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_k.f32")?)?
+    let q_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/q_norm.f32")?)?
+    let k_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/k_norm.f32")?)?
+    let iq_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_q_norm.f32")?)?
+    let ik_norm = q4_upload_bytes(g, std.sys.Fs.read("${dir}/index_k_norm.f32")?)?
+    let out_past = g.buffer((if jc.past > 0 { jc.past } else { 1u32 }).to_u64() * 16u64 * 256u64 * 4)?
+    let out_buf = g.buffer(jc.rows.to_u64() * 16u64 * 256u64 * 4)?
+
+    let w = Q4AttnWeights {
+        q_norm: At { buf: q_norm, off: 0 },
+        k_norm: At { buf: k_norm, off: 0 },
+        index_q_norm: At { buf: iq_norm, off: 0 },
+        index_k_norm: At { buf: ik_norm, off: 0 },
+    }
+
+    if jc.past > 0 {
+        let inp0 = Q4AttnInputs {
+            q_full: At { buf: q_full, off: 0 },
+            k: At { buf: k_buf, off: 0 },
+            v: At { buf: v_buf, off: 0 },
+            index_q: At { buf: idx_q, off: 0 },
+            index_k: At { buf: idx_k, off: 0 },
+        }
+        let e0 = g.begin()?
+        pipes.enc_forward(e0, cfg, mut cache, sc, inp0, w, At { buf: out_past, off: 0 }, jc.past)?
+        e0.submit()?
+        let _s0 = e0.wait()?
+    }
+
+    let q_row = 16u64 * 512u64 * 4u64
+    let kv_row = 2u64 * 256u64 * 4u64
+    let iq_row = cfg.index_heads.to_u64() * cfg.index_dim.to_u64() * 4u64
+    let ik_row = cfg.index_dim.to_u64() * 4u64
+    let p64 = jc.past.to_u64()
+    let inp1 = Q4AttnInputs {
+        q_full: At { buf: q_full, off: p64 * q_row },
+        k: At { buf: k_buf, off: p64 * kv_row },
+        v: At { buf: v_buf, off: p64 * kv_row },
+        index_q: At { buf: idx_q, off: p64 * iq_row },
+        index_k: At { buf: idx_k, off: p64 * ik_row },
+    }
+    let e1 = g.begin()?
+    pipes.enc_forward(e1, cfg, mut cache, sc, inp1, w, At { buf: out_buf, off: 0 }, jc.rows)?
+    e1.submit()?
+    let _s1 = e1.wait()?
+
+    let want_orig = q4_read_f32("${dir}/out.f32")?
+    let want_rep: Vec<f32> = Vec.with_capacity<f32>(jc.rows.to_u64() * 16u64 * 256u64)
+    for row in 0u64..jc.rows.to_u64() {
+        let r_off = row * 4u64 * 256u64
+        for _rep in 0u64..4u64 {
+            for j in 0u64..(2u64 * 256u64) { want_rep.push(want_orig[r_off + j]) }
+        }
+        for _rep in 0u64..4u64 {
+            for j in (2u64 * 256u64)..(4u64 * 256u64) { want_rep.push(want_orig[r_off + j]) }
+        }
+    }
+    let got_out = q4_download_f32(out_buf, want_rep.len())?
+    let err = q4_rel_err_l2(got_out, want_rep)
+    assert err <= 0.002
+
+    out_past.release()
+    out_buf.release()
+    q_full.release()
+    k_buf.release()
+    v_buf.release()
+    idx_q.release()
+    idx_k.release()
+    q_norm.release()
+    k_norm.release()
+    iq_norm.release()
+    ik_norm.release()
+    sc.release()
+    cache.release()
+}
+
+test "q4 real head ratio (16 heads, 2 kv_heads, R=8) f8 kernels match sheets" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            q4_check_r8_sheet("attn_dense_prefill")?
+            q4_check_r8_sheet("attn_dense_step")?
+            q4_check_r8_sheet("attn_sparse_chunk")?
+            q4_check_r8_sheet("attn_sparse_step")?
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("GpuError: ${message}")
+                assert false
+            }
+            _ => ?
+        }
+    }
+}
+
+test "q4 validation rejects bad configs, capacities, and rollbacks" {
+    provide { GpuSys } {
+        let good = Q4AttnConfig {
+            heads: 16, kv_heads: 2, head_dim: 256, rope_dim: 64,
+            rope_base: 10000000.0f32, eps: 0.000001f32,
+            index_heads: 4, index_dim: 128, block: 4, budget: 2048,
+        }
+        good.validate()?
+
+        let bad_heads = good
+        bad_heads.heads = 5
+        assert (try { bad_heads.validate()?; false } catch { GpuError { .. } => true })
+
+        let bad_dim = good
+        bad_dim.head_dim = 128
+        assert (try { bad_dim.validate()?; false } catch { GpuError { .. } => true })
+
+        let bad_rope = good
+        bad_rope.rope_dim = 63
+        assert (try { bad_rope.validate()?; false } catch { GpuError { .. } => true })
+
+        let bad_budget = good
+        bad_budget.budget = 1002
+        assert (try { bad_budget.validate()?; false } catch { GpuError { .. } => true })
+
+        let bad_block = good
+        bad_block.block = 8
+        assert (try { bad_block.validate()?; false } catch { GpuError { .. } => true })
+
+        let g = Gpu.open()?
+        assert (try { let _c = Q4AttnCache.alloc(g, good, 0u32)?; false } catch { GpuError { .. } => true })
+        assert (try { let _s = Q4AttnScratch.alloc(g, good, 0u32, 64u32)?; false } catch { GpuError { .. } => true })
+        assert (try { let _s = Q4AttnScratch.alloc(g, good, 513u32, 64u32)?; false } catch { GpuError { .. } => true })
+
+        let cache = Q4AttnCache.alloc(g, good, 32u32)?
+        assert (try { cache.rollback(1u32)?; false } catch { GpuError { .. } => true })
+        assert (try { cache.truncate(1u32)?; false } catch { GpuError { .. } => true })
+        cache.release()
+    }
+}
+
+priv fn q4_bench_decode_at(g: Gpu, pipes: Q4AttnPipes, cfg: Q4AttnConfig, mut cache: Q4AttnCache, sc: Q4AttnScratch, inp: Q4AttnInputs, w: Q4AttnWeights, out: At, cells: u32, batch: u32) -> u64 needs { GpuSys } fails { GpuError } {
+    // Heavy warmup to ramp GPU clocks to full P-state
+    let ew = g.begin()?
+    for _i in 0u32..40u32 {
+        cache.len = cells - 1
+        pipes.enc_forward(ew, cfg, mut cache, sc, inp, w, out, 1u32)?
+        ew.barrier()?
+    }
+    ew.submit()?
+    let _sw = ew.wait()?
+
+    // Measure 5 batches of `batch` back-to-back steps (like multi-layer decode in one CB) and take median
+    let per_step: Vec<u64> = []
+    for _r in 0u32..5u32 {
+        let e = g.begin()?
+        for _i in 0u32..batch {
+            cache.len = cells - 1
+            pipes.enc_forward(e, cfg, mut cache, sc, inp, w, out, 1u32)?
+            e.barrier()?
+        }
+        e.submit()?
+        let span = e.wait()?
+        let dt = if span.end_ns >= span.start_ns { span.end_ns - span.start_ns } else { 0u64 }
+        per_step.push(dt / batch.to_u64())
+    }
+    per_step.sort()
+    per_step[per_step.len() / 2]
+}
+
+priv fn q4_mk_f32(n: u64, base: f32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(n * 4)
+    for i in 0u64..n {
+        let v = base + ((i % 31).to_f32() - 15.0f32) * 0.01f32
+        b.push_u32_le(v.to_bits())
+    }
+    b
+}
+
+test "q4 benchmark real sizes (1k, 2k, 8k, 32k)" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            let cfg = Q4AttnConfig {
+                heads: 16, kv_heads: 2, head_dim: 256, rope_dim: 64,
+                rope_base: 10000000.0f32, eps: 0.000001f32,
+                index_heads: 4, index_dim: 128, block: 4, budget: 2048,
+            }
+            let cap: u32 = 32768
+            let g = Gpu.open()?
+            let pipes = Q4AttnPipes.open(g, cfg)?
+            let cache = Q4AttnCache.alloc(g, cfg, cap)?
+            let sc = Q4AttnScratch.alloc(g, cfg, 1u32, cap)?
+
+            // Fill deterministic non-zero weights and 1-row inputs
+            let q_full = q4_upload_bytes(g, q4_mk_f32(16u64 * 512u64, 0.25f32))?
+            let k_buf = q4_upload_bytes(g, q4_mk_f32(2u64 * 256u64, 0.15f32))?
+            let v_buf = q4_upload_bytes(g, q4_mk_f32(2u64 * 256u64, -0.1f32))?
+            let idx_q = q4_upload_bytes(g, q4_mk_f32(4u64 * 128u64, 0.2f32))?
+            let idx_k = q4_upload_bytes(g, q4_mk_f32(128u64, 0.1f32))?
+            let q_norm = q4_upload_bytes(g, q4_mk_f32(256u64, 1.0f32))?
+            let k_norm = q4_upload_bytes(g, q4_mk_f32(256u64, 1.0f32))?
+            let iq_norm = q4_upload_bytes(g, q4_mk_f32(128u64, 1.0f32))?
+            let ik_norm = q4_upload_bytes(g, q4_mk_f32(128u64, 1.0f32))?
+            let out_buf = g.buffer(16u64 * 256u64 * 4)?
+
+            // Populate pooled keys with varied finite values so radix select exercises all buckets
+            let n_pool = (cap / 4).to_u64()
+            let pool_bytes: Vec<u8> = Vec.with_capacity<u8>(n_pool * 128u64 * 4)
+            let state: u64 = 123456789u64
+            for b in 0u64..n_pool {
+                state = (state * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+                let scale = ((state & 1023u64).to_f32() - 512.0f32) * 0.002f32
+                for d in 0u64..128u64 {
+                    let v = scale + ((d % 17).to_f32() - 8.0f32) * 0.01f32
+                    pool_bytes.push_u32_le(v.to_bits())
+                }
+            }
+            cache.idx_k_pooled.write(0, pool_bytes)?
+
+            let inp = Q4AttnInputs {
+                q_full: At { buf: q_full, off: 0 },
+                k: At { buf: k_buf, off: 0 },
+                v: At { buf: v_buf, off: 0 },
+                index_q: At { buf: idx_q, off: 0 },
+                index_k: At { buf: idx_k, off: 0 },
+            }
+            let w = Q4AttnWeights {
+                q_norm: At { buf: q_norm, off: 0 },
+                k_norm: At { buf: k_norm, off: 0 },
+                index_q_norm: At { buf: iq_norm, off: 0 },
+                index_k_norm: At { buf: ik_norm, off: 0 },
+            }
+            let out = At { buf: out_buf, off: 0 }
+
+            let m1 = q4_bench_decode_at(g, pipes, cfg, mut cache, sc, inp, w, out, 1000u32, 20u32)?
+            let m2 = q4_bench_decode_at(g, pipes, cfg, mut cache, sc, inp, w, out, 2000u32, 20u32)?
+            let m8 = q4_bench_decode_at(g, pipes, cfg, mut cache, sc, inp, w, out, 8000u32, 20u32)?
+            let m32 = q4_bench_decode_at(g, pipes, cfg, mut cache, sc, inp, w, out, 32000u32, 20u32)?
+
+            // Measure individual stages at 32,000 cells (20x batched at full GPU clock)
+            cache.len = 31999u32
+            let e_p = g.begin()?
+            for _i in 0u32..20u32 { pipes.enc_prepare(e_p, cfg, cache, sc, inp, w, 1u32, true)?; e_p.barrier()? }
+            e_p.submit()?
+            let sp_p = e_p.wait()?
+            let t_prep = (sp_p.end_ns - sp_p.start_ns) / 20000
+
+            let e_sc = g.begin()?
+            for _i in 0u32..20u32 { pipes.enc_score_only(e_sc, cfg, cache, sc, 1u32)?; e_sc.barrier()? }
+            e_sc.submit()?
+            let sp_sc = e_sc.wait()?
+            let t_score = (sp_sc.end_ns - sp_sc.start_ns) / 20000
+
+            let e_tk = g.begin()?
+            for _i in 0u32..20u32 { pipes.enc_topk_only(e_tk, cfg, cache, sc, 1u32)?; e_tk.barrier()? }
+            e_tk.submit()?
+            let sp_tk = e_tk.wait()?
+            let t_topk = (sp_tk.end_ns - sp_tk.start_ns) / 20000
+
+            let e_a = g.begin()?
+            for _i in 0u32..20u32 { pipes.enc_attend_sparse(e_a, cfg, cache, sc, inp.q_full, out, 1u32)?; e_a.barrier()? }
+            e_a.submit()?
+            let sp_a = e_a.wait()?
+            let t_att = (sp_a.end_ns - sp_a.start_ns) / 20000
+
+            std.sys.Stdio.eprintln("q4_attn GPU decode (16h, 2kv, d=256, budget=2048, full-clock batched 20x):")
+            std.sys.Stdio.eprintln("  1,000 cells: ${m1 / 1000}.${(m1 % 1000) / 100} us")
+            std.sys.Stdio.eprintln("  2,000 cells: ${m2 / 1000}.${(m2 % 1000) / 100} us")
+            std.sys.Stdio.eprintln("  8,000 cells: ${m8 / 1000}.${(m8 % 1000) / 100} us")
+            std.sys.Stdio.eprintln(" 32,000 cells: ${m32 / 1000}.${(m32 % 1000) / 100} us")
+            std.sys.Stdio.eprintln(" ratio 32k/2k: ${m32.to_f64() / m2.to_f64()}x")
+            std.sys.Stdio.eprintln(" 32k stages: prep=${t_prep} us, score=${t_score} us, topk=${t_topk} us, attend=${t_att} us")
+
+            // At 32,000 tokens it must be far below 16x slower than 2,000 tokens
+            assert m32 < m2 * 8
+
+            out_buf.release()
+            q_full.release()
+            k_buf.release()
+            v_buf.release()
+            idx_q.release()
+            idx_k.release()
+            q_norm.release()
+            k_norm.release()
+            iq_norm.release()
+            ik_norm.release()
+            sc.release()
+            cache.release()
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("GpuError: ${message}")
+                assert false
+            }
+        }
+    }
+}

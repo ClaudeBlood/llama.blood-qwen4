@@ -1,0 +1,78 @@
+{
+ "n_embd": 512,
+ "n_ff": 256,
+ "experts": 32,
+ "used": 8,
+ "rows": 6,
+ "gate_up_type": 29,
+ "down_type": 22,
+ "layout": "w[expert][n_out][row_bytes], experts one after another",
+ "files": {
+  "gate": {
+   "file": "gate.bin",
+   "shape": [
+    32,
+    256,
+    112
+   ]
+  },
+  "up": {
+   "file": "up.bin",
+   "shape": [
+    32,
+    256,
+    112
+   ]
+  },
+  "down": {
+   "file": "down.bin",
+   "shape": [
+    32,
+    512,
+    82
+   ]
+  },
+  "router": {
+   "file": "router.f32",
+   "shape": [
+    32,
+    512
+   ]
+  },
+  "x": {
+   "file": "x.f32",
+   "shape": [
+    6,
+    512
+   ]
+  },
+  "router_logits": {
+   "file": "router_logits.f32",
+   "shape": [
+    6,
+    32
+   ]
+  },
+  "ids": {
+   "file": "ids.u32",
+   "shape": [
+    6,
+    8
+   ]
+  },
+  "weights": {
+   "file": "weights.f32",
+   "shape": [
+    6,
+    8
+   ]
+  },
+  "y": {
+   "file": "y.f32",
+   "shape": [
+    6,
+    512
+   ]
+  }
+ }
+}

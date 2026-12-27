@@ -6,6 +6,7 @@ pub shareable extern service GpuSys {
     priv fn bc_device_open(mut out_dev: u64, mut out_queue: u64) -> i32 = "bc_device_open";
     priv fn bc_device_info(dev: u64, what: u32) -> u64 = "bc_device_info";
     priv fn bc_map_file(dev: u64, path: [u8], mut out_buf: u64, mut out_file_len: u64) -> i32 = "bc_map_file";
+    priv fn bc_map_file_range(dev: u64, path: [u8], off: u64, len: u64, mut out_buf: u64) -> i32 = "bc_map_file_range";
     priv fn bc_buffer_new(dev: u64, len: u64, mut out_buf: u64) -> i32 = "bc_buffer_new";
     priv fn bc_buffer_write(buf: u64, off: u64, src: [u8]) -> i32 = "bc_buffer_write";
     priv fn bc_buffer_read(buf: u64, off: u64, mut dst: [u8]) -> i32 = "bc_buffer_read";
@@ -15,6 +16,7 @@ pub shareable extern service GpuSys {
     priv fn bc_pipeline_new(dev: u64, lib: u64, name: [u8], consts: [u32], mut out_pipe: u64) -> i32 = "bc_pipeline_new";
     priv fn bc_pipeline_info(pipe: u64, what: u32) -> u64 = "bc_pipeline_info";
     priv fn bc_residency_new(dev: u64, queue: u64, bufs: [u64], mut out_set: u64) -> i32 = "bc_residency_new";
+    priv fn bc_residency_drop(queue: u64, set: u64) = "bc_residency_drop";
     priv fn bc_cb_begin(queue: u64, mut out_cb: u64, mut out_enc: u64) -> i32 = "bc_cb_begin";
     priv fn bc_enc_pipeline(enc: u64, pipe: u64) -> i32 = "bc_enc_pipeline";
     priv fn bc_enc_buffer(enc: u64, index: u32, buf: u64, off: u64) -> i32 = "bc_enc_buffer";
@@ -74,6 +76,12 @@ pub fn Gpu.open() -> Gpu needs { GpuSys } fails { GpuError } {
 
 pub fn Gpu.info(g: Gpu, what: u32) -> u64 needs { GpuSys } { GpuSys.bc_device_info(g.dev, what) }
 
+pub fn Gpu.map_file_range(g: Gpu, path: str, off: u64, len: u64) -> Buf needs { GpuSys } fails { GpuError } {
+    let raw: u64 = 0
+    check(GpuSys.bc_map_file_range(g.dev, path, off, len, mut raw))?
+    Buf { raw: raw }
+}
+
 pub fn Gpu.map_file(g: Gpu, path: str, mut file_len: u64) -> Buf needs { GpuSys } fails { GpuError } {
     let raw: u64 = 0
     check(GpuSys.bc_map_file(g.dev, path, mut raw, mut file_len))?
@@ -92,10 +100,24 @@ pub fn Gpu.pipeline(g: Gpu, name: str, consts: [u32]) -> Pipe needs { GpuSys } f
     Pipe { raw: raw }
 }
 
+@derive(Copy)
+pub struct Residency { priv raw: u64 }
+
 pub fn Gpu.resident(g: Gpu, bufs: [Buf]) needs { GpuSys } fails { GpuError } {
     let raws: Vec<u64> = [b.raw for b in bufs]
     let set: u64 = 0
     check(GpuSys.bc_residency_new(g.dev, g.queue, raws, mut set))?
+}
+
+pub fn Gpu.residency_open(g: Gpu, bufs: [Buf]) -> Residency needs { GpuSys } fails { GpuError } {
+    let raws: Vec<u64> = [b.raw for b in bufs]
+    let set: u64 = 0
+    check(GpuSys.bc_residency_new(g.dev, g.queue, raws, mut set))?
+    Residency { raw: set }
+}
+
+pub fn Residency.release(r: Residency, g: Gpu) needs { GpuSys } {
+    GpuSys.bc_residency_drop(g.queue, r.raw)
 }
 
 pub fn Gpu.begin(g: Gpu) -> Enc needs { GpuSys } fails { GpuError } {

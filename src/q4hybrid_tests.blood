@@ -1,0 +1,724 @@
+/// Tests for Qwen4 hybrid kernels: HC, GDN, PLE injection, chunk-split equivalence, and benchmarks.
+namespace bcpp
+
+priv fn q4_read_f32_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?
+}
+
+priv fn q4_upload(g: Gpu, bytes: [u8]) -> Buf needs { GpuSys } fails { GpuError } {
+    let b = g.buffer(bytes.len())?
+    b.write(0, bytes)?
+    b
+}
+
+priv fn q4h_read_f32(b: Buf, n: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.filled(n * 4u64, 0u8)
+    b.read(0, mut raw)?
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64)))
+    }
+    out
+}
+
+priv fn q4_bytes_to_f32(raw: [u8]) -> Vec<f32> {
+    let n = raw.len() / 4u64
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64)))
+    }
+    out
+}
+
+/// Returns (l2_rel_err, max_norm_rel_err) in f64; fails assertion if any non-finite value.
+priv fn q4h_rel_err(got: [f32], want: [f32]) -> (f64, f64) {
+    let n = want.len()
+    let diff2: f64 = 0.0f64
+    let ref2: f64 = 0.0f64
+    let max_d: f64 = 0.0f64
+    let max_r: f64 = 0.0f64
+    for i in 0u64..n {
+        let g = got[i].to_f64()
+        let w = want[i].to_f64()
+        if !std.f64.is_finite(g) || !std.f64.is_finite(w) { return (1.0f64, 1.0f64) }
+        let d = std.f64.abs(g - w)
+        let aw = std.f64.abs(w)
+        diff2 += d * d
+        ref2 += w * w
+        if d > max_d { max_d = d }
+        if aw > max_r { max_r = aw }
+    }
+    let l2 = if ref2 > 0.0f64 { std.f64.sqrt(diff2) / std.f64.sqrt(ref2) } else { std.f64.sqrt(diff2) }
+    let linf = if max_r > 0.0f64 { max_d / max_r } else { max_d }
+    (l2, linf)
+}
+
+priv fn q4_check_hc_case(dir: str, rows: u32, n_embd: u32, hc: u32, lr: u32, eps: f32) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError, std.sys.IoError } {
+    let g = Gpu.open()?
+    let p = Q4HybridPipes.open(g)?
+    let b_h = q4_upload(g, q4_read_f32_bytes("${dir}/h.f32")?)?
+    let b_gamma = q4_upload(g, q4_read_f32_bytes("${dir}/gamma.f32")?)?
+    let b_raw = q4_upload(g, q4_read_f32_bytes("${dir}/down_inject_raw.f32")?)?
+    let b_gate = q4_upload(g, q4_read_f32_bytes("${dir}/gate.f32")?)?
+    let b_blk = q4_upload(g, q4_read_f32_bytes("${dir}/block_out.f32")?)?
+
+    let n_hc = rows.to_u64() * hc.to_u64() * n_embd.to_u64()
+    let b_xn = g.buffer(n_hc * 4u64)?
+    let b_lo = g.buffer(rows.to_u64() * lr.to_u64() * 4u64)?
+    let b_inj = g.buffer(rows.to_u64() * hc.to_u64() * 4u64)?
+    let b_mix = g.buffer(rows.to_u64() * n_embd.to_u64() * 4u64)?
+
+    let e = g.begin()?
+    p.enc_hc_norm(e, At { buf: b_h, off: 0 }, At { buf: b_gamma, off: 0 }, At { buf: b_xn, off: 0 }, rows, n_embd, hc, eps)?
+    p.enc_hc_low(e, At { buf: b_raw, off: 0 }, At { buf: b_lo, off: 0 }, At { buf: b_inj, off: 0 }, rows, hc, lr, hc)?
+    e.barrier()?
+    p.enc_hc_mix(e, At { buf: b_xn, off: 0 }, At { buf: b_gate, off: 0 }, At { buf: b_mix, off: 0 }, rows, n_embd, hc)?
+    p.enc_hc_combine(e, At { buf: b_h, off: 0 }, At { buf: b_blk, off: 0 }, At { buf: b_inj, off: 0 }, rows, n_embd, hc)?
+    e.submit()?
+    let _span = e.wait()?
+
+    let want_xn = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/xn.f32")?)
+    let want_lo = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/lo.f32")?)
+    let want_inj = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/inject.f32")?)
+    let want_mix = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/mixed.f32")?)
+    let want_out = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/h_out.f32")?)
+
+    let e_xn = q4h_rel_err(q4h_read_f32(b_xn, n_hc)?, want_xn)
+    let e_lo = q4h_rel_err(q4h_read_f32(b_lo, rows.to_u64() * lr.to_u64())?, want_lo)
+    let e_inj = q4h_rel_err(q4h_read_f32(b_inj, rows.to_u64() * hc.to_u64())?, want_inj)
+    let e_mix = q4h_rel_err(q4h_read_f32(b_mix, rows.to_u64() * n_embd.to_u64())?, want_mix)
+    let e_out = q4h_rel_err(q4h_read_f32(b_h, n_hc)?, want_out)
+
+    std.sys.Stdio.eprintln("q4 ${dir}: xn=(${e_xn.0}, ${e_xn.1}) lo=(${e_lo.0}, ${e_lo.1}) inj=(${e_inj.0}, ${e_inj.1}) mix=(${e_mix.0}, ${e_mix.1}) h_out=(${e_out.0}, ${e_out.1})")
+    assert e_xn.0 < 1e-4f64 && e_xn.1 < 1e-4f64
+    assert e_lo.0 < 1e-4f64 && e_lo.1 < 1e-4f64
+    assert e_inj.0 < 1e-4f64 && e_inj.1 < 1e-4f64
+    assert e_mix.0 < 1e-4f64 && e_mix.1 < 1e-4f64
+    assert e_out.0 < 1e-4f64 && e_out.1 < 1e-4f64
+
+    // Also verify fused combine + norm matches standalone combine then norm.
+    let b_h2 = q4_upload(g, q4_read_f32_bytes("${dir}/h.f32")?)?
+    let b_xn_fused = g.buffer(n_hc * 4u64)?
+    let b_xn_sep = g.buffer(n_hc * 4u64)?
+    let e2 = g.begin()?
+    p.enc_hc_combine_norm(e2, At { buf: b_h2, off: 0 }, At { buf: b_blk, off: 0 }, At { buf: b_inj, off: 0 },
+                          At { buf: b_gamma, off: 0 }, At { buf: b_xn_fused, off: 0 }, rows, n_embd, hc, eps)?
+    p.enc_hc_norm(e2, At { buf: b_h, off: 0 }, At { buf: b_gamma, off: 0 }, At { buf: b_xn_sep, off: 0 }, rows, n_embd, hc, eps)?
+    e2.submit()?
+    let _s2 = e2.wait()?
+    let ef_h = q4h_rel_err(q4h_read_f32(b_h2, n_hc)?, want_out)
+    let ef_xn = q4h_rel_err(q4h_read_f32(b_xn_fused, n_hc)?, q4h_read_f32(b_xn_sep, n_hc)?)
+    assert ef_h.0 < 1e-4f64 && ef_h.1 < 1e-4f64
+    assert ef_xn.0 < 1e-6f64 && ef_xn.1 < 1e-6f64
+}
+
+test "q4 hc_1 and hc_7 match answer sheets and fused combine_norm" {
+    provide { GpuSys, std.sys.SystemFs, std.sys.SystemStdio } {
+        q4_check_hc_case("tests/qwen4/vec/hc_1", 1, 256, 4, 32, 1e-6f32)?
+        q4_check_hc_case("tests/qwen4/vec/hc_7", 7, 256, 4, 32, 1e-6f32)?
+    }
+}
+
+test "q4 hc_7 chunk splits and head mix (n_inject=0) match full run" {
+    provide { GpuSys, std.sys.SystemFs } {
+        let g = Gpu.open()?
+        let p = Q4HybridPipes.open(g)?
+        let rows: u32 = 7
+        let n_embd: u32 = 256
+        let hc: u32 = 4
+        let lr: u32 = 32
+        let eps = 1e-6f32
+        let dir = "tests/qwen4/vec/hc_7"
+        let h_bytes = q4_read_f32_bytes("${dir}/h.f32")?
+        let b_gamma = q4_upload(g, q4_read_f32_bytes("${dir}/gamma.f32")?)?
+        let b_raw = q4_upload(g, q4_read_f32_bytes("${dir}/down_inject_raw.f32")?)?
+        let b_gate = q4_upload(g, q4_read_f32_bytes("${dir}/gate.f32")?)?
+        let b_blk = q4_upload(g, q4_read_f32_bytes("${dir}/block_out.f32")?)?
+        let want_mix = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/mixed.f32")?)
+        let want_out = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/h_out.f32")?)
+        let want_lo = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/lo.f32")?)
+
+        // Test n_inject = 0 (final head mix) on packed [rows, lr] slice.
+        let raw_all = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/down_inject_raw.f32")?)
+        let raw_lo: Vec<u8> = []
+        for r in 0u64..rows.to_u64() {
+            for c in 0u64..lr.to_u64() {
+                raw_lo.push_u32_le(raw_all[r * (lr + hc).to_u64() + c].to_bits())
+            }
+        }
+        let b_raw_lo = q4_upload(g, raw_lo)?
+        let b_lo0 = g.buffer(rows.to_u64() * lr.to_u64() * 4u64)?
+        let e0 = g.begin()?
+        p.enc_hc_low(e0, At { buf: b_raw_lo, off: 0 }, At { buf: b_lo0, off: 0 }, At { buf: b_lo0, off: 0 }, rows, hc, lr, 0)?
+        e0.submit()?
+        let _s0 = e0.wait()?
+        let e_lo0 = q4h_rel_err(q4h_read_f32(b_lo0, rows.to_u64() * lr.to_u64())?, want_lo)
+        assert e_lo0.0 < 1e-4f64 && e_lo0.1 < 1e-4f64
+
+        // Cut hc_7 into two chunks at every position 1..6 using buffer offsets.
+        let n_hc = rows.to_u64() * hc.to_u64() * n_embd.to_u64()
+        for cut in 1u32..rows {
+            let b_h = q4_upload(g, h_bytes)?
+            let b_xn = g.buffer(n_hc * 4u64)?
+            let b_lo = g.buffer(rows.to_u64() * lr.to_u64() * 4u64)?
+            let b_inj = g.buffer(rows.to_u64() * hc.to_u64() * 4u64)?
+            let b_mix = g.buffer(rows.to_u64() * n_embd.to_u64() * 4u64)?
+            let r2 = rows - cut
+            let off_hc = cut.to_u64() * hc.to_u64() * n_embd.to_u64() * 4u64
+            let off_raw = cut.to_u64() * (lr + hc).to_u64() * 4u64
+            let off_lo = cut.to_u64() * lr.to_u64() * 4u64
+            let off_inj = cut.to_u64() * hc.to_u64() * 4u64
+            let off_emb = cut.to_u64() * n_embd.to_u64() * 4u64
+
+            let e = g.begin()?
+            p.enc_hc_norm(e, At { buf: b_h, off: 0 }, At { buf: b_gamma, off: 0 }, At { buf: b_xn, off: 0 }, cut, n_embd, hc, eps)?
+            p.enc_hc_low(e, At { buf: b_raw, off: 0 }, At { buf: b_lo, off: 0 }, At { buf: b_inj, off: 0 }, cut, hc, lr, hc)?
+            e.barrier()?
+            p.enc_hc_mix(e, At { buf: b_xn, off: 0 }, At { buf: b_gate, off: 0 }, At { buf: b_mix, off: 0 }, cut, n_embd, hc)?
+            p.enc_hc_combine(e, At { buf: b_h, off: 0 }, At { buf: b_blk, off: 0 }, At { buf: b_inj, off: 0 }, cut, n_embd, hc)?
+            e.barrier()?
+            p.enc_hc_norm(e, At { buf: b_h, off: off_hc }, At { buf: b_gamma, off: 0 }, At { buf: b_xn, off: off_hc }, r2, n_embd, hc, eps)?
+            p.enc_hc_low(e, At { buf: b_raw, off: off_raw }, At { buf: b_lo, off: off_lo }, At { buf: b_inj, off: off_inj }, r2, hc, lr, hc)?
+            e.barrier()?
+            p.enc_hc_mix(e, At { buf: b_xn, off: off_hc }, At { buf: b_gate, off: off_hc }, At { buf: b_mix, off: off_emb }, r2, n_embd, hc)?
+            p.enc_hc_combine(e, At { buf: b_h, off: off_hc }, At { buf: b_blk, off: off_emb }, At { buf: b_inj, off: off_inj }, r2, n_embd, hc)?
+            e.submit()?
+            let _s = e.wait()?
+
+            let em = q4h_rel_err(q4h_read_f32(b_mix, rows.to_u64() * n_embd.to_u64())?, want_mix)
+            let eo = q4h_rel_err(q4h_read_f32(b_h, n_hc)?, want_out)
+            assert em.0 < 1e-4f64 && em.1 < 1e-4f64
+            assert eo.0 < 1e-4f64 && eo.1 < 1e-4f64
+        }
+    }
+}
+
+test "q4 hc rejects invalid shapes without trapping" {
+    provide { GpuSys, std.sys.SystemStdio } {
+        let g = try { Gpu.open()? } catch { GpuError { message } => { std.sys.Stdio.eprintln("OPEN ERR: ${message}"); assert false; return } }
+        let p = try { Q4HybridPipes.open(g)? } catch { GpuError { message } => { std.sys.Stdio.eprintln("PIPE ERR: ${message}"); assert false; return } }
+        let b = g.buffer(64)?
+        let a = At { buf: b, off: 0 }
+        let e = g.begin()?
+        let r1 = try { p.enc_hc_norm(e, a, a, a, 0, 256, 4, 1e-6f32)?; "ok" } catch { GpuError { message } => message }
+        let r2 = try { p.enc_hc_norm(e, a, a, a, 1, 255, 4, 1e-6f32)?; "ok" } catch { GpuError { message } => message }
+        let r3 = try { p.enc_hc_low(e, a, a, a, 1, 0, 32, 4)?; "ok" } catch { GpuError { message } => message }
+        let r4 = try { p.enc_hc_mix(e, a, a, a, 1, 256, 0)?; "ok" } catch { GpuError { message } => message }
+        let r5 = try { p.enc_hc_combine(e, a, a, a, 0, 256, 4)?; "ok" } catch { GpuError { message } => message }
+        e.submit()?
+        let _s = e.wait()?
+        assert r1 != "ok" && r2 != "ok" && r3 != "ok" && r4 != "ok" && r5 != "ok"
+    }
+}
+
+priv fn q4_check_gdn_case(dir: str, rows: u32) needs { GpuSys, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let g = Gpu.open()?
+    let p = Q4HybridPipes.open(g)?
+    let s = Q4GdnShape { n_rows: rows, k_heads: 4, v_heads: 8, head_dim: 128, conv_kernel: 4, eps: 1e-6f32 }
+    let b_qkv = q4_upload(g, q4_read_f32_bytes("${dir}/qkv.f32")?)?
+    let b_z = q4_upload(g, q4_read_f32_bytes("${dir}/z.f32")?)?
+    let b_beta = q4_upload(g, q4_read_f32_bytes("${dir}/beta.f32")?)?
+    let b_alpha = q4_upload(g, q4_read_f32_bytes("${dir}/alpha.f32")?)?
+    let b_conv = q4_upload(g, q4_read_f32_bytes("${dir}/conv.f32")?)?
+    let b_dt = q4_upload(g, q4_read_f32_bytes("${dir}/dt.f32")?)?
+    let b_a = q4_upload(g, q4_read_f32_bytes("${dir}/a.f32")?)?
+    let b_norm = q4_upload(g, q4_read_f32_bytes("${dir}/norm.f32")?)?
+    let b_cs = q4_upload(g, q4_read_f32_bytes("${dir}/conv_state_in.f32")?)?
+    let b_st = q4_upload(g, q4_read_f32_bytes("${dir}/state_in.f32")?)?
+    let b_scr = g.buffer(s.scratch_bytes())?
+    let b_out = g.buffer(rows.to_u64() * 1024u64 * 4u64)?
+
+    let e = g.begin()?
+    p.enc_gdn(e, s, At { buf: b_qkv, off: 0 }, At { buf: b_z, off: 0 }, At { buf: b_beta, off: 0 }, At { buf: b_alpha, off: 0 },
+              At { buf: b_conv, off: 0 }, At { buf: b_dt, off: 0 }, At { buf: b_a, off: 0 }, At { buf: b_norm, off: 0 },
+              At { buf: b_cs, off: 0 }, At { buf: b_st, off: 0 }, At { buf: b_scr, off: 0 }, At { buf: b_out, off: 0 })?
+    e.submit()?
+    let _span = e.wait()?
+
+    let want_out = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/out.f32")?)
+    let want_cs = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/conv_state_out.f32")?)
+    let want_st = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/state_out.f32")?)
+    let eo = q4h_rel_err(q4h_read_f32(b_out, rows.to_u64() * 1024u64)?, want_out)
+    let ecs = q4h_rel_err(q4h_read_f32(b_cs, 3u64 * 2048u64)?, want_cs)
+    let est = q4h_rel_err(q4h_read_f32(b_st, 8u64 * 128u64 * 128u64)?, want_st)
+    assert eo.0 < 1e-4f64 && eo.1 < 1e-4f64
+    assert ecs.0 < 1e-4f64 && ecs.1 < 1e-4f64
+    assert est.0 < 1e-4f64 && est.1 < 1e-4f64
+}
+
+test "q4 gdn_one and gdn_chunk match answer sheets and continue each other" {
+    provide { GpuSys, std.sys.SystemFs } {
+        q4_check_gdn_case("tests/qwen4/vec/gdn_one", 1)?
+        q4_check_gdn_case("tests/qwen4/vec/gdn_chunk", 9)?
+
+        // Chain gdn_one -> gdn_chunk carrying conv_state and state in place.
+        let g = Gpu.open()?
+        let p = Q4HybridPipes.open(g)?
+        let s1 = Q4GdnShape { n_rows: 1, k_heads: 4, v_heads: 8, head_dim: 128, conv_kernel: 4, eps: 1e-6f32 }
+        let s9 = Q4GdnShape { n_rows: 9, k_heads: 4, v_heads: 8, head_dim: 128, conv_kernel: 4, eps: 1e-6f32 }
+        let b_conv = q4_upload(g, q4_read_f32_bytes("tests/qwen4/vec/gdn_one/conv.f32")?)?
+        let b_dt = q4_upload(g, q4_read_f32_bytes("tests/qwen4/vec/gdn_one/dt.f32")?)?
+        let b_a = q4_upload(g, q4_read_f32_bytes("tests/qwen4/vec/gdn_one/a.f32")?)?
+        let b_norm = q4_upload(g, q4_read_f32_bytes("tests/qwen4/vec/gdn_one/norm.f32")?)?
+        let b_cs = q4_upload(g, q4_read_f32_bytes("tests/qwen4/vec/gdn_one/conv_state_in.f32")?)?
+        let b_st = q4_upload(g, q4_read_f32_bytes("tests/qwen4/vec/gdn_one/state_in.f32")?)?
+
+        let b_qkv1 = q4_upload(g, q4_read_f32_bytes("tests/qwen4/vec/gdn_one/qkv.f32")?)?
+        let b_z1 = q4_upload(g, q4_read_f32_bytes("tests/qwen4/vec/gdn_one/z.f32")?)?
+        let b_b1 = q4_upload(g, q4_read_f32_bytes("tests/qwen4/vec/gdn_one/beta.f32")?)?
+        let b_a1 = q4_upload(g, q4_read_f32_bytes("tests/qwen4/vec/gdn_one/alpha.f32")?)?
+        let b_out1 = g.buffer(1024u64 * 4u64)?
+
+        let b_qkv9 = q4_upload(g, q4_read_f32_bytes("tests/qwen4/vec/gdn_chunk/qkv.f32")?)?
+        let b_z9 = q4_upload(g, q4_read_f32_bytes("tests/qwen4/vec/gdn_chunk/z.f32")?)?
+        let b_b9 = q4_upload(g, q4_read_f32_bytes("tests/qwen4/vec/gdn_chunk/beta.f32")?)?
+        let b_a9 = q4_upload(g, q4_read_f32_bytes("tests/qwen4/vec/gdn_chunk/alpha.f32")?)?
+        let b_out9 = g.buffer(9u64 * 1024u64 * 4u64)?
+
+        // Test in-place scratch == qkv on both steps in one command buffer.
+        let e = g.begin()?
+        p.enc_gdn(e, s1, At { buf: b_qkv1, off: 0 }, At { buf: b_z1, off: 0 }, At { buf: b_b1, off: 0 }, At { buf: b_a1, off: 0 },
+                  At { buf: b_conv, off: 0 }, At { buf: b_dt, off: 0 }, At { buf: b_a, off: 0 }, At { buf: b_norm, off: 0 },
+                  At { buf: b_cs, off: 0 }, At { buf: b_st, off: 0 }, At { buf: b_qkv1, off: 0 }, At { buf: b_out1, off: 0 })?
+        e.barrier()?
+        p.enc_gdn(e, s9, At { buf: b_qkv9, off: 0 }, At { buf: b_z9, off: 0 }, At { buf: b_b9, off: 0 }, At { buf: b_a9, off: 0 },
+                  At { buf: b_conv, off: 0 }, At { buf: b_dt, off: 0 }, At { buf: b_a, off: 0 }, At { buf: b_norm, off: 0 },
+                  At { buf: b_cs, off: 0 }, At { buf: b_st, off: 0 }, At { buf: b_qkv9, off: 0 }, At { buf: b_out9, off: 0 })?
+        e.submit()?
+        let _span = e.wait()?
+
+        let eo1 = q4h_rel_err(q4h_read_f32(b_out1, 1024u64)?, q4_bytes_to_f32(q4_read_f32_bytes("tests/qwen4/vec/gdn_one/out.f32")?))
+        let eo9 = q4h_rel_err(q4h_read_f32(b_out9, 9u64 * 1024u64)?, q4_bytes_to_f32(q4_read_f32_bytes("tests/qwen4/vec/gdn_chunk/out.f32")?))
+        let ecs9 = q4h_rel_err(q4h_read_f32(b_cs, 3u64 * 2048u64)?, q4_bytes_to_f32(q4_read_f32_bytes("tests/qwen4/vec/gdn_chunk/conv_state_out.f32")?))
+        let est9 = q4h_rel_err(q4h_read_f32(b_st, 8u64 * 128u64 * 128u64)?, q4_bytes_to_f32(q4_read_f32_bytes("tests/qwen4/vec/gdn_chunk/state_out.f32")?))
+        assert eo1.0 < 1e-4f64 && eo1.1 < 1e-4f64
+        assert eo9.0 < 1e-4f64 && eo9.1 < 1e-4f64
+        assert ecs9.0 < 1e-4f64 && ecs9.1 < 1e-4f64
+        assert est9.0 < 1e-4f64 && est9.1 < 1e-4f64
+    }
+}
+
+test "q4 gdn_chunk split at every position 1..8 matches full run" {
+    provide { GpuSys, std.sys.SystemFs } {
+        let g = Gpu.open()?
+        let p = Q4HybridPipes.open(g)?
+        let dir = "tests/qwen4/vec/gdn_chunk"
+        let b_qkv = q4_upload(g, q4_read_f32_bytes("${dir}/qkv.f32")?)?
+        let b_z = q4_upload(g, q4_read_f32_bytes("${dir}/z.f32")?)?
+        let b_beta = q4_upload(g, q4_read_f32_bytes("${dir}/beta.f32")?)?
+        let b_alpha = q4_upload(g, q4_read_f32_bytes("${dir}/alpha.f32")?)?
+        let b_conv = q4_upload(g, q4_read_f32_bytes("${dir}/conv.f32")?)?
+        let b_dt = q4_upload(g, q4_read_f32_bytes("${dir}/dt.f32")?)?
+        let b_a = q4_upload(g, q4_read_f32_bytes("${dir}/a.f32")?)?
+        let b_norm = q4_upload(g, q4_read_f32_bytes("${dir}/norm.f32")?)?
+        let cs_in = q4_read_f32_bytes("${dir}/conv_state_in.f32")?
+        let st_in = q4_read_f32_bytes("${dir}/state_in.f32")?
+        let want_out = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/out.f32")?)
+        let want_cs = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/conv_state_out.f32")?)
+        let want_st = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/state_out.f32")?)
+        let b_scr = g.buffer(9u64 * 2048u64 * 4u64)?
+        let b_out = g.buffer(9u64 * 1024u64 * 4u64)?
+
+        for cut in 1u32..9u32 {
+            let b_cs = q4_upload(g, cs_in)?
+            let b_st = q4_upload(g, st_in)?
+            let sa = Q4GdnShape { n_rows: cut, k_heads: 4, v_heads: 8, head_dim: 128, conv_kernel: 4, eps: 1e-6f32 }
+            let sb = Q4GdnShape { n_rows: 9u32 - cut, k_heads: 4, v_heads: 8, head_dim: 128, conv_kernel: 4, eps: 1e-6f32 }
+            let e = g.begin()?
+            p.enc_gdn(e, sa, At { buf: b_qkv, off: 0 }, At { buf: b_z, off: 0 }, At { buf: b_beta, off: 0 }, At { buf: b_alpha, off: 0 },
+                      At { buf: b_conv, off: 0 }, At { buf: b_dt, off: 0 }, At { buf: b_a, off: 0 }, At { buf: b_norm, off: 0 },
+                      At { buf: b_cs, off: 0 }, At { buf: b_st, off: 0 }, At { buf: b_scr, off: 0 }, At { buf: b_out, off: 0 })?
+            e.barrier()?
+            p.enc_gdn(e, sb,
+                      At { buf: b_qkv, off: cut.to_u64() * 2048u64 * 4u64 },
+                      At { buf: b_z, off: cut.to_u64() * 1024u64 * 4u64 },
+                      At { buf: b_beta, off: cut.to_u64() * 8u64 * 4u64 },
+                      At { buf: b_alpha, off: cut.to_u64() * 8u64 * 4u64 },
+                      At { buf: b_conv, off: 0 }, At { buf: b_dt, off: 0 }, At { buf: b_a, off: 0 }, At { buf: b_norm, off: 0 },
+                      At { buf: b_cs, off: 0 }, At { buf: b_st, off: 0 }, At { buf: b_scr, off: 0 },
+                      At { buf: b_out, off: cut.to_u64() * 1024u64 * 4u64 })?
+            e.submit()?
+            let _span = e.wait()?
+
+            let eo = q4h_rel_err(q4h_read_f32(b_out, 9u64 * 1024u64)?, want_out)
+            let ecs = q4h_rel_err(q4h_read_f32(b_cs, 3u64 * 2048u64)?, want_cs)
+            let est = q4h_rel_err(q4h_read_f32(b_st, 8u64 * 128u64 * 128u64)?, want_st)
+            assert eo.0 < 1e-4f64 && eo.1 < 1e-4f64
+            assert ecs.0 < 1e-4f64 && ecs.1 < 1e-4f64
+            assert est.0 < 1e-4f64 && est.1 < 1e-4f64
+        }
+    }
+}
+
+test "q4 gdn strided merged layout matches sheet and rejects invalid shapes" {
+    provide { GpuSys, std.sys.SystemFs } {
+        let g = Gpu.open()?
+        let p = Q4HybridPipes.open(g)?
+        let dir = "tests/qwen4/vec/gdn_chunk"
+        let rows: u32 = 9
+        let qkv_f = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/qkv.f32")?)
+        let z_f = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/z.f32")?)
+        let beta_f = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/beta.f32")?)
+        let alpha_f = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/alpha.f32")?)
+
+        // Pack merged qkvz [9, 3072] and merged beta_alpha [9, 16].
+        let qkvz_b: Vec<u8> = Vec.with_capacity(9u64 * 3072u64 * 4u64)
+        let ba_b: Vec<u8> = Vec.with_capacity(9u64 * 16u64 * 4u64)
+        for r in 0u64..9u64 {
+            for c in 0u64..2048u64 { qkvz_b.push_u32_le(qkv_f[r * 2048u64 + c].to_bits()) }
+            for c in 0u64..1024u64 { qkvz_b.push_u32_le(z_f[r * 1024u64 + c].to_bits()) }
+            for c in 0u64..8u64 { ba_b.push_u32_le(beta_f[r * 8u64 + c].to_bits()) }
+            for c in 0u64..8u64 { ba_b.push_u32_le(alpha_f[r * 8u64 + c].to_bits()) }
+        }
+        let b_qkvz = q4_upload(g, qkvz_b)?
+        let b_ba = q4_upload(g, ba_b)?
+        let b_conv = q4_upload(g, q4_read_f32_bytes("${dir}/conv.f32")?)?
+        let b_dt = q4_upload(g, q4_read_f32_bytes("${dir}/dt.f32")?)?
+        let b_a = q4_upload(g, q4_read_f32_bytes("${dir}/a.f32")?)?
+        let b_norm = q4_upload(g, q4_read_f32_bytes("${dir}/norm.f32")?)?
+        let b_cs = q4_upload(g, q4_read_f32_bytes("${dir}/conv_state_in.f32")?)?
+        let b_st = q4_upload(g, q4_read_f32_bytes("${dir}/state_in.f32")?)?
+        let s = Q4GdnShape { n_rows: rows, k_heads: 4, v_heads: 8, head_dim: 128, conv_kernel: 4, eps: 1e-6f32 }
+        let st = Q4GdnStrides { qkv: 3072u32, z: 3072u32, beta: 16u32, alpha: 16u32 }
+        let b_scr = g.buffer(s.scratch_bytes())?
+        let b_out = g.buffer(9u64 * 1024u64 * 4u64)?
+
+        let e = g.begin()?
+        p.enc_gdn_strided(e, s, st,
+            At { buf: b_qkvz, off: 0 }, At { buf: b_qkvz, off: 2048u64 * 4u64 },
+            At { buf: b_ba, off: 0 }, At { buf: b_ba, off: 8u64 * 4u64 },
+            At { buf: b_conv, off: 0 }, At { buf: b_dt, off: 0 }, At { buf: b_a, off: 0 }, At { buf: b_norm, off: 0 },
+            At { buf: b_cs, off: 0 }, At { buf: b_st, off: 0 }, At { buf: b_scr, off: 0 }, At { buf: b_out, off: 0 })?
+        e.submit()?
+        let _sp = e.wait()?
+
+        let eo = q4h_rel_err(q4h_read_f32(b_out, 9u64 * 1024u64)?, q4_bytes_to_f32(q4_read_f32_bytes("${dir}/out.f32")?))
+        let ecs = q4h_rel_err(q4h_read_f32(b_cs, 3u64 * 2048u64)?, q4_bytes_to_f32(q4_read_f32_bytes("${dir}/conv_state_out.f32")?))
+        let est = q4h_rel_err(q4h_read_f32(b_st, 8u64 * 128u64 * 128u64)?, q4_bytes_to_f32(q4_read_f32_bytes("${dir}/state_out.f32")?))
+        assert eo.0 < 1e-4f64 && eo.1 < 1e-4f64
+        assert ecs.0 < 1e-4f64 && ecs.1 < 1e-4f64
+        assert est.0 < 1e-4f64 && est.1 < 1e-4f64
+
+        // Invalid shapes must return GpuError, never trap.
+        let a = At { buf: b_out, off: 0 }
+        let e2 = g.begin()?
+        let bad1 = Q4GdnShape { n_rows: 0, k_heads: 4, v_heads: 8, head_dim: 128, conv_kernel: 4, eps: 1e-6f32 }
+        let bad2 = Q4GdnShape { n_rows: 1, k_heads: 3, v_heads: 8, head_dim: 128, conv_kernel: 4, eps: 1e-6f32 }
+        let bad3 = Q4GdnShape { n_rows: 1, k_heads: 4, v_heads: 8, head_dim: 64, conv_kernel: 4, eps: 1e-6f32 }
+        let bad4 = Q4GdnShape { n_rows: 1, k_heads: 4, v_heads: 8, head_dim: 128, conv_kernel: 3, eps: 1e-6f32 }
+        let r1 = try { p.enc_gdn(e2, bad1, a, a, a, a, a, a, a, a, a, a, a, a)?; "ok" } catch { GpuError { message } => message }
+        let r2 = try { p.enc_gdn(e2, bad2, a, a, a, a, a, a, a, a, a, a, a, a)?; "ok" } catch { GpuError { message } => message }
+        let r3 = try { p.enc_gdn(e2, bad3, a, a, a, a, a, a, a, a, a, a, a, a)?; "ok" } catch { GpuError { message } => message }
+        let r4 = try { p.enc_gdn(e2, bad4, a, a, a, a, a, a, a, a, a, a, a, a)?; "ok" } catch { GpuError { message } => message }
+        let r5 = try { p.enc_gdn_strided(e2, s, Q4GdnStrides { qkv: 100, z: 1024, beta: 8, alpha: 8 }, a, a, a, a, a, a, a, a, a, a, a, a)?; "ok" } catch { GpuError { message } => message }
+        e2.submit()?
+        let _sp2 = e2.wait()?
+        assert r1 != "ok" && r2 != "ok" && r3 != "ok" && r4 != "ok" && r5 != "ok"
+    }
+}
+
+test "q4 ple_inject matches answer sheet and all chunk splits 1..12" {
+    provide { GpuSys, std.sys.SystemFs, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let p = Q4HybridPipes.open(g)?
+        let dir = "tests/qwen4/vec/ple_inject"
+        let rows: u32 = 13
+        let n_embd: u32 = 256
+        let hc: u32 = 4
+        let h_bytes = q4_read_f32_bytes("${dir}/h.f32")?
+        let cs_bytes = q4_read_f32_bytes("${dir}/conv_state_in.f32")?
+        let val_bytes = q4_read_f32_bytes("${dir}/value.f32")?
+        let b_h = q4_upload(g, h_bytes)?
+        let b_key = q4_upload(g, q4_read_f32_bytes("${dir}/key.f32")?)?
+        let b_val = q4_upload(g, val_bytes)?
+        let b_nk = q4_upload(g, q4_read_f32_bytes("${dir}/norm_key.f32")?)?
+        let b_nq = q4_upload(g, q4_read_f32_bytes("${dir}/norm_query.f32")?)?
+        let b_nc = q4_upload(g, q4_read_f32_bytes("${dir}/norm_conv.f32")?)?
+        let b_conv = q4_upload(g, q4_read_f32_bytes("${dir}/conv.f32")?)?
+        let b_cs = q4_upload(g, cs_bytes)?
+        let s = Q4PleShape { n_rows: rows, n_embd: n_embd, hc: hc, kernel_size: 4, dilation: 3, eps: 1e-6f32 }
+        let b_scr = g.buffer(s.scratch_bytes())?
+
+        let e = g.begin()?
+        p.enc_ple(e, s, At { buf: b_h, off: 0 }, At { buf: b_key, off: 0 }, At { buf: b_val, off: 0 },
+                  At { buf: b_nk, off: 0 }, At { buf: b_nq, off: 0 }, At { buf: b_nc, off: 0 },
+                  At { buf: b_conv, off: 0 }, At { buf: b_cs, off: 0 }, At { buf: b_scr, off: 0 })?
+        e.submit()?
+        let _span = e.wait()?
+
+        let n_hc = rows.to_u64() * hc.to_u64() * n_embd.to_u64()
+        let got_h = q4h_read_f32(b_h, n_hc)?
+        let got_cs = q4h_read_f32(b_cs, 9u64 * hc.to_u64() * n_embd.to_u64())?
+        let raw_gate: Vec<u8> = Vec.filled(rows.to_u64() * hc.to_u64() * 4u64, 0u8)
+        b_scr.read(s.gate_offset(), mut raw_gate)?
+        let got_gate = q4_bytes_to_f32(raw_gate)
+
+        let want_h = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/h_out.f32")?)
+        let want_cs = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/conv_state_out.f32")?)
+        let want_gate = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/gate.f32")?)
+        let want_conv_out = q4_bytes_to_f32(q4_read_f32_bytes("${dir}/conv_out.f32")?)
+
+        // conv_out.f32 holds pre-SiLU conv output; verify implied silu(conv_out) = h_out - h_in - value * gate.
+        let want_silu_conv: Vec<f32> = Vec.with_capacity(n_hc)
+        for i in 0u64..n_hc {
+            let x = want_conv_out[i].to_f64()
+            want_silu_conv.push((x / (1.0f64 + std.f64.exp(-x))).to_f32())
+        }
+        let h_in = q4_bytes_to_f32(h_bytes)
+        let val_f = q4_bytes_to_f32(val_bytes)
+        let got_conv_out: Vec<f32> = Vec.with_capacity(n_hc)
+        for r in 0u64..rows.to_u64() {
+            for st in 0u64..hc.to_u64() {
+                let gv = got_gate[r * hc.to_u64() + st]
+                for d in 0u64..n_embd.to_u64() {
+                    let idx = (r * hc.to_u64() + st) * n_embd.to_u64() + d
+                    got_conv_out.push(got_h[idx] - h_in[idx] - val_f[r * n_embd.to_u64() + d] * gv)
+                }
+            }
+        }
+
+        let eg = q4h_rel_err(got_gate, want_gate)
+        let ec = q4h_rel_err(got_conv_out, want_silu_conv)
+        let ecs = q4h_rel_err(got_cs, want_cs)
+        let eh = q4h_rel_err(got_h, want_h)
+        assert eg.0 < 1e-4f64 && eg.1 < 1e-4f64
+        assert ec.0 < 1e-4f64 && ec.1 < 1e-4f64
+        assert ecs.0 < 1e-4f64 && ecs.1 < 1e-4f64
+        assert eh.0 < 1e-4f64 && eh.1 < 1e-4f64
+
+        // Cut ple_inject into two chunks at every position 1..12.
+        for cut in 1u32..rows {
+            let b_h2 = q4_upload(g, h_bytes)?
+            let b_cs2 = q4_upload(g, cs_bytes)?
+            let sa = Q4PleShape { n_rows: cut, n_embd: n_embd, hc: hc, kernel_size: 4, dilation: 3, eps: 1e-6f32 }
+            let sb = Q4PleShape { n_rows: rows - cut, n_embd: n_embd, hc: hc, kernel_size: 4, dilation: 3, eps: 1e-6f32 }
+            let off_hc = cut.to_u64() * hc.to_u64() * n_embd.to_u64() * 4u64
+            let off_val = cut.to_u64() * n_embd.to_u64() * 4u64
+            let e2 = g.begin()?
+            p.enc_ple(e2, sa, At { buf: b_h2, off: 0 }, At { buf: b_key, off: 0 }, At { buf: b_val, off: 0 },
+                      At { buf: b_nk, off: 0 }, At { buf: b_nq, off: 0 }, At { buf: b_nc, off: 0 },
+                      At { buf: b_conv, off: 0 }, At { buf: b_cs2, off: 0 }, At { buf: b_scr, off: 0 })?
+            e2.barrier()?
+            p.enc_ple(e2, sb, At { buf: b_h2, off: off_hc }, At { buf: b_key, off: off_hc }, At { buf: b_val, off: off_val },
+                      At { buf: b_nk, off: 0 }, At { buf: b_nq, off: 0 }, At { buf: b_nc, off: 0 },
+                      At { buf: b_conv, off: 0 }, At { buf: b_cs2, off: 0 }, At { buf: b_scr, off: 0 })?
+            e2.submit()?
+            let _sp2 = e2.wait()?
+
+            let eh2 = q4h_rel_err(q4h_read_f32(b_h2, n_hc)?, want_h)
+            let ecs2 = q4h_rel_err(q4h_read_f32(b_cs2, 9u64 * hc.to_u64() * n_embd.to_u64())?, want_cs)
+            assert eh2.0 < 1e-4f64 && eh2.1 < 1e-4f64
+            assert ecs2.0 < 1e-4f64 && ecs2.1 < 1e-4f64
+        }
+
+        // Invalid PLE shapes must fail cleanly.
+        let a = At { buf: b_h, off: 0 }
+        let e3 = g.begin()?
+        let bad1 = Q4PleShape { n_rows: 1, n_embd: 256, hc: 4, kernel_size: 3, dilation: 3, eps: 1e-6f32 }
+        let bad2 = Q4PleShape { n_rows: 1, n_embd: 256, hc: 4, kernel_size: 4, dilation: 2, eps: 1e-6f32 }
+        let bad3 = Q4PleShape { n_rows: 0, n_embd: 256, hc: 4, kernel_size: 4, dilation: 3, eps: 1e-6f32 }
+        let r1 = try { p.enc_ple(e3, bad1, a, a, a, a, a, a, a, a, a)?; "ok" } catch { GpuError { message } => message }
+        let r2 = try { p.enc_ple(e3, bad2, a, a, a, a, a, a, a, a, a)?; "ok" } catch { GpuError { message } => message }
+        let r3 = try { p.enc_ple(e3, bad3, a, a, a, a, a, a, a, a, a)?; "ok" } catch { GpuError { message } => message }
+        e3.submit()?
+        let _sp3 = e3.wait()?
+        assert r1 != "ok" && r2 != "ok" && r3 != "ok"
+    }
+}
+
+test "q4 benchmark real sizes (1 row and 512 rows)" {
+    provide { GpuSys, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let p = Q4HybridPipes.open(g)?
+
+        for rows in [512u32, 1u32] {
+            let iters = if rows == 1u32 { 40u32 } else { 5u32 }
+            let n_embd: u32 = 2048
+            let hc: u32 = 4
+            let lr: u32 = 256
+            let eps = 1e-6f32
+
+            let n_hc = rows.to_u64() * hc.to_u64() * n_embd.to_u64()
+            let b_h = g.buffer(n_hc * 4u64)?
+            let b_xn = g.buffer(n_hc * 4u64)?
+            let b_gate = g.buffer(n_hc * 4u64)?
+            let b_gamma = g.buffer(hc.to_u64() * n_embd.to_u64() * 4u64)?
+            let b_raw = g.buffer(rows.to_u64() * (lr + hc).to_u64() * 4u64)?
+            let b_lo = g.buffer(rows.to_u64() * lr.to_u64() * 4u64)?
+            let b_inj = g.buffer(rows.to_u64() * hc.to_u64() * 4u64)?
+            let b_mix = g.buffer(rows.to_u64() * n_embd.to_u64() * 4u64)?
+
+            // HC standalone
+            let t_hc_sep: u64 = 0xFFFFFFFFFFFFFFFFu64
+            for rep in 0u32..6u32 {
+                let e = g.begin()?
+                for _i in 0u32..iters {
+                    p.enc_hc_norm(e, At { buf: b_h, off: 0 }, At { buf: b_gamma, off: 0 }, At { buf: b_xn, off: 0 }, rows, n_embd, hc, eps)?
+                    p.enc_hc_low(e, At { buf: b_raw, off: 0 }, At { buf: b_lo, off: 0 }, At { buf: b_inj, off: 0 }, rows, hc, lr, hc)?
+                    e.barrier()?
+                    p.enc_hc_mix(e, At { buf: b_xn, off: 0 }, At { buf: b_gate, off: 0 }, At { buf: b_mix, off: 0 }, rows, n_embd, hc)?
+                    p.enc_hc_combine(e, At { buf: b_h, off: 0 }, At { buf: b_mix, off: 0 }, At { buf: b_inj, off: 0 }, rows, n_embd, hc)?
+                    e.barrier()?
+                }
+                e.submit()?
+                let sp = e.wait()?
+                let dt = (sp.end_ns - sp.start_ns) / iters.to_u64()
+                if rep > 0 && dt < t_hc_sep { t_hc_sep = dt }
+            }
+
+            // HC fused (combine_norm + low + mix)
+            let t_hc_fused: u64 = 0xFFFFFFFFFFFFFFFFu64
+            for rep in 0u32..6u32 {
+                let e = g.begin()?
+                for _i in 0u32..iters {
+                    p.enc_hc_combine_norm(e, At { buf: b_h, off: 0 }, At { buf: b_mix, off: 0 }, At { buf: b_inj, off: 0 },
+                                          At { buf: b_gamma, off: 0 }, At { buf: b_xn, off: 0 }, rows, n_embd, hc, eps)?
+                    p.enc_hc_low(e, At { buf: b_raw, off: 0 }, At { buf: b_lo, off: 0 }, At { buf: b_inj, off: 0 }, rows, hc, lr, hc)?
+                    e.barrier()?
+                    p.enc_hc_mix(e, At { buf: b_xn, off: 0 }, At { buf: b_gate, off: 0 }, At { buf: b_mix, off: 0 }, rows, n_embd, hc)?
+                    e.barrier()?
+                }
+                e.submit()?
+                let sp = e.wait()?
+                let dt = (sp.end_ns - sp.start_ns) / iters.to_u64()
+                if rep > 0 && dt < t_hc_fused { t_hc_fused = dt }
+            }
+
+            // GDN (16 k_heads, 32 v_heads, head_dim 128)
+            let gs = Q4GdnShape { n_rows: rows, k_heads: 16, v_heads: 32, head_dim: 128, conv_kernel: 4, eps: eps }
+            let b_qkv = g.buffer(rows.to_u64() * 8192u64 * 4u64)?
+            let b_z = g.buffer(rows.to_u64() * 4096u64 * 4u64)?
+            let b_beta = g.buffer(rows.to_u64() * 32u64 * 4u64)?
+            let b_alpha = g.buffer(rows.to_u64() * 32u64 * 4u64)?
+            let b_conv = g.buffer(8192u64 * 4u64 * 4u64)?
+            let b_dt = g.buffer(32u64 * 4u64)?
+            let b_a = g.buffer(32u64 * 4u64)?
+            let b_norm = g.buffer(128u64 * 4u64)?
+            let b_gcs = g.buffer(3u64 * 8192u64 * 4u64)?
+            let b_gst = g.buffer(32u64 * 128u64 * 128u64 * 4u64)?
+            let b_gscr = g.buffer(gs.scratch_bytes())?
+            let b_gout = g.buffer(rows.to_u64() * 4096u64 * 4u64)?
+
+            let t_gdn: u64 = 0xFFFFFFFFFFFFFFFFu64
+            for rep in 0u32..6u32 {
+                let e = g.begin()?
+                for _i in 0u32..iters {
+                    p.enc_gdn(e, gs, At { buf: b_qkv, off: 0 }, At { buf: b_z, off: 0 }, At { buf: b_beta, off: 0 }, At { buf: b_alpha, off: 0 },
+                              At { buf: b_conv, off: 0 }, At { buf: b_dt, off: 0 }, At { buf: b_a, off: 0 }, At { buf: b_norm, off: 0 },
+                              At { buf: b_gcs, off: 0 }, At { buf: b_gst, off: 0 }, At { buf: b_gscr, off: 0 }, At { buf: b_gout, off: 0 })?
+                    e.barrier()?
+                }
+                e.submit()?
+                let sp = e.wait()?
+                let dt = (sp.end_ns - sp.start_ns) / iters.to_u64()
+                if rep > 0 && dt < t_gdn { t_gdn = dt }
+            }
+
+            // PLE (n_embd 2048, hc 4, 9-row history)
+            let ps = Q4PleShape { n_rows: rows, n_embd: n_embd, hc: hc, kernel_size: 4, dilation: 3, eps: eps }
+            let b_pcs = g.buffer(9u64 * 8192u64 * 4u64)?
+            let b_pscr = g.buffer(ps.scratch_bytes())?
+
+            let t_ple: u64 = 0xFFFFFFFFFFFFFFFFu64
+            for rep in 0u32..6u32 {
+                let e = g.begin()?
+                for _i in 0u32..iters {
+                    p.enc_ple(e, ps, At { buf: b_h, off: 0 }, At { buf: b_xn, off: 0 }, At { buf: b_mix, off: 0 },
+                              At { buf: b_gamma, off: 0 }, At { buf: b_gamma, off: 0 }, At { buf: b_gamma, off: 0 },
+                              At { buf: b_conv, off: 0 }, At { buf: b_pcs, off: 0 }, At { buf: b_pscr, off: 0 })?
+                    e.barrier()?
+                }
+                e.submit()?
+                let sp = e.wait()?
+                let dt = (sp.end_ns - sp.start_ns) / iters.to_u64()
+                if rep > 0 && dt < t_ple { t_ple = dt }
+            }
+
+            let msg = "BENCH rows=${rows}: hc_sep=${t_hc_sep}ns hc_fused=${t_hc_fused}ns gdn=${t_gdn}ns ple=${t_ple}ns"
+            std.sys.Stdio.eprintln(msg)
+
+            // Per-kernel breakdown for optimization
+            let t_norm: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_comb: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_cnorm: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_mix: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_gprep: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_grecur: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_gnorm: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_pgate: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let t_pconv: u64 = 0xFFFFFFFFFFFFFFFFu64
+            for rep in 0u32..5u32 {
+                let e2 = g.begin()?
+                for _i in 0u32..iters { p.enc_hc_combine(e2, At { buf: b_h, off: 0 }, At { buf: b_mix, off: 0 }, At { buf: b_inj, off: 0 }, rows, n_embd, hc)?; e2.barrier()? }
+                e2.submit()?; let s2 = e2.wait()?; let dt2 = (s2.end_ns - s2.start_ns) / iters.to_u64()
+                if rep > 0 && dt2 < t_comb { t_comb = dt2 }
+                let e3 = g.begin()?
+                for _i in 0u32..iters { p.enc_hc_combine_norm(e3, At { buf: b_h, off: 0 }, At { buf: b_mix, off: 0 }, At { buf: b_inj, off: 0 }, At { buf: b_gamma, off: 0 }, At { buf: b_xn, off: 0 }, rows, n_embd, hc, eps)?; e3.barrier()? }
+                e3.submit()?; let s3 = e3.wait()?; let dt3 = (s3.end_ns - s3.start_ns) / iters.to_u64()
+                if rep > 0 && dt3 < t_cnorm { t_cnorm = dt3 }
+                let e4 = g.begin()?
+                for _i in 0u32..iters { p.enc_hc_mix(e4, At { buf: b_xn, off: 0 }, At { buf: b_gate, off: 0 }, At { buf: b_mix, off: 0 }, rows, n_embd, hc)?; e4.barrier()? }
+                e4.submit()?; let s4 = e4.wait()?; let dt4 = (s4.end_ns - s4.start_ns) / iters.to_u64()
+                if rep > 0 && dt4 < t_mix { t_mix = dt4 }
+                let e5 = g.begin()?
+                for _i in 0u32..iters { p.enc_hc_norm(e5, At { buf: b_h, off: 0 }, At { buf: b_gamma, off: 0 }, At { buf: b_xn, off: 0 }, rows, n_embd, hc, eps)?; e5.barrier()? }
+                e5.submit()?; let s5 = e5.wait()?; let dt5 = (s5.end_ns - s5.start_ns) / iters.to_u64()
+                if rep > 0 && dt5 < t_norm { t_norm = dt5 }
+            }
+            // Individual GDN and PLE stages via direct pipelines
+            let empty: [u32; 0] = []
+            let gp_prep = g.pipeline("q4_gdn_prep", empty)?
+            let gp_recur = g.pipeline(if rows == 1u32 { "q4_gdn_recur_1" } else { "q4_gdn_recur" }, empty)?
+            let gp_ng = g.pipeline("q4_gdn_norm_gate", empty)?
+            let pp_gn = g.pipeline("q4_ple_gate_norm", empty)?
+            let pp_ca = g.pipeline("q4_ple_conv_add", empty)?
+            let gpar = [rows, 16u32, 32u32, 128u32, 8192u32, 4u32, 8192u32, 4096u32, 32u32, 32u32, eps.to_bits()]
+            let ppar = [rows, 2048u32, 4u32, 4u32, 3u32, eps.to_bits()]
+            for rep in 0u32..5u32 {
+                let ea = g.begin()?
+                for _i in 0u32..iters {
+                    ea.pipe(gp_prep)?; ea.buf(0, b_qkv, 0)?; ea.buf(1, b_conv, 0)?; ea.buf(2, b_gcs, 0)?; ea.buf(3, b_gscr, 0)?; ea.params(4, gpar)?
+                    ea.dispatch([64u32, 1u32, 1u32], [32u32, 1u32, 1u32])?; ea.barrier()?
+                }
+                ea.submit()?; let sa = ea.wait()?; let dta = (sa.end_ns - sa.start_ns) / iters.to_u64()
+                if rep > 0 && dta < t_gprep { t_gprep = dta }
+
+                let eb = g.begin()?
+                for _i in 0u32..iters {
+                    eb.pipe(gp_recur)?; eb.buf(0, b_gscr, 0)?; eb.buf(1, b_beta, 0)?; eb.buf(2, b_alpha, 0)?; eb.buf(3, b_dt, 0)?; eb.buf(4, b_a, 0)?; eb.buf(5, b_gst, 0)?; eb.buf(6, b_gout, 0)?; eb.params(7, gpar)?
+                    eb.dispatch([if rows == 1u32 { 8u32 } else { 4u32 }, 32u32, 1u32], [32u32, 4u32, 1u32])?; eb.barrier()?
+                }
+                eb.submit()?; let sb = eb.wait()?; let dtb = (sb.end_ns - sb.start_ns) / iters.to_u64()
+                if rep > 0 && dtb < t_grecur { t_grecur = dtb }
+
+                let ec = g.begin()?
+                for _i in 0u32..iters {
+                    ec.pipe(gp_ng)?; ec.buf(0, b_gout, 0)?; ec.buf(1, b_norm, 0)?; ec.buf(2, b_z, 0)?; ec.params(3, gpar)?
+                    ec.dispatch([32u32, rows, 1u32], [32u32, 1u32, 1u32])?; ec.barrier()?
+                }
+                ec.submit()?; let sc = ec.wait()?; let dtc = (sc.end_ns - sc.start_ns) / iters.to_u64()
+                if rep > 0 && dtc < t_gnorm { t_gnorm = dtc }
+
+                let ed = g.begin()?
+                for _i in 0u32..iters {
+                    ed.pipe(pp_gn)?; ed.buf(0, b_h, 0)?; ed.buf(1, b_xn, 0)?; ed.buf(2, b_mix, 0)?; ed.buf(3, b_gamma, 0)?; ed.buf(4, b_gamma, 0)?; ed.buf(5, b_gamma, 0)?; ed.buf(6, b_pscr, 0)?; ed.buf(7, b_pscr, ps.gate_offset())?; ed.params(8, ppar)?
+                    ed.dispatch([4u32, rows, 1u32], [256u32, 1u32, 1u32])?; ed.barrier()?
+                }
+                ed.submit()?; let sd = ed.wait()?; let dtd = (sd.end_ns - sd.start_ns) / iters.to_u64()
+                if rep > 0 && dtd < t_pgate { t_pgate = dtd }
+
+                let ee = g.begin()?
+                for _i in 0u32..iters {
+                    ee.pipe(pp_ca)?; ee.buf(0, b_h, 0)?; ee.buf(1, b_mix, 0)?; ee.buf(2, b_pscr, 0)?; ee.buf(3, b_pscr, ps.gate_offset())?; ee.buf(4, b_conv, 0)?; ee.buf(5, b_pcs, 0)?; ee.params(6, ppar)?
+                    ee.dispatch([32u32, 1u32, 1u32], [64u32, 1u32, 1u32])?; ee.barrier()?
+                }
+                ee.submit()?; let se = ee.wait()?; let dte = (se.end_ns - se.start_ns) / iters.to_u64()
+                if rep > 0 && dte < t_pconv { t_pconv = dte }
+            }
+            std.sys.Stdio.eprintln("  HC  rows=${rows}: norm=${t_norm}ns comb=${t_comb}ns comb_norm=${t_cnorm}ns mix=${t_mix}ns")
+            std.sys.Stdio.eprintln("  GDN rows=${rows}: prep=${t_gprep}ns recur=${t_grecur}ns norm_gate=${t_gnorm}ns")
+            std.sys.Stdio.eprintln("  PLE rows=${rows}: gate_norm=${t_pgate}ns conv_add=${t_pconv}ns")
+            assert t_hc_sep > 0 && t_hc_fused > 0 && t_gdn > 0 && t_ple > 0
+        }
+    }
+}

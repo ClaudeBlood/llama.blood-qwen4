@@ -1,0 +1,337 @@
+/// Encoders for Qwen4 hybrid kernels in `q4_hybrid.metal`:
+/// hyper-connections (HC), gated delta net (GDN), and PLE injection.
+namespace bcpp
+
+@derive(Copy)
+pub struct Q4HybridPipes {
+    priv hc_norm: Pipe
+    priv hc_low: Pipe
+    priv hc_mix: Pipe
+    priv hc_combine: Pipe
+    priv hc_combine_norm: Pipe
+    priv gdn_prep: Pipe
+    priv gdn_recur_1: Pipe
+    priv gdn_recur: Pipe
+    priv gdn_norm_gate: Pipe
+    priv ple_gate_norm: Pipe
+    priv ple_conv_add: Pipe
+}
+
+pub fn Q4HybridPipes.open(g: Gpu) -> Q4HybridPipes needs { GpuSys } fails { GpuError } {
+    let empty: [u32; 0] = []
+    Q4HybridPipes {
+        hc_norm: g.pipeline("q4_hc_norm", empty)?,
+        hc_low: g.pipeline("q4_hc_low", empty)?,
+        hc_mix: g.pipeline("q4_hc_mix", empty)?,
+        hc_combine: g.pipeline("q4_hc_combine", empty)?,
+        hc_combine_norm: g.pipeline("q4_hc_combine_norm", empty)?,
+        gdn_prep: g.pipeline("q4_gdn_prep", empty)?,
+        gdn_recur_1: g.pipeline("q4_gdn_recur_1", empty)?,
+        gdn_recur: g.pipeline("q4_gdn_recur", empty)?,
+        gdn_norm_gate: g.pipeline("q4_gdn_norm_gate", empty)?,
+        ple_gate_norm: g.pipeline("q4_ple_gate_norm", empty)?,
+        ple_conv_add: g.pipeline("q4_ple_conv_add", empty)?,
+    }
+}
+
+priv fn q4_norm_threads(n_embd: u32) -> u32 {
+    let n4 = n_embd / 4
+    if n4 >= 256 { 256u32 } else if n4 >= 128 { 128u32 } else if n4 >= 64 { 64u32 } else { 32u32 }
+}
+
+priv fn q4_check_hc(op: str, n_rows: u32, n_embd: u32, hc: u32, eps: f32) fails { GpuError } {
+    if n_rows == 0 { fail GpuError { message: "${op}: n_rows must be > 0" } }
+    if n_embd == 0 || n_embd % 4 != 0 { fail GpuError { message: "${op}: n_embd (${n_embd}) must be a positive multiple of 4" } }
+    if hc == 0 { fail GpuError { message: "${op}: hc must be > 0" } }
+    if !std.f32.is_finite(eps) || eps < 0.0f32 { fail GpuError { message: "${op}: eps must be finite and >= 0" } }
+    if n_rows.to_u64() * hc.to_u64() > 0xFFFFFFFFu64 / n_embd.to_u64() {
+        fail GpuError { message: "${op}: tensor element count overflows u32" }
+    }
+}
+
+/// Grouped RMSNorm over each HC stream: xn[row, s] = rms_norm(h[row, s], eps) * gamma[s].
+/// Buffers: h [n_rows, hc, n_embd], gamma [hc, n_embd], xn [n_rows, hc * n_embd] (all f32).
+pub fn Q4HybridPipes.enc_hc_norm(p: Q4HybridPipes, e: Enc, h: At, gamma: At, xn: At,
+                                 n_rows: u32, n_embd: u32, hc: u32, eps: f32) needs { GpuSys } fails { GpuError } {
+    q4_check_hc("enc_hc_norm", n_rows, n_embd, hc, eps)?
+    e.pipe(p.hc_norm)?
+    e.buf(0, h.buf, h.off)?
+    e.buf(1, gamma.buf, gamma.off)?
+    e.buf(2, xn.buf, xn.off)?
+    e.params(3, [n_rows, n_embd, hc, 0u32, 0u32, eps.to_bits()])?
+    e.dispatch([hc, n_rows, 1u32], [q4_norm_threads(n_embd), 1u32, 1u32])?
+}
+
+/// Split and activate raw down/inject projection [n_rows, low_rank + n_inject]:
+///   lo[row, i] = silu(raw[row, i] / hc) for i in 0..low_rank
+///   inject[row, s] = raw[row, low_rank + s] / hc for s in 0..n_inject (pass n_inject = 0 for head mix).
+pub fn Q4HybridPipes.enc_hc_low(p: Q4HybridPipes, e: Enc, raw: At, lo: At, inject: At,
+                                n_rows: u32, hc: u32, low_rank: u32, n_inject: u32) needs { GpuSys } fails { GpuError } {
+    if n_rows == 0 { fail GpuError { message: "enc_hc_low: n_rows must be > 0" } }
+    if hc == 0 { fail GpuError { message: "enc_hc_low: hc must be > 0" } }
+    if low_rank == 0 { fail GpuError { message: "enc_hc_low: low_rank must be > 0" } }
+    let total_u64 = low_rank.to_u64() + n_inject.to_u64()
+    if total_u64 > 0x7FFFFFFFu64 { fail GpuError { message: "enc_hc_low: width overflow" } }
+    let total = total_u64.to_u32()
+    e.pipe(p.hc_low)?
+    e.buf(0, raw.buf, raw.off)?
+    e.buf(1, lo.buf, lo.off)?
+    e.buf(2, inject.buf, inject.off)?
+    e.params(3, [n_rows, 0u32, hc, low_rank, n_inject, 0u32])?
+    e.dispatch([(total + 63u32) / 64u32, n_rows, 1u32], [64u32, 1u32, 1u32])?
+}
+
+/// Fused HC mix: mixed[row, d] = mean_s(xn[row, s, d] * sigmoid(gate[row, s, d])).
+/// Buffers: xn [n_rows, hc, n_embd], gate [n_rows, hc, n_embd], mixed [n_rows, n_embd] (all f32).
+pub fn Q4HybridPipes.enc_hc_mix(p: Q4HybridPipes, e: Enc, xn: At, gate: At, mixed: At,
+                                n_rows: u32, n_embd: u32, hc: u32) needs { GpuSys } fails { GpuError } {
+    q4_check_hc("enc_hc_mix", n_rows, n_embd, hc, 0.0f32)?
+    let n4 = n_embd / 4
+    e.pipe(p.hc_mix)?
+    e.buf(0, xn.buf, xn.off)?
+    e.buf(1, gate.buf, gate.off)?
+    e.buf(2, mixed.buf, mixed.off)?
+    e.params(3, [n_rows, n_embd, hc, 0u32, 0u32, 0u32])?
+    e.dispatch([(n4 + 63u32) / 64u32, n_rows, 1u32], [64u32, 1u32, 1u32])?
+}
+
+/// In-place HC combine: h[row, s, d] += block_out[row, d] * 2 * sigmoid(inject[row, s]).
+/// Buffers: h [n_rows, hc, n_embd] (in-place), block_out [n_rows, n_embd], inject [n_rows, hc] (all f32).
+pub fn Q4HybridPipes.enc_hc_combine(p: Q4HybridPipes, e: Enc, h: At, block_out: At, inject: At,
+                                    n_rows: u32, n_embd: u32, hc: u32) needs { GpuSys } fails { GpuError } {
+    q4_check_hc("enc_hc_combine", n_rows, n_embd, hc, 0.0f32)?
+    let n4 = n_embd / 4
+    e.pipe(p.hc_combine)?
+    e.buf(0, h.buf, h.off)?
+    e.buf(1, block_out.buf, block_out.off)?
+    e.buf(2, inject.buf, inject.off)?
+    e.params(3, [n_rows, n_embd, hc, 0u32, 0u32, 0u32])?
+    e.dispatch([(n4 + 63u32) / 64u32, n_rows, 1u32], [64u32, 1u32, 1u32])?
+}
+
+/// Fused in-place HC combine + next HC grouped RMSNorm:
+///   h[row, s] += block_out[row] * 2 * sigmoid(inject[row, s])
+///   xn[row, s] = rms_norm(h[row, s], eps) * gamma[s].
+pub fn Q4HybridPipes.enc_hc_combine_norm(p: Q4HybridPipes, e: Enc, h: At, block_out: At, inject: At,
+                                         gamma: At, xn: At, n_rows: u32, n_embd: u32, hc: u32,
+                                         eps: f32) needs { GpuSys } fails { GpuError } {
+    q4_check_hc("enc_hc_combine_norm", n_rows, n_embd, hc, eps)?
+    e.pipe(p.hc_combine_norm)?
+    e.buf(0, h.buf, h.off)?
+    e.buf(1, block_out.buf, block_out.off)?
+    e.buf(2, inject.buf, inject.off)?
+    e.buf(3, gamma.buf, gamma.off)?
+    e.buf(4, xn.buf, xn.off)?
+    e.params(5, [n_rows, n_embd, hc, 0u32, 0u32, eps.to_bits()])?
+    e.dispatch([hc, n_rows, 1u32], [q4_norm_threads(n_embd), 1u32, 1u32])?
+}
+
+/// Dimensions of a Gated Delta Net (GDN) linear-attention layer.
+@derive(Copy)
+pub struct Q4GdnShape {
+    pub n_rows: u32
+    pub k_heads: u32
+    pub v_heads: u32
+    pub head_dim: u32
+    pub conv_kernel: u32
+    pub eps: f32
+}
+
+/// Row strides (in f32 elements) for GDN inputs; allows zero-copy views into merged
+/// `attn_qkv_gate` and `ssm_beta_alpha` matmul outputs.
+@derive(Copy)
+pub struct Q4GdnStrides {
+    pub qkv: u32
+    pub z: u32
+    pub beta: u32
+    pub alpha: u32
+}
+
+pub fn Q4GdnShape.conv_dim(s: Q4GdnShape) -> u64 {
+    (2u64 * s.k_heads.to_u64() + s.v_heads.to_u64()) * s.head_dim.to_u64()
+}
+
+pub fn Q4GdnShape.scratch_bytes(s: Q4GdnShape) -> u64 {
+    s.n_rows.to_u64() * s.conv_dim() * 4u64
+}
+
+pub fn Q4GdnShape.contiguous_strides(s: Q4GdnShape) -> Q4GdnStrides {
+    let cd = s.conv_dim().to_u32()
+    let vd = (s.v_heads.to_u64() * s.head_dim.to_u64()).to_u32()
+    Q4GdnStrides { qkv: cd, z: vd, beta: s.v_heads, alpha: s.v_heads }
+}
+
+priv fn q4_check_gdn(s: Q4GdnShape, st: Q4GdnStrides) -> u32 fails { GpuError } {
+    if s.n_rows == 0 { fail GpuError { message: "enc_gdn: n_rows must be > 0" } }
+    if s.k_heads == 0 || s.v_heads == 0 { fail GpuError { message: "enc_gdn: head counts must be > 0" } }
+    if s.v_heads % s.k_heads != 0 { fail GpuError { message: "enc_gdn: v_heads (${s.v_heads}) must be a multiple of k_heads (${s.k_heads})" } }
+    if s.head_dim != 128u32 { fail GpuError { message: "enc_gdn: head_dim (${s.head_dim}) must be 128" } }
+    if s.conv_kernel != 4u32 { fail GpuError { message: "enc_gdn: conv_kernel (${s.conv_kernel}) must be 4" } }
+    if !std.f32.is_finite(s.eps) || s.eps < 0.0f32 { fail GpuError { message: "enc_gdn: eps must be finite and >= 0" } }
+    let heads_total = 2u64 * s.k_heads.to_u64() + s.v_heads.to_u64()
+    if heads_total > 0x00FFFFFFu64 { fail GpuError { message: "enc_gdn: head count overflow" } }
+    let cd = heads_total * 128u64
+    let vd = s.v_heads.to_u64() * 128u64
+    if st.qkv.to_u64() < cd || st.qkv % 4 != 0 { fail GpuError { message: "enc_gdn: qkv_stride (${st.qkv}) must be >= ${cd} and multiple of 4" } }
+    if st.z.to_u64() < vd || st.z % 4 != 0 { fail GpuError { message: "enc_gdn: z_stride (${st.z}) must be >= ${vd} and multiple of 4" } }
+    if st.beta < s.v_heads || st.alpha < s.v_heads { fail GpuError { message: "enc_gdn: beta/alpha strides must be >= v_heads (${s.v_heads})" } }
+    cd.to_u32()
+}
+
+/// Fused GDN chain (strided inputs):
+///   1. Causal 4-tap conv + SiLU + in-place conv_state [3, conv_dim] update + Q/K L2-norm -> scratch
+///   2. Row-blocked delta-net recurrence updating state [v_heads, 128, 128] in place -> out
+///   3. In-place per-head RMSNorm (* norm) * sigmoid(z) -> out [n_rows, v_heads * 128]
+/// `scratch` needs `s.scratch_bytes()` bytes and may alias `qkv` when `st.qkv == conv_dim`.
+pub fn Q4HybridPipes.enc_gdn_strided(p: Q4HybridPipes, e: Enc, s: Q4GdnShape, st: Q4GdnStrides,
+                                     qkv: At, z: At, beta: At, alpha: At,
+                                     conv: At, dt: At, a: At, norm: At,
+                                     conv_state: At, state: At, scratch: At, out: At) needs { GpuSys } fails { GpuError } {
+    let cd = q4_check_gdn(s, st)?
+    let params = [s.n_rows, s.k_heads, s.v_heads, s.head_dim, cd, s.conv_kernel,
+                  st.qkv, st.z, st.beta, st.alpha, s.eps.to_bits()]
+
+    e.pipe(p.gdn_prep)?
+    e.buf(0, qkv.buf, qkv.off)?
+    e.buf(1, conv.buf, conv.off)?
+    e.buf(2, conv_state.buf, conv_state.off)?
+    e.buf(3, scratch.buf, scratch.off)?
+    e.params(4, params)?
+    e.dispatch([2u32 * s.k_heads + s.v_heads, 1u32, 1u32], [32u32, 1u32, 1u32])?
+    e.barrier()?
+
+    if s.n_rows == 1u32 {
+        e.pipe(p.gdn_recur_1)?
+    } else {
+        e.pipe(p.gdn_recur)?
+    }
+    e.buf(0, scratch.buf, scratch.off)?
+    e.buf(1, beta.buf, beta.off)?
+    e.buf(2, alpha.buf, alpha.off)?
+    e.buf(3, dt.buf, dt.off)?
+    e.buf(4, a.buf, a.off)?
+    e.buf(5, state.buf, state.off)?
+    e.buf(6, out.buf, out.off)?
+    e.params(7, params)?
+    if s.n_rows == 1u32 {
+        e.dispatch([8u32, s.v_heads, 1u32], [32u32, 4u32, 1u32])?
+    } else {
+        e.dispatch([4u32, s.v_heads, 1u32], [32u32, 4u32, 1u32])?
+    }
+    e.barrier()?
+
+    e.pipe(p.gdn_norm_gate)?
+    e.buf(0, out.buf, out.off)?
+    e.buf(1, norm.buf, norm.off)?
+    e.buf(2, z.buf, z.off)?
+    e.params(3, params)?
+    e.dispatch([s.v_heads, s.n_rows, 1u32], [32u32, 1u32, 1u32])?
+}
+
+/// Fused GDN chain for contiguous inputs (qkv, z, beta, alpha).
+pub fn Q4HybridPipes.enc_gdn(p: Q4HybridPipes, e: Enc, s: Q4GdnShape,
+                             qkv: At, z: At, beta: At, alpha: At,
+                             conv: At, dt: At, a: At, norm: At,
+                             conv_state: At, state: At, scratch: At, out: At) needs { GpuSys } fails { GpuError } {
+    p.enc_gdn_strided(e, s, s.contiguous_strides(), qkv, z, beta, alpha, conv, dt, a, norm, conv_state, state, scratch, out)?
+}
+
+/// Dimensions of PLE injection (4-tap dilation-3 depthwise causal conv, 9-row history).
+@derive(Copy)
+pub struct Q4PleShape {
+    pub n_rows: u32
+    pub n_embd: u32
+    pub hc: u32
+    pub kernel_size: u32
+    pub dilation: u32
+    pub eps: f32
+}
+
+pub fn Q4PleShape.gate_offset(s: Q4PleShape) -> u64 {
+    s.n_rows.to_u64() * s.hc.to_u64() * s.n_embd.to_u64() * 4u64
+}
+
+pub fn Q4PleShape.scratch_bytes(s: Q4PleShape) -> u64 {
+    s.gate_offset() + s.n_rows.to_u64() * s.hc.to_u64() * 4u64
+}
+
+priv fn q4_check_ple(s: Q4PleShape) fails { GpuError } {
+    q4_check_hc("enc_ple", s.n_rows, s.n_embd, s.hc, s.eps)?
+    if s.kernel_size != 4u32 || s.dilation != 3u32 {
+        fail GpuError { message: "enc_ple: expected kernel_size=4, dilation=3, got (${s.kernel_size}, ${s.dilation})" }
+    }
+}
+
+/// Fused PLE injection updating `h` [n_rows, hc, n_embd] and `conv_state` [9, hc * n_embd] in place.
+/// `scratch` requires `s.scratch_bytes()` bytes; `gate` [n_rows, hc] is written at `scratch.off + s.gate_offset()`.
+pub fn Q4HybridPipes.enc_ple(p: Q4HybridPipes, e: Enc, s: Q4PleShape,
+                             h: At, key: At, value: At,
+                             norm_key: At, norm_query: At, norm_conv: At,
+                             conv: At, conv_state: At, scratch: At) needs { GpuSys } fails { GpuError } {
+    q4_check_ple(s)?
+    let gate_off = scratch.off + s.gate_offset()
+    let params = [s.n_rows, s.n_embd, s.hc, s.kernel_size, s.dilation, s.eps.to_bits()]
+
+    e.pipe(p.ple_gate_norm)?
+    e.buf(0, h.buf, h.off)?
+    e.buf(1, key.buf, key.off)?
+    e.buf(2, value.buf, value.off)?
+    e.buf(3, norm_key.buf, norm_key.off)?
+    e.buf(4, norm_query.buf, norm_query.off)?
+    e.buf(5, norm_conv.buf, norm_conv.off)?
+    e.buf(6, scratch.buf, scratch.off)?
+    e.buf(7, scratch.buf, gate_off)?
+    e.params(8, params)?
+    e.dispatch([s.hc, s.n_rows, 1u32], [q4_norm_threads(s.n_embd), 1u32, 1u32])?
+    e.barrier()?
+
+    let hcd4 = (s.hc.to_u64() * (s.n_embd / 4u32).to_u64()).to_u32()
+    e.pipe(p.ple_conv_add)?
+    e.buf(0, h.buf, h.off)?
+    e.buf(1, value.buf, value.off)?
+    e.buf(2, scratch.buf, scratch.off)?
+    e.buf(3, scratch.buf, gate_off)?
+    e.buf(4, conv.buf, conv.off)?
+    e.buf(5, conv_state.buf, conv_state.off)?
+    e.params(6, params)?
+    e.dispatch([(hcd4 + 63u32) / 64u32, 1u32, 1u32], [64u32, 1u32, 1u32])?
+}
+
+/// Encodes only the GDN per-head RMSNorm + sigmoid(z) output gate in place on `out`.
+pub fn Q4HybridPipes.enc_gdn_norm_gate(
+    p: Q4HybridPipes, e: Enc, s: Q4GdnShape, st: Q4GdnStrides,
+    out: At, norm: At, z: At,
+) needs { GpuSys } fails { GpuError } {
+    let cd = s.conv_dim().to_u32()
+    let params = [s.n_rows, s.k_heads, s.v_heads, s.head_dim, cd, s.conv_kernel,
+                  st.qkv, st.z, st.beta, st.alpha, s.eps.to_bits()]
+    e.pipe(p.gdn_norm_gate)?
+    e.buf(0, out.buf, out.off)?
+    e.buf(1, norm.buf, norm.off)?
+    e.buf(2, z.buf, z.off)?
+    e.params(3, params)?
+    e.dispatch([s.v_heads, s.n_rows, 1u32], [32u32, 1u32, 1u32])?
+}
+
+/// Encodes only the PLE gate + norm stage writing `norm_gated` at `scratch.off` and `gate` at `scratch.off + s.gate_offset()`.
+pub fn Q4HybridPipes.enc_ple_gate_norm(
+    p: Q4HybridPipes, e: Enc, s: Q4PleShape,
+    h: At, key: At, value: At,
+    norm_key: At, norm_query: At, norm_conv: At,
+    scratch: At,
+) needs { GpuSys } fails { GpuError } {
+    q4_check_ple(s)?
+    let gate_off = scratch.off + s.gate_offset()
+    let params = [s.n_rows, s.n_embd, s.hc, s.kernel_size, s.dilation, s.eps.to_bits()]
+    e.pipe(p.ple_gate_norm)?
+    e.buf(0, h.buf, h.off)?
+    e.buf(1, key.buf, key.off)?
+    e.buf(2, value.buf, value.off)?
+    e.buf(3, norm_key.buf, norm_key.off)?
+    e.buf(4, norm_query.buf, norm_query.off)?
+    e.buf(5, norm_conv.buf, norm_conv.off)?
+    e.buf(6, scratch.buf, scratch.off)?
+    e.buf(7, scratch.buf, gate_off)?
+    e.params(8, params)?
+    e.dispatch([s.hc, s.n_rows, 1u32], [q4_norm_threads(s.n_embd), 1u32, 1u32])?
+}

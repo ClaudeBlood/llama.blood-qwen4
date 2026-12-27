@@ -1,0 +1,517 @@
+/// Qwen4 PLE (Per-Layer Embedding) n-gram row hashing, multi-threaded offset-sorted `pread`,
+/// IQ4_NL CPU dequantization, and recent-row cache.
+/// Row hash formula ported from `llama.cpp/src/models/qwen4exp.cpp` (llama.cpp, MIT) and qwen4-blood-spark (Apache-2.0).
+namespace bcpp
+
+priv const Q4_IQ4_NL_KVALUES: [f32; 16] = [
+    -127.0f32, -104.0f32, -83.0f32, -65.0f32,
+    -49.0f32,  -35.0f32,  -22.0f32, -10.0f32,
+     1.0f32,    13.0f32,   25.0f32,  38.0f32,
+     53.0f32,   69.0f32,   89.0f32,  113.0f32,
+]
+
+/// Converts an IEEE-754 binary16 bit pattern to `f32`.
+pub fn q4_f16_to_f32(h: u16) -> f32 {
+    let sign: u32 = ((h >> 15) & 1u16).to_u32() << 31
+    let exp: u32 = ((h >> 10) & 0x1Fu16).to_u32()
+    let mant: u32 = (h & 0x3FFu16).to_u32()
+    if exp == 0 {
+        if mant == 0 { return f32.from_bits(sign) }
+        let e: u32 = 113
+        let m: u32 = mant
+        while (m & 0x400u32) == 0 {
+            m = m << 1
+            e -= 1
+        }
+        m = m & 0x3FFu32
+        return f32.from_bits(sign | (e << 23) | (m << 13))
+    }
+    if exp == 31 {
+        return f32.from_bits(sign | 0x7F80_0000u32 | (mant << 13))
+    }
+    f32.from_bits(sign | ((exp + 112u32) << 23) | (mant << 13))
+}
+
+/// Decodes one IQ4_NL row (`src.len() == (n_elems / 32) * 18`) into `dst[0..n_elems]`.
+pub fn q4_dequant_iq4_nl(src: [u8], mut dst: [f32]) fails { GpuError } {
+    if dst.len() % 32 != 0 {
+        fail GpuError { message: "IQ4_NL output length ${dst.len()} must be a multiple of 32" }
+    }
+    let n_blocks = dst.len() / 32
+    let need_bytes = n_blocks * 18
+    if src.len() < need_bytes {
+        fail GpuError { message: "IQ4_NL input too short (${src.len()} < $need_bytes)" }
+    }
+    for b in 0u64..n_blocks {
+        let boff = b * 18
+        let h = src[boff].to_u16() | (src[boff + 1].to_u16() << 8)
+        let d = q4_f16_to_f32(h)
+        let out_base = b * 32
+        for j in 0u64..16 {
+            let q = src[boff + 2 + j]
+            dst[out_base + j] = d * Q4_IQ4_NL_KVALUES[(q & 0x0Fu8).to_u64()]
+            dst[out_base + 16 + j] = d * Q4_IQ4_NL_KVALUES[(q >> 4).to_u64()]
+        }
+    }
+}
+
+/// Parameters for PLE n-gram row hashing (from GGUF metadata).
+pub struct Q4PleHashParams {
+    pub ngram_size: u32
+    pub heads_per_ngram: u32
+    pub eos_token_id: u32
+    pub multipliers: Vec<u64>
+    pub head_offsets: Vec<u32>
+    pub head_vocab_sizes: Vec<u32>
+}
+
+pub fn Q4PleHashParams.from_config(c: Q4Config) -> Q4PleHashParams {
+    Q4PleHashParams {
+        ngram_size: c.ple_ngram_size,
+        heads_per_ngram: c.ple_heads_per_ngram,
+        eos_token_id: c.ple_eos_token_id,
+        multipliers: c.ple_multipliers.clone(),
+        head_offsets: c.ple_head_offsets.clone(),
+        head_vocab_sizes: c.ple_head_vocab_sizes.clone(),
+    }
+}
+
+@overflow(wrap)
+priv fn q4_wrap_mul_u64(a: u64, b: u64) -> u64 { a * b }
+
+/// Computes the `n_heads` PLE table row indices for a single token given its `ngram_size - 1`
+/// predecessors `prev` (oldest-first; e.g. for `ngram_size=3`, `[t_{p-2}, t_{p-1}]`; use `eos` for missing).
+pub fn q4_ple_rows_one(p: Q4PleHashParams, prev: [u32], tok: u32, mut out: [u32]) fails { GpuError } {
+    let ng = p.ngram_size.to_u64()
+    let per_gram = p.heads_per_ngram.to_u64()
+    let n_heads = (ng - 1) * per_gram
+    let n_prev = ng - 1
+    if ng < 2 || ng > 16 || prev.len() != n_prev || out.len() < n_heads {
+        fail GpuError { message: "invalid PLE hash dimensions" }
+    }
+    if p.multipliers.len() < ng || p.head_offsets.len() < n_heads || p.head_vocab_sizes.len() < n_heads {
+        fail GpuError { message: "PLE hash parameter tables too short" }
+    }
+    let eos = p.eos_token_id
+    let ctx: [u64; 16] = [0u64; 16]
+    ctx[0] = tok.to_u64()
+    let cut = false
+    for s in 1u64..ng {
+        let t = prev[n_prev - s]
+        if t == eos { cut = true }
+        ctx[s] = if cut { eos.to_u64() } else { t.to_u64() }
+    }
+    let mixed = q4_wrap_mul_u64(ctx[0], p.multipliers[0])
+    for n in 2u64..=ng {
+        mixed = mixed ^ q4_wrap_mul_u64(ctx[n - 1], p.multipliers[n - 1])
+        let base = (n - 2) * per_gram
+        for g in 0u64..per_gram {
+            let hi = base + g
+            let vsz = p.head_vocab_sizes[hi].to_u64()
+            let off = p.head_offsets[hi].to_u64()
+            out[hi] = ((mixed % vsz) + off).to_u32()
+        }
+    }
+}
+
+/// Computes `tokens.len() * n_heads` row indices for a sequence chunk, updating `hist` (length `ngram_size - 1`,
+/// oldest-first; initialize all entries to `eos_token_id` at the start of a sequence).
+pub fn q4_ple_rows_batch(p: Q4PleHashParams, mut hist: [u32], tokens: [u32]) -> Vec<u32> fails { GpuError } {
+    let ng = p.ngram_size.to_u64()
+    let n_prev = ng - 1
+    let n_heads = n_prev * p.heads_per_ngram.to_u64()
+    if hist.len() != n_prev {
+        fail GpuError { message: "PLE history length ${hist.len()} != $n_prev" }
+    }
+    let out: Vec<u32> = Vec.filled(tokens.len() * n_heads, 0u32)
+    for i in 0u64..tokens.len() {
+        let t = tokens[i]
+        q4_ple_rows_one(p, hist, t, mut out.items.slice_mut(i * n_heads, (i + 1) * n_heads))?
+        for k in 0u64..(n_prev - 1) { hist[k] = hist[k + 1] }
+        hist[n_prev - 1] = t
+    }
+    out
+}
+
+/// Default number of cached decoded PLE rows (power of 2; 8192 x 128 x 4 B = 4 MiB).
+pub const Q4_PLE_DEFAULT_CACHE: u64 = 8192u64
+
+@derive(Copy)
+priv struct PleMiss {
+    row: u32
+    slot: u64
+}
+
+/// SSD-backed PLE embedding table reader: computes n-gram row indices, checks a direct-mapped
+/// recent-row cache, sorts & deduplicates misses by file offset, reads with multi-threaded `pread`,
+/// and decodes IQ4_NL into `f32`. Never maps the table into Metal GPU memory.
+pub struct Q4Ple {
+    pub params: Q4PleHashParams
+    pub path: str
+    pub table_off: u64
+    pub n_rows: u64
+    pub head_dim: u64
+    pub row_bytes: u64
+    pub scale: f32
+    pub threads: u64
+    pub cache_hits: u64
+    pub cache_misses: u64
+    pub disk_reads: u64
+    priv cache_mask: u64
+    priv cache_keys: Vec<u32>
+    priv cache_valid: Vec<bool>
+    priv cache_vals: Vec<f32>
+}
+
+priv fn q4_pow2_or_zero(n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let p: u64 = 1
+    while p * 2 <= n { p = p * 2 }
+    p
+}
+
+/// Opens a `Q4Ple` reader directly from file parameters (useful for testing and benchmarking).
+pub fn Q4Ple.open_raw(
+    path: str,
+    table_off: u64,
+    n_rows: u64,
+    head_dim: u64,
+    row_bytes: u64,
+    scale: f32,
+    move params: Q4PleHashParams,
+    cache_slots: u64,
+) -> Q4Ple fails { GpuError } {
+    if head_dim == 0 || head_dim % 32 != 0 || row_bytes != (head_dim / 32) * 18 {
+        fail GpuError { message: "invalid IQ4_NL PLE geometry: head_dim=$head_dim row_bytes=$row_bytes" }
+    }
+    let cs = q4_pow2_or_zero(cache_slots)
+    Q4Ple {
+        params: move params,
+        path: path.clone(),
+        table_off: table_off,
+        n_rows: n_rows,
+        head_dim: head_dim,
+        row_bytes: row_bytes,
+        scale: scale,
+        threads: 8,
+        cache_hits: 0,
+        cache_misses: 0,
+        disk_reads: 0,
+        cache_mask: if cs > 0 { cs - 1 } else { 0 },
+        cache_keys: Vec.filled(cs, 0u32),
+        cache_valid: Vec.filled(cs, false),
+        cache_vals: Vec.filled(cs * head_dim, 0.0f32),
+    }
+}
+
+/// Opens a `Q4Ple` reader from a loaded `Q4Model`'s config and split-2 metadata.
+pub fn Q4Ple.open(cfg: Q4Config, meta: Q4PleTableMeta, cache_slots: u64) -> Q4Ple needs { std.sys.Fs } fails { GpuError } {
+    if !cfg.has_ple {
+        fail GpuError { message: "model config has no PLE layer" }
+    }
+    let scale: f32 = 1.0f32
+    if meta.has_scale {
+        let sb = try {
+            let fd = std.sys.Fs.open(meta.path, .Read)?
+            let r = try std.sys.Fs.read_exact_at(fd, meta.scale_off, 4)
+            std.sys.Fs.close_quiet(move fd)
+            r?
+        } catch {
+            std.sys.IoError { .. } => fail GpuError { message: "cannot read PLE scale from ${meta.path}" }
+        }
+        scale = f32.from_bits(std.bytes.load_u32_le(sb, 0))
+    }
+    Q4Ple.open_raw(
+        meta.path,
+        meta.table.file_off,
+        meta.table.n_out.to_u64(),
+        meta.table.n_in.to_u64(),
+        meta.table.row_bytes.to_u64(),
+        scale,
+        Q4PleHashParams.from_config(cfg),
+        cache_slots,
+    )?
+}
+
+/// Reads and IQ4_NL-decodes a slice of sorted row IDs from `path` using a single open fd and reusable buffer.
+priv fn q4_read_decode_slice(
+    path: str,
+    table_off: u64,
+    row_bytes: u64,
+    head_dim: u64,
+    scale: f32,
+    rids: [u32],
+    mut dst: [f32],
+) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(path, .Read)) else { return false }
+    let raw = std.bytes.Bytes.with_capacity(row_bytes)
+    let ok = true
+    for i in 0u64..rids.len() {
+        raw.clear()
+        let off = table_off + rids[i].to_u64() * row_bytes
+        let got: u64 = 0
+        while got < row_bytes {
+            let r = try std.sys.Fs.read_at(fd, off + got, row_bytes - got, mut raw)
+            if r is .Ok(n) && n > 0 {
+                got += n
+            } else {
+                ok = false
+                break
+            }
+        }
+        if !ok { break }
+        if (try q4_dequant_iq4_nl(raw.view_of(), mut dst[i * head_dim..(i + 1) * head_dim])).is_err() {
+            ok = false
+            break
+        }
+        if scale != 1.0f32 {
+            let base = i * head_dim
+            for j in 0u64..head_dim { dst[base + j] = dst[base + j] * scale }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
+/// 4-pass O(n) LSD radix sort on `PleMiss.row` (ascending file offset), avoiding closure overhead.
+priv fn q4_sort_misses(mut misses: Vec<PleMiss>) {
+    let n = misses.len()
+    if n < 2 { return }
+    if n <= 32 {
+        for a in 1u64..n {
+            let key = misses[a]
+            let b = a
+            while b > 0 && misses[b - 1].row > key.row {
+                misses[b] = misses[b - 1]
+                b -= 1
+            }
+            misses[b] = key
+        }
+        return
+    }
+    let tmp: Vec<PleMiss> = Vec.filled(n, PleMiss { row: 0, slot: 0 })
+    for pass in 0u32..4 {
+        let shift = pass * 8u32
+        let counts: [u64; 256] = [0u64; 256]
+        for i in 0u64..n {
+            let b = ((misses[i].row >> shift) & 0xFFu32).to_u64()
+            counts[b] += 1
+        }
+        let sum: u64 = 0
+        for b in 0u64..256 {
+            let c = counts[b]
+            counts[b] = sum
+            sum += c
+        }
+        for i in 0u64..n {
+            let m = misses[i]
+            let b = ((m.row >> shift) & 0xFFu32).to_u64()
+            let dst_i = counts[b]
+            counts[b] = dst_i + 1
+            tmp[dst_i] = m
+        }
+        for i in 0u64..n { misses[i] = tmp[i] }
+    }
+}
+
+/// Fetches and IQ4_NL-decodes `row_ids` into `out` (`out.len() == row_ids.len() * head_dim`) using
+/// multiple OS threads (`std.tasks.Tasks`) when `misses > 32`, with offset-sorted `pread` and cache.
+pub fn Q4Ple.fetch_rows_par(mut ple: Q4Ple, row_ids: [u32], mut out: [f32]) needs { std.sys.Fs, std.tasks.Tasks } fails { GpuError } {
+    let dim = ple.head_dim
+    let n = row_ids.len()
+    if out.len() < n * dim {
+        fail GpuError { message: "PLE output buffer too small (${out.len()} < ${n * dim})" }
+    }
+    let use_cache = !ple.cache_valid.is_empty()
+    let mask = ple.cache_mask
+    let misses: Vec<PleMiss> = []
+    for i in 0u64..n {
+        let rid = row_ids[i]
+        if rid.to_u64() >= ple.n_rows {
+            fail GpuError { message: "PLE row index $rid out of bounds (${ple.n_rows})" }
+        }
+        if use_cache {
+            let ci = rid.to_u64() & mask
+            if ple.cache_valid[ci] && ple.cache_keys[ci] == rid {
+                let cbase = ci * dim
+                let obase = i * dim
+                for j in 0u64..dim { out[obase + j] = ple.cache_vals[cbase + j] }
+                ple.cache_hits += 1
+                continue
+            }
+        }
+        ple.cache_misses += 1
+        misses.push(PleMiss { row: rid, slot: i })
+    }
+    if misses.is_empty() { return }
+
+    q4_sort_misses(mut misses)
+    let unique: Vec<u32> = Vec.with_capacity<u32>(misses.len())
+    let group_start: Vec<u64> = Vec.with_capacity<u64>(misses.len() + 1)
+    for i in 0u64..misses.len() {
+        if i == 0 || misses[i].row != misses[i - 1].row {
+            unique.push(misses[i].row)
+            group_start.push(i)
+        }
+    }
+    group_start.push(misses.len())
+    let nu = unique.len()
+    ple.disk_reads += nu
+
+    let decoded: Vec<f32> = Vec.filled(nu * dim, 0.0f32)
+    let ok = true
+    if nu <= 32 || ple.threads <= 1 {
+        ok = q4_read_decode_slice(ple.path, ple.table_off, ple.row_bytes, dim, ple.scale, unique, mut decoded)
+    } else {
+        let workers = std.num.min(ple.threads, nu)
+        let rows_per = (nu + workers - 1) / workers
+        let chunk_elems = rows_per * dim
+        let path_copy = ple.path.clone()
+        let tbl_off = ple.table_off
+        let rb = ple.row_bytes
+        let sc = ple.scale
+        let had_err = std.sync.Atomic.new(0u64)
+        std.tasks.par_for_chunks_mut(mut decoded.items.slice_mut(0, nu * dim), chunk_elems, |chunk_idx, mut dst| {
+            let r0 = chunk_idx * rows_per
+            let r1 = std.num.min(nu, r0 + rows_per)
+            if !q4_read_decode_slice(path_copy, tbl_off, rb, dim, sc, unique[r0..r1], mut dst) {
+                had_err.store(1u64, std.sync.Ordering.Relaxed)
+            }
+        })
+        ok = had_err.load(std.sync.Ordering.Relaxed) == 0u64
+    }
+    if !ok {
+        fail GpuError { message: "pread/IQ4_NL decode failed on PLE file ${ple.path}" }
+    }
+    q4_ple_scatter(mut ple, misses, unique, group_start, decoded, mut out)
+}
+
+priv fn q4_ple_scatter(
+    mut ple: Q4Ple,
+    misses: [PleMiss],
+    unique: [u32],
+    group_start: [u64],
+    decoded: [f32],
+    mut out: [f32],
+) {
+    let dim = ple.head_dim
+    let use_cache = !ple.cache_valid.is_empty()
+    let mask = ple.cache_mask
+    for u in 0u64..unique.len() {
+        let rid = unique[u]
+        let ubase = u * dim
+        if use_cache {
+            let ci = rid.to_u64() & mask
+            ple.cache_valid[ci] = true
+            ple.cache_keys[ci] = rid
+            let cbase = ci * dim
+            for j in 0u64..dim { ple.cache_vals[cbase + j] = decoded[ubase + j] }
+        }
+        for k in group_start[u]..group_start[u + 1] {
+            let obase = misses[k].slot * dim
+            for j in 0u64..dim { out[obase + j] = decoded[ubase + j] }
+        }
+    }
+}
+
+/// Single-threaded offset-sorted `pread` + cache fetch (needs only `std.sys.Fs`, no `.Scheduler`).
+/// Decodes each unique row directly into its first output slot (avoiding a full-chunk staging copy).
+pub fn Q4Ple.fetch_rows(mut ple: Q4Ple, row_ids: [u32], mut out: [f32]) needs { std.sys.Fs } fails { GpuError } {
+    let dim = ple.head_dim
+    let n = row_ids.len()
+    if out.len() < n * dim {
+        fail GpuError { message: "PLE output buffer too small (${out.len()} < ${n * dim})" }
+    }
+    let use_cache = !ple.cache_valid.is_empty()
+    let mask = ple.cache_mask
+    let misses: Vec<PleMiss> = []
+    for i in 0u64..n {
+        let rid = row_ids[i]
+        if rid.to_u64() >= ple.n_rows {
+            fail GpuError { message: "PLE row index $rid out of bounds (${ple.n_rows})" }
+        }
+        if use_cache {
+            let ci = rid.to_u64() & mask
+            if ple.cache_valid[ci] && ple.cache_keys[ci] == rid {
+                let cbase = ci * dim
+                let obase = i * dim
+                for j in 0u64..dim { out[obase + j] = ple.cache_vals[cbase + j] }
+                ple.cache_hits += 1
+                continue
+            }
+        }
+        ple.cache_misses += 1
+        misses.push(PleMiss { row: rid, slot: i })
+    }
+    if misses.is_empty() { return }
+    q4_sort_misses(mut misses)
+    let fd = try { std.sys.Fs.open(ple.path, .Read)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot open PLE file ${ple.path}" }
+    }
+    let raw = std.bytes.Bytes.with_capacity(ple.row_bytes)
+    let rb = ple.row_bytes
+    let tbl_off = ple.table_off
+    let sc = ple.scale
+    let ok = true
+    let i: u64 = 0
+    while i < misses.len() {
+        let rid = misses[i].row
+        let first_base = misses[i].slot * dim
+        raw.clear()
+        let off = tbl_off + rid.to_u64() * rb
+        let got: u64 = 0
+        while got < rb {
+            let r = try std.sys.Fs.read_at(fd, off + got, rb - got, mut raw)
+            if r is .Ok(got_n) && got_n > 0 {
+                got += got_n
+            } else {
+                ok = false
+                break
+            }
+        }
+        if !ok { break }
+        if (try q4_dequant_iq4_nl(raw.view_of(), mut out[first_base..first_base + dim])).is_err() {
+            ok = false
+            break
+        }
+        if sc != 1.0f32 {
+            for j in 0u64..dim { out[first_base + j] = out[first_base + j] * sc }
+        }
+        ple.disk_reads += 1
+        if use_cache {
+            let ci = rid.to_u64() & mask
+            ple.cache_valid[ci] = true
+            ple.cache_keys[ci] = rid
+            let cbase = ci * dim
+            for j in 0u64..dim { ple.cache_vals[cbase + j] = out[first_base + j] }
+        }
+        let k = i + 1
+        while k < misses.len() && misses[k].row == rid {
+            let dup_base = misses[k].slot * dim
+            for j in 0u64..dim { out[dup_base + j] = out[first_base + j] }
+            k += 1
+        }
+        i = k
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
+        fail GpuError { message: "pread/IQ4_NL decode failed on PLE file ${ple.path}" }
+    }
+}
+
+/// Multi-threaded (`std.tasks.Tasks`) token PLE lookup: hashes `tokens` (advancing `hist`) and returns
+/// `[tokens.len() * n_heads * head_dim]` f32 values (`tokens.len() * 2048` on Qwen4-35B).
+pub fn Q4Ple.fetch_tokens_par(mut ple: Q4Ple, mut hist: [u32], tokens: [u32]) -> Vec<f32> needs { std.sys.Fs, std.tasks.Tasks } fails { GpuError } {
+    let rows = q4_ple_rows_batch(ple.params, mut hist, tokens)?
+    let out: Vec<f32> = Vec.filled(rows.len() * ple.head_dim, 0.0f32)
+    ple.fetch_rows_par(rows, mut out)?
+    out
+}
+
+/// Single-threaded offset-sorted token PLE lookup (needs only `std.sys.Fs`).
+pub fn Q4Ple.fetch_tokens(mut ple: Q4Ple, mut hist: [u32], tokens: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+    let rows = q4_ple_rows_batch(ple.params, mut hist, tokens)?
+    let out: Vec<f32> = Vec.filled(rows.len() * ple.head_dim, 0.0f32)
+    ple.fetch_rows(rows, mut out)?
+    out
+}

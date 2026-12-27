@@ -1,0 +1,98 @@
+{
+ "rows": 13,
+ "n_embd": 256,
+ "hc": 4,
+ "kernel": 4,
+ "dilation": 3,
+ "history": 9,
+ "eps": 1e-06,
+ "steps": "s=sum(norm(key)*norm(h))/sqrt(n_embd); g=sigmoid(sign(s)*sqrt(max(|s|,1e-6))); gated=value*g; c=silu(causal conv, dilation 3, of norm(gated)); out=h+gated+c",
+ "files": {
+  "h": {
+   "file": "h.f32",
+   "shape": [
+    13,
+    4,
+    256
+   ]
+  },
+  "key": {
+   "file": "key.f32",
+   "shape": [
+    13,
+    1024
+   ]
+  },
+  "value": {
+   "file": "value.f32",
+   "shape": [
+    13,
+    256
+   ]
+  },
+  "norm_key": {
+   "file": "norm_key.f32",
+   "shape": [
+    4,
+    256
+   ]
+  },
+  "norm_query": {
+   "file": "norm_query.f32",
+   "shape": [
+    4,
+    256
+   ]
+  },
+  "norm_conv": {
+   "file": "norm_conv.f32",
+   "shape": [
+    4,
+    256
+   ]
+  },
+  "conv": {
+   "file": "conv.f32",
+   "shape": [
+    1024,
+    4
+   ]
+  },
+  "conv_state_in": {
+   "file": "conv_state_in.f32",
+   "shape": [
+    9,
+    1024
+   ]
+  },
+  "gate": {
+   "file": "gate.f32",
+   "shape": [
+    13,
+    4
+   ]
+  },
+  "conv_out": {
+   "file": "conv_out.f32",
+   "shape": [
+    13,
+    1024
+   ]
+  },
+  "conv_state_out": {
+   "file": "conv_state_out.f32",
+   "shape": [
+    9,
+    1024
+   ]
+  },
+  "h_out": {
+   "file": "h_out.f32",
+   "shape": [
+    13,
+    4,
+    256
+   ]
+  }
+ }
+}

@@ -1,0 +1,118 @@
+{
+ "past": 37,
+ "rows": 1,
+ "heads": 4,
+ "kv_heads": 2,
+ "head_dim": 256,
+ "rope_dim": 64,
+ "rope_base": 10000000.0,
+ "eps": 1e-06,
+ "index_heads": 4,
+ "index_dim": 128,
+ "block": 4,
+ "budget": 2048,
+ "rope": "pairs (i, i+rope_dim/2) of the first rope_dim values, the rest is not turned",
+ "note": "rows 0..past-1 fill the cache first; answers are for the last `rows` tokens; q_full holds q then gate per head; keep[r][cell]=1 for the cells the choice keeps. A pooled key is mean of 4 raw keys, then norm, then rope at the position of its first member.",
+ "files": {
+  "q_full": {
+   "file": "q_full.f32",
+   "shape": [
+    38,
+    4,
+    512
+   ]
+  },
+  "k": {
+   "file": "k.f32",
+   "shape": [
+    38,
+    2,
+    256
+   ]
+  },
+  "v": {
+   "file": "v.f32",
+   "shape": [
+    38,
+    2,
+    256
+   ]
+  },
+  "q_norm": {
+   "file": "q_norm.f32",
+   "shape": [
+    256
+   ]
+  },
+  "k_norm": {
+   "file": "k_norm.f32",
+   "shape": [
+    256
+   ]
+  },
+  "index_q": {
+   "file": "index_q.f32",
+   "shape": [
+    38,
+    4,
+    128
+   ]
+  },
+  "index_k": {
+   "file": "index_k.f32",
+   "shape": [
+    38,
+    128
+   ]
+  },
+  "index_q_norm": {
+   "file": "index_q_norm.f32",
+   "shape": [
+    128
+   ]
+  },
+  "index_k_norm": {
+   "file": "index_k_norm.f32",
+   "shape": [
+    128
+   ]
+  },
+  "q_ready": {
+   "file": "q_ready.f32",
+   "shape": [
+    1,
+    4,
+    256
+   ]
+  },
+  "k_ready": {
+   "file": "k_ready.f32",
+   "shape": [
+    38,
+    2,
+    256
+   ]
+  },
+  "pooled": {
+   "file": "pooled.f32",
+   "shape": [
+    9,
+    128
+   ]
+  },
+  "keep": {
+   "file": "keep.u32",
+   "shape": [
+    1,
+    38
+   ]
+  },
+  "out": {
+   "file": "out.f32",
+   "shape": [
+    1,
+    1024
+   ]
+  }
+ }
+}

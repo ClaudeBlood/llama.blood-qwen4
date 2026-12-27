@@ -21,6 +21,14 @@ static const char bc_msl[] = {
 #embed "kernels/attn_tail.metal"
     ,
 #embed "kernels/ops.metal"
+    , 
+#embed "kernels/q4_quants.metal"
+    , 
+#embed "kernels/q4_hybrid.metal"
+    , 
+#embed "kernels/q4_attn.metal"
+    ,
+#embed "kernels/q4_mtp.metal"
     , 0};
 
 static _Thread_local char bc_err[2048];
@@ -70,10 +78,35 @@ int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t
         close(fd);
         if (m == MAP_FAILED) return bc_fail(strerror(errno));
         id<MTLBuffer> b = [BC_OBJ(id<MTLDevice>, dev) newBufferWithBytesNoCopy:m length:map_len
-            options:MTLResourceStorageModeShared
+            options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
             deallocator:^(void *ptr, NSUInteger len) { munmap(ptr, len); }];
         if (!b) { munmap(m, map_len); return bc_fail("newBufferWithBytesNoCopy failed"); }
         *out_buf = bc_keep(b); *out_file_len = (uint64_t)st.st_size;
+        return 0;
+    }
+}
+int32_t bc_map_file_range(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t off, uint64_t len, uint64_t *out_buf) {
+    @autoreleasepool {
+        char p[4096];
+        if (path_len >= sizeof p) return bc_fail("path too long");
+        memcpy(p, path, path_len); p[path_len] = 0;
+        size_t page = (size_t)getpagesize();
+        if (len == 0 || off % page != 0) return bc_fail("file window is not page aligned");
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return bc_fail(strerror(errno));
+        struct stat st;
+        if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return bc_fail("cannot stat model file"); }
+        uint64_t size = (uint64_t)st.st_size;
+        if (off >= size || len > size - off) { close(fd); return bc_fail("file window is past the end"); }
+        size_t map_len = ((size_t)len + page - 1) & ~(page - 1);
+        void *m = mmap(NULL, map_len, PROT_READ, MAP_SHARED, fd, (off_t)off);
+        close(fd);
+        if (m == MAP_FAILED) return bc_fail(strerror(errno));
+        id<MTLBuffer> b = [BC_OBJ(id<MTLDevice>, dev) newBufferWithBytesNoCopy:m length:map_len
+            options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
+            deallocator:^(void *ptr, NSUInteger n) { munmap(ptr, n); }];
+        if (!b) { munmap(m, map_len); return bc_fail("newBufferWithBytesNoCopy failed"); }
+        *out_buf = bc_keep(b);
         return 0;
     }
 }
@@ -157,6 +190,14 @@ int32_t bc_residency_new(uint64_t dev, uint64_t queue, const uint64_t *bufs, siz
         [BC_OBJ(id<MTLCommandQueue>, queue) addResidencySet:s];
         *out_set = bc_keep(s);
         return 0;
+    }
+}
+void bc_residency_drop(uint64_t queue, uint64_t set) {
+    if (!set) return;
+    @autoreleasepool {
+        id<MTLResidencySet> s = (__bridge_transfer id<MTLResidencySet>)(void *)(uintptr_t)set;
+        if (queue) [BC_OBJ(id<MTLCommandQueue>, queue) removeResidencySet:s];
+        [s endResidency];
     }
 }
 int32_t bc_cb_begin(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) {

@@ -9,6 +9,34 @@ pub enum ChatStyle {
     Llama3
     ChatMl
     Gemma
+    Qwen4
+}
+
+/// Reasoning effort levels accepted by Qwen4's chat template.
+@derive(Copy, Eq)
+pub enum Q4Effort {
+    Off
+    Low
+    High
+    XHigh
+}
+
+pub fn Q4Effort.as_str(e: Q4Effort) -> str {
+    match e {
+        .Off => "off",
+        .Low => "low",
+        .High => "high",
+        .XHigh => "xhigh",
+    }
+}
+
+/// Options for `chat_encode_qwen4`, matching `tests/qwen4/ref/chat_template.jinja`.
+@derive(Copy, Eq)
+pub struct Q4ChatOptions {
+    pub enable_thinking: Option<bool> = .None
+    pub reasoning_effort: Option<Q4Effort> = .None
+    pub preserve_thinking: bool = true
+    pub add_generation_prompt: bool = true
 }
 
 @derive(Copy, Eq)
@@ -24,20 +52,26 @@ pub enum ChatRole {
 pub struct ChatCall {
     pub name: str
     pub args: str
+    pub id: str = ""
 }
 
 pub struct ChatMsg {
     pub role: ChatRole
     pub text: str
     pub calls: Vec<ChatCall> = []
+    pub reasoning: str = ""
+    pub tool_call_id: str = ""
 }
 
 /// What `--chat-template` accepts.
-pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma"
+pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma|qwen4"
 
 /// Picks a style from the text of `tokenizer.chat_template`.
 pub fn chat_style(template: str) -> Option<ChatStyle> {
     if template.contains("<|start_header_id|>") { return .Some(ChatStyle.Llama3) }
+    if template.contains("Reasoning effort is set to") || (template.contains("<|im_start|>") && template.contains("<function=")) {
+        return .Some(ChatStyle.Qwen4)
+    }
     if template.contains("<|im_start|>") { return .Some(ChatStyle.ChatMl) }
     if template.contains("<start_of_turn>") { return .Some(ChatStyle.Gemma) }
     .None
@@ -48,6 +82,7 @@ pub fn chat_style_named(name: str) -> Option<ChatStyle> {
     if name == "llama3" { return .Some(ChatStyle.Llama3) }
     if name == "chatml" { return .Some(ChatStyle.ChatMl) }
     if name == "gemma" { return .Some(ChatStyle.Gemma) }
+    if name == "qwen4" { return .Some(ChatStyle.Qwen4) }
     .None
 }
 
@@ -93,10 +128,18 @@ priv fn ChatBuf.mark(mut b: ChatBuf, tok: Tokenizer, name: str) fails { GpuError
 
 priv fn ChatBuf.text(mut b: ChatBuf, s: str) { b.plain.push(s) }
 
-/// Appends the empty thinking block that Qwen3's template writes for `enable_thinking=false`, so the
-/// model answers at once. Goes after `chat_encode`.
+/// Appends the empty thinking block that Qwen3's template writes for `enable_thinking=false`,
+/// or closes `<think>` for Qwen4 (prefer `chat_encode_qwen4` with `enable_thinking: .Some(false)`
+/// to also set `Reasoning effort is set to off.` in the system header). Goes after `chat_encode`.
 pub fn chat_no_think(tok: Tokenizer, style: ChatStyle, mut ids: Vec<u32>) fails { GpuError } {
-    if style != ChatStyle.ChatMl { fail GpuError { message: "--no-think needs a Qwen3 model" } }
+    if style == ChatStyle.Qwen4 {
+        let .Some(close) = tok.special_id("</think>") else {
+            fail GpuError { message: "this vocabulary has no special token </think>" }
+        }
+        ids.push(close)
+        return
+    }
+    if style != ChatStyle.ChatMl { fail GpuError { message: "--no-think needs a Qwen3 or Qwen4 model" } }
     let b = ChatBuf { ids: [], plain: "" }
     b.mark(tok, "<think>")?
     b.text("\n\n")
@@ -269,6 +312,216 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
             }
             b.mark(tok, "<start_of_turn>")?
             b.text("model\n")
+        }
+        .Qwen4 => {
+            return chat_encode_qwen4(tok, msgs, tools, Q4ChatOptions {})?
+        }
+    }
+    b.flush(tok)
+    b.ids
+}
+
+priv fn q4_resolve_effort(opts: Q4ChatOptions) -> Q4Effort fails { GpuError } {
+    match opts.enable_thinking {
+        .None => opts.reasoning_effort ?? Q4Effort.High,
+        .Some(true) => {
+            if opts.reasoning_effort is .Some(Q4Effort.Off) {
+                fail GpuError { message: "conflicting thinking settings: enable_thinking=true with reasoning_effort=off" }
+            }
+            opts.reasoning_effort ?? Q4Effort.High
+        }
+        .Some(false) => {
+            if opts.reasoning_effort is .Some(e) {
+                if e != Q4Effort.Off {
+                    fail GpuError { message: "conflicting thinking settings: enable_thinking=false with reasoning_effort=${e.as_str()}" }
+                }
+            }
+            Q4Effort.Off
+        }
+    }
+}
+
+/// Reorders consecutive tool-result runs to match the preceding assistant's `calls[k].id` order
+/// when every `tool_call_id` in the run resolves (ported from `tests/qwen4/ref/chat_template.jinja` and qwen4-blood-spark, Apache-2.0).
+priv fn q4_reorder_msgs(msgs: [ChatMsg]) -> Vec<u64> {
+    let n = msgs.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let call_ids: Vec<str> = []
+    let pend_idx: Vec<u64> = []
+    let pend_pos: Vec<u64> = []
+    let unresolved = false
+    for i in 0u64..(n + 1) {
+        let is_tool = i < n && msgs[i].role == ChatRole.Tool
+        if !is_tool {
+            if !pend_idx.is_empty() {
+                if !unresolved {
+                    for a in 1u64..pend_idx.len() {
+                        let ki = pend_idx[a]
+                        let kp = pend_pos[a]
+                        let b = a
+                        while b > 0 && pend_pos[b - 1] > kp {
+                            pend_idx[b] = pend_idx[b - 1]
+                            pend_pos[b] = pend_pos[b - 1]
+                            b -= 1
+                        }
+                        pend_idx[b] = ki
+                        pend_pos[b] = kp
+                    }
+                }
+                for p in pend_idx { order.push(p) }
+                pend_idx.clear()
+                pend_pos.clear()
+                unresolved = false
+            }
+            if i < n {
+                if msgs[i].role == ChatRole.Assistant {
+                    call_ids.clear()
+                    for c in msgs[i].calls {
+                        if !c.id.is_empty() { call_ids.push(c.id.clone()) }
+                    }
+                }
+                order.push(i)
+            }
+        } else {
+            let cid = msgs[i].tool_call_id.clone()
+            let found: Option<u64> = .None
+            if !cid.is_empty() {
+                for k in 0u64..call_ids.len() {
+                    if call_ids[k] == cid {
+                        found = .Some(k)
+                        break
+                    }
+                }
+            }
+            if found is .Some(pos) {
+                pend_idx.push(i)
+                pend_pos.push(pos)
+            } else {
+                unresolved = true
+                pend_idx.push(i)
+                pend_pos.push(0u64)
+            }
+        }
+    }
+    order
+}
+
+/// Emits one Qwen4 `<tool_call><function=...>...</function></tool_call>` block.
+/// `call.args` must be empty or a JSON object whose string values are written unquoted and non-strings as JSON.
+priv fn q4_push_tool_call(mut b: ChatBuf, tok: Tokenizer, c: ChatCall) fails { GpuError } {
+    b.mark(tok, "<tool_call>")?
+    b.text("\n<function=")
+    b.text(c.name)
+    b.text(">\n")
+    let raw = c.args.trim()
+    if !raw.is_empty() {
+        let v = std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => fail GpuError { message: "invalid JSON in tool call arguments for ${c.name}" }
+        }
+        match v {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    b.text("<parameter=")
+                    b.text(keys[i])
+                    b.text(">\n")
+                    if values[i].as_str() is .Some(sv) {
+                        b.text(sv)
+                    } else {
+                        b.text(values[i].encode())
+                    }
+                    b.text("\n</parameter>\n")
+                }
+            }
+            _ => fail GpuError { message: "tool call arguments for ${c.name} must be a JSON object" }
+        }
+    }
+    b.text("</function>\n")
+    b.mark(tok, "</tool_call>")?
+}
+
+/// Encodes a Qwen4 conversation per `tests/qwen4/ref/chat_template.jinja` with thinking on/off, reasoning effort,
+/// and XML `<function=...><parameter=...>` tool calls. Payload text is encoded with `encode_text` (anti-injection).
+pub fn chat_encode_qwen4(tok: Tokenizer, msgs: [ChatMsg], tools: [str], opts: Q4ChatOptions) -> Vec<u32> fails { GpuError } {
+    let effort = q4_resolve_effort(opts)?
+    let b = ChatBuf { ids: [], plain: "" }
+    b.mark(tok, "<|im_start|>")?
+    b.text("system\nReasoning effort is set to ")
+    b.text(effort.as_str())
+    b.text(".")
+    if !tools.is_empty() {
+        b.text("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+        for t in tools {
+            b.text(t)
+            b.text("\n")
+        }
+        b.text("</tools>\n\nIf you choose to call a function, use exactly this format:\n")
+        b.mark(tok, "<tool_call>")?
+        b.text("\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n")
+        b.mark(tok, "</tool_call>")?
+    }
+    b.mark(tok, "<|im_end|>")?
+    b.text("\n")
+
+    let order = q4_reorder_msgs(msgs)
+    let last_user: i64 = -1
+    if !opts.preserve_thinking {
+        for idx in 0u64..order.len() {
+            if msgs[order[idx]].role == ChatRole.User { last_user = idx.to_i64() }
+        }
+    }
+
+    for ord in 0u64..order.len() {
+        let m = msgs[order[ord]]
+        match m.role {
+            .System => {
+                b.mark(tok, "<|im_start|>")?
+                b.text("system\n")
+                b.text(m.text)
+                b.mark(tok, "<|im_end|>")?
+                b.text("\n")
+            }
+            .User => {
+                b.mark(tok, "<|im_start|>")?
+                b.text("user\n")
+                b.text(m.text)
+                b.mark(tok, "<|im_end|>")?
+                b.text("\n")
+            }
+            .Assistant => {
+                let keep = opts.preserve_thinking || ord.to_i64() >= last_user
+                let reason = if keep { m.reasoning.trim() } else { "" }
+                let content = m.text.trim()
+                b.mark(tok, "<|im_start|>")?
+                b.text("assistant\n")
+                b.mark(tok, "<think>")?
+                if !(effort == Q4Effort.Off && reason.is_empty()) {
+                    b.text(reason)
+                }
+                b.mark(tok, "</think>")?
+                b.text(content)
+                for c in m.calls {
+                    q4_push_tool_call(mut b, tok, c)?
+                }
+                b.mark(tok, "<|im_end|>")?
+                b.text("\n")
+            }
+            .Tool => {
+                b.mark(tok, "<|im_start|>")?
+                b.text("tool\n")
+                b.text(m.text)
+                b.text("\n")
+                b.mark(tok, "<|im_end|>")?
+                b.text("\n")
+            }
+        }
+    }
+
+    if opts.add_generation_prompt {
+        b.mark(tok, "<|im_start|>")?
+        b.text("assistant\n")
+        b.mark(tok, "<think>")?
+        if effort == Q4Effort.Off {
+            b.mark(tok, "</think>")?
         }
     }
     b.flush(tok)

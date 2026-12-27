@@ -1,0 +1,733 @@
+namespace bcpp
+
+priv fn q4_bytes_to_f32s(bytes: [u8]) -> Vec<f32> fails { GpuError } {
+    if bytes.len() % 4 != 0 { fail GpuError { message: "f32 file length not multiple of 4" } }
+    let n = bytes.len() / 4
+    let out: Vec<f32> = []
+    for i in 0u64..n {
+        out.push(f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)))
+    }
+    out
+}
+
+priv fn q4_rel_err(got: [f32], want: [f32]) -> f64 fails { GpuError } {
+    if got.len() != want.len() { fail GpuError { message: "length mismatch ${got.len()} vs ${want.len()}" } }
+    let diff_sq: f64 = 0.0f64
+    let ref_sq: f64 = 0.0f64
+    for i in 0u64..got.len() {
+        let g = got[i].to_f64()
+        let w = want[i].to_f64()
+        let d = g - w
+        diff_sq += d * d
+        ref_sq += w * w
+    }
+    if ref_sq == 0.0f64 { std.f64.sqrt(diff_sq) } else { std.f64.sqrt(diff_sq / ref_sq) }
+}
+
+priv fn q4_read_f32_buf(b: Buf, count: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = [0u8 for _ in 0u64..(count * 4)]
+    b.read(0, mut raw)?
+    q4_bytes_to_f32s(raw)?
+}
+
+priv fn q4_check_embed_sheet(dir: str, n_in: u32, n_out: u32, row_bytes: u32) -> f64 needs { GpuSys, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let g = Gpu.open()?
+    let mm = Q4Mm.open(g)?
+    let w_bytes = std.sys.Fs.read("$dir/w.bin")?
+    let ref_bytes = std.sys.Fs.read("$dir/w_dequant_first_rows.f32")?
+    let want = q4_bytes_to_f32s(ref_bytes)?
+    let w_buf = g.buffer(w_bytes.len())?
+    w_buf.write(0, w_bytes)?
+    let tok_bytes: Vec<u8> = []
+    tok_bytes.push_u32_le(0u32)
+    tok_bytes.push_u32_le(1u32)
+    let tok_buf = g.buffer(8)?
+    tok_buf.write(0, tok_bytes)?
+    let out_buf = g.buffer(n_in.to_u64() * 2 * 4)?
+    let tref = TensorRef { off: 0, ggml_type: 20, n_in: n_in, n_out: n_out, row_bytes: row_bytes }
+    let e = g.begin()?
+    mm.enc_embed_iq4_nl(e, w_buf, tref, At { buf: tok_buf, off: 0 }, At { buf: out_buf, off: 0 }, 2)?
+    e.barrier()?
+    e.submit()?
+    let _span = e.wait()?
+    let got = q4_read_f32_buf(out_buf, n_in.to_u64() * 2)?
+    q4_rel_err(got, want)?
+}
+
+test "q4 embed iq4_nl matches reference sheets" {
+    provide { GpuSys, std.sys.SystemFs } {
+        let e1 = q4_check_embed_sheet("tests/qwen4/vec/mm_IQ4_NL_512x64", 512, 64, 288)?
+        assert e1 <= 1.0e-6f64
+        let e2 = q4_check_embed_sheet("tests/qwen4/vec/mm_IQ4_NL_2048x260", 2048, 260, 1152)?
+        assert e2 <= 1.0e-6f64
+    }
+}
+
+test "q4 embed iq4_nl bounds and validation safety" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let mm = Q4Mm.open(g)?
+        let w_buf = g.buffer(18)?
+        let tok_buf = g.buffer(8)?
+        let tok_bytes: Vec<u8> = []
+        tok_bytes.push_u32_le(999u32)
+        tok_bytes.push_u32_le(0u32)
+        tok_buf.write(0, tok_bytes)?
+        let out_buf = g.buffer(32 * 2 * 4)?
+        let tref = TensorRef { off: 0, ggml_type: 20, n_in: 32, n_out: 1, row_bytes: 18 }
+        let e = g.begin()?
+        mm.enc_embed_iq4_nl(e, w_buf, tref, At { buf: tok_buf, off: 0 }, At { buf: out_buf, off: 0 }, 2)?
+        e.barrier()?
+        e.submit()?
+        let _s = e.wait()?
+        let got = q4_read_f32_buf(out_buf, 64)?
+        for i in 0u64..32u64 { assert got[i] == 0.0f32 }
+        // Bad row_bytes rejected cleanly
+        let bad = TensorRef { off: 0, ggml_type: 20, n_in: 32, n_out: 1, row_bytes: 16 }
+        let e2 = g.begin()?
+        let rejected = try {
+            mm.enc_embed_iq4_nl(e2, w_buf, bad, At { buf: tok_buf, off: 0 }, At { buf: out_buf, off: 0 }, 1)?
+            false
+        } catch { GpuError { .. } => true }
+        assert rejected
+    }
+}
+
+priv fn q4_check_mm_r1_sheet(dir: str, ggml_type: u32, n_in: u32, n_out: u32, rows: u32, row_bytes: u32) -> f64 needs { GpuSys, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let g = Gpu.open()?
+    let mm = Q4Mm.open(g)?
+    let w_bytes = std.sys.Fs.read("$dir/w.bin")?
+    let x_bytes = std.sys.Fs.read("$dir/x.f32")?
+    let y_ref = q4_bytes_to_f32s(std.sys.Fs.read("$dir/y.f32")?)?
+    let w_buf = g.buffer(w_bytes.len())?
+    w_buf.write(0, w_bytes)?
+    let x_buf = g.buffer(x_bytes.len())?
+    x_buf.write(0, x_bytes)?
+    let y_buf = g.buffer(rows.to_u64() * n_out.to_u64() * 4)?
+    let tref = TensorRef { off: 0, ggml_type: ggml_type, n_in: n_in, n_out: n_out, row_bytes: row_bytes }
+    let e = g.begin()?
+    for r in 0u32..rows {
+        let x_off = r.to_u64() * n_in.to_u64() * 4
+        let y_off = r.to_u64() * n_out.to_u64() * 4
+        mm.enc(e, w_buf, tref, At { buf: x_buf, off: x_off }, At { buf: y_buf, off: y_off }, 1)?
+    }
+    e.barrier()?
+    e.submit()?
+    let _span = e.wait()?
+    let got = q4_read_f32_buf(y_buf, rows.to_u64() * n_out.to_u64())?
+    q4_rel_err(got, y_ref)?
+}
+
+test "q4 mm r1 non-iq sheets" {
+    provide { GpuSys, std.sys.SystemFs } {
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_Q8_0_512x64",     8,  512,  64, 5,  544)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_Q8_0_2048x260",   8, 2048, 260, 5, 2176)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_Q4_K_512x64",    12,  512,  64, 5,  288)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_Q4_K_2048x260",  12, 2048, 260, 5, 1152)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_Q5_K_512x64",    13,  512,  64, 5,  352)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_Q5_K_2048x260",  13, 2048, 260, 5, 1408)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_IQ4_NL_512x64",  20,  512,  64, 5,  288)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_IQ4_NL_2048x260",20, 2048, 260, 5, 1152)? <= 2.0e-4f64
+    }
+}
+
+test "q4 mm r1 iq2_xxs and iq2_xs sheets" {
+    provide { GpuSys, std.sys.SystemFs } {
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_IQ2_XXS_512x64",   16,  512,  64, 5, 132)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_IQ2_XXS_2048x260", 16, 2048, 260, 5, 528)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_IQ2_XS_512x64",    17,  512,  64, 5, 148)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_IQ2_XS_2048x260",  17, 2048, 260, 5, 592)? <= 2.0e-4f64
+    }
+}
+
+test "q4 mm r1 iq2_s iq1_s iq1_m sheets" {
+    provide { GpuSys, std.sys.SystemFs } {
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_IQ2_S_512x64",    22,  512,  64, 5, 164)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_IQ2_S_2048x260",  22, 2048, 260, 5, 656)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_IQ1_S_512x64",    19,  512,  64, 5, 100)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_IQ1_S_2048x260",  19, 2048, 260, 5, 400)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_IQ1_M_512x64",    29,  512,  64, 5, 112)? <= 2.0e-4f64
+        assert q4_check_mm_r1_sheet("tests/qwen4/vec/mm_IQ1_M_2048x260",  29, 2048, 260, 5, 448)? <= 2.0e-4f64
+    }
+}
+
+priv fn q4_check_mm_pre_sheet(dir: str, ggml_type: u32, n_in: u32, n_out: u32, rows: u32, row_bytes: u32) -> f64 needs { GpuSys, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let g = Gpu.open()?
+    let mm = Q4Mm.open(g)?
+    let w_bytes = std.sys.Fs.read("$dir/w.bin")?
+    let x_bytes = std.sys.Fs.read("$dir/x.f32")?
+    let y_ref = q4_bytes_to_f32s(std.sys.Fs.read("$dir/y.f32")?)?
+    let w_buf = g.buffer(w_bytes.len())?
+    w_buf.write(0, w_bytes)?
+    let x_buf = g.buffer(x_bytes.len())?
+    x_buf.write(0, x_bytes)?
+    let y_buf = g.buffer(rows.to_u64() * n_out.to_u64() * 4)?
+    let tref = TensorRef { off: 0, ggml_type: ggml_type, n_in: n_in, n_out: n_out, row_bytes: row_bytes }
+    let e = g.begin()?
+    mm.enc(e, w_buf, tref, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, rows)?
+    e.barrier()?
+    e.submit()?
+    let _span = e.wait()?
+    let got = q4_read_f32_buf(y_buf, rows.to_u64() * n_out.to_u64())?
+    q4_rel_err(got, y_ref)?
+}
+
+test "q4 mm pre all 18 sheets" {
+    provide { GpuSys, std.sys.SystemFs } {
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_Q8_0_512x64",     8,  512,  64, 5,  544)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_Q8_0_2048x260",   8, 2048, 260, 5, 2176)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_Q4_K_512x64",    12,  512,  64, 5,  288)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_Q4_K_2048x260",  12, 2048, 260, 5, 1152)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_Q5_K_512x64",    13,  512,  64, 5,  352)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_Q5_K_2048x260",  13, 2048, 260, 5, 1408)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_IQ4_NL_512x64",  20,  512,  64, 5,  288)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_IQ4_NL_2048x260",20, 2048, 260, 5, 1152)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_IQ2_XXS_512x64", 16,  512,  64, 5,  132)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_IQ2_XXS_2048x260",16,2048, 260, 5,  528)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_IQ2_XS_512x64",  17,  512,  64, 5,  148)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_IQ2_XS_2048x260",17, 2048, 260, 5,  592)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_IQ2_S_512x64",   22,  512,  64, 5,  164)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_IQ2_S_2048x260", 22, 2048, 260, 5,  656)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_IQ1_S_512x64",   19,  512,  64, 5,  100)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_IQ1_S_2048x260", 19, 2048, 260, 5,  400)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_IQ1_M_512x64",   29,  512,  64, 5,  112)? <= 2.0e-4f64
+        assert q4_check_mm_pre_sheet("tests/qwen4/vec/mm_IQ1_M_2048x260", 29, 2048, 260, 5,  448)? <= 2.0e-4f64
+    }
+}
+
+test "q4 mm f32 and bf16 both forms and edge shapes" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let mm = Q4Mm.open(g)?
+        // Test n_in=256, n_out=68 (multiple of 4, > 64), rows=65 (> 64 tile boundary!)
+        let n_in: u32 = 256
+        let n_out: u32 = 68
+        let rows: u32 = 65
+        let x_f32: Vec<f32> = []
+        let x_bytes: Vec<u8> = []
+        for r in 0u32..rows {
+            for k in 0u32..n_in {
+                let v = (((r * 31 + k * 17) % 97).to_i32() - 48).to_f32() * 0.03f32
+                x_f32.push(v)
+                x_bytes.push_u32_le(v.to_bits())
+            }
+        }
+        let w_f32: Vec<f32> = []
+        let wf_bytes: Vec<u8> = []
+        let wb_bytes: Vec<u8> = []
+        let w_bf16_f32: Vec<f32> = []
+        for o in 0u32..n_out {
+            for k in 0u32..n_in {
+                let v = (((o * 53 + k * 23) % 89).to_i32() - 44).to_f32() * 0.025f32
+                let bits = v.to_bits()
+                w_f32.push(v)
+                wf_bytes.push_u32_le(bits)
+                let hi = (bits >> 16).to_u16()
+                wb_bytes.push((hi & 255u16).to_u8())
+                wb_bytes.push((hi >> 8).to_u8())
+                w_bf16_f32.push(f32.from_bits(hi.to_u32() << 16))
+            }
+        }
+        let ref_f32: Vec<f32> = []
+        let ref_bf16: Vec<f32> = []
+        for r in 0u32..rows {
+            for o in 0u32..n_out {
+                let sf: f64 = 0.0f64
+                let sb: f64 = 0.0f64
+                for k in 0u32..n_in {
+                    let xv = x_f32[r.to_u64() * n_in.to_u64() + k.to_u64()].to_f64()
+                    sf += xv * w_f32[o.to_u64() * n_in.to_u64() + k.to_u64()].to_f64()
+                    sb += xv * w_bf16_f32[o.to_u64() * n_in.to_u64() + k.to_u64()].to_f64()
+                }
+                ref_f32.push(sf.to_f32())
+                ref_bf16.push(sb.to_f32())
+            }
+        }
+        let x_buf = g.buffer(x_bytes.len())?
+        x_buf.write(0, x_bytes)?
+        let wf_buf = g.buffer(wf_bytes.len())?
+        wf_buf.write(0, wf_bytes)?
+        let wb_buf = g.buffer(wb_bytes.len())?
+        wb_buf.write(0, wb_bytes)?
+        let y_buf = g.buffer(rows.to_u64() * n_out.to_u64() * 4)?
+        let tf = TensorRef { off: 0, ggml_type: 0, n_in: n_in, n_out: n_out, row_bytes: n_in * 4 }
+        let tb = TensorRef { off: 0, ggml_type: 30, n_in: n_in, n_out: n_out, row_bytes: n_in * 2 }
+        // Multi-row F32 (65 rows)
+        let e1 = g.begin()?
+        mm.enc(e1, wf_buf, tf, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, rows)?
+        e1.barrier()?
+        e1.submit()?
+        let _s1 = e1.wait()?
+        assert q4_rel_err(q4_read_f32_buf(y_buf, rows.to_u64() * n_out.to_u64())?, ref_f32)? <= 1.0e-5f64
+        // Single-row F32 (row 0)
+        let e2 = g.begin()?
+        mm.enc(e2, wf_buf, tf, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, 1)?
+        e2.barrier()?
+        e2.submit()?
+        let _s2 = e2.wait()?
+        assert q4_rel_err(q4_read_f32_buf(y_buf, n_out.to_u64())?, ref_f32[0..n_out.to_u64()])? <= 1.0e-5f64
+        // Multi-row BF16 (65 rows)
+        let e3 = g.begin()?
+        mm.enc(e3, wb_buf, tb, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, rows)?
+        e3.barrier()?
+        e3.submit()?
+        let _s3 = e3.wait()?
+        assert q4_rel_err(q4_read_f32_buf(y_buf, rows.to_u64() * n_out.to_u64())?, ref_bf16)? <= 1.0e-5f64
+        // Single-row BF16 (row 0)
+        let e4 = g.begin()?
+        mm.enc(e4, wb_buf, tb, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, 1)?
+        e4.barrier()?
+        e4.submit()?
+        let _s4 = e4.wait()?
+        assert q4_rel_err(q4_read_f32_buf(y_buf, n_out.to_u64())?, ref_bf16[0..n_out.to_u64()])? <= 1.0e-5f64
+    }
+}
+
+priv fn q4_bytes_to_u32s(bytes: [u8]) -> Vec<u32> fails { GpuError } {
+    if bytes.len() % 4 != 0 { fail GpuError { message: "u32 file length not multiple of 4" } }
+    let n = bytes.len() / 4
+    let out: Vec<u32> = []
+    for i in 0u64..n { out.push(std.bytes.load_u32_le(bytes, i * 4)) }
+    out
+}
+
+priv fn q4_read_u32_buf(b: Buf, count: u64) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = [0u8 for _ in 0u64..(count * 4)]
+    b.read(0, mut raw)?
+    q4_bytes_to_u32s(raw)?
+}
+
+priv fn q4_sets_equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let found = false
+        for j in 0u64..b.len() {
+            if a[i] == b[j] { found = true }
+        }
+        if !found { return false }
+    }
+    for i in 0u64..b.len() {
+        let found = false
+        for j in 0u64..a.len() {
+            if b[i] == a[j] { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn q4_align256(n: u64) -> u64 { ((n + 255u64) / 256u64) * 256u64 }
+
+priv fn q4_check_moe_sheet(dir: str, gu_type: u32, down_type: u32, gu_rb: u32, down_rb: u32) -> (f64, f64) needs { GpuSys, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let g = Gpu.open()?
+    let mm = Q4Mm.open(g)?
+    let moe = Q4Moe.open(g, mm)?
+    let n_embd: u32 = 512
+    let n_ff: u32 = 256
+    let n_exp: u32 = 32
+    let n_used: u32 = 8
+    let rows: u32 = 6
+
+    let r_bytes = std.sys.Fs.read("$dir/router.f32")?
+    let g_bytes = std.sys.Fs.read("$dir/gate.bin")?
+    let u_bytes = std.sys.Fs.read("$dir/up.bin")?
+    let d_bytes = std.sys.Fs.read("$dir/down.bin")?
+    let x_bytes = std.sys.Fs.read("$dir/x.f32")?
+    let ref_logits = q4_bytes_to_f32s(std.sys.Fs.read("$dir/router_logits.f32")?)?
+    let ref_ids = q4_bytes_to_u32s(std.sys.Fs.read("$dir/ids.u32")?)?
+    let ref_weights = q4_bytes_to_f32s(std.sys.Fs.read("$dir/weights.f32")?)?
+    let ref_y = q4_bytes_to_f32s(std.sys.Fs.read("$dir/y.f32")?)?
+
+    let off_r: u64 = 0
+    let off_g: u64 = q4_align256(r_bytes.len())
+    let off_u: u64 = off_g + q4_align256(g_bytes.len())
+    let off_d: u64 = off_u + q4_align256(u_bytes.len())
+    let total_w: u64 = off_d + q4_align256(d_bytes.len())
+    let w_buf = g.buffer(total_w)?
+    w_buf.write(off_r, r_bytes)?
+    w_buf.write(off_g, g_bytes)?
+    w_buf.write(off_u, u_bytes)?
+    w_buf.write(off_d, d_bytes)?
+
+    let mw = Q4MoeWeights {
+        router: TensorRef { off: off_r, ggml_type: 0, n_in: n_embd, n_out: n_exp, row_bytes: n_embd * 4 },
+        gate: TensorRef { off: off_g, ggml_type: gu_type, n_in: n_embd, n_out: n_ff, row_bytes: gu_rb },
+        up: TensorRef { off: off_u, ggml_type: gu_type, n_in: n_embd, n_out: n_ff, row_bytes: gu_rb },
+        down: TensorRef { off: off_d, ggml_type: down_type, n_in: n_ff, n_out: n_embd, row_bytes: down_rb },
+        n_experts: n_exp,
+        n_used: n_used,
+    }
+    let sc = Q4MoeScratch.open(g, rows, n_exp, n_used, n_embd, n_ff, 0)?
+    let x_buf = g.buffer(x_bytes.len())?
+    x_buf.write(0, x_bytes)?
+    let y_buf = g.buffer(rows.to_u64() * n_embd.to_u64() * 4)?
+
+    // Multi-row grouped prompt (6 rows at once)
+    let e = g.begin()?
+    moe.enc_routed(e, w_buf, mw, sc, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, rows)?
+    e.barrier()?
+    e.submit()?
+    let _s = e.wait()?
+    let got_logits = q4_read_f32_buf(sc.logits, rows.to_u64() * n_exp.to_u64())?
+    assert q4_rel_err(got_logits, ref_logits)? <= 2.0e-4f64
+    let got_ids = q4_read_u32_buf(sc.ids, rows.to_u64() * n_used.to_u64())?
+    let got_w = q4_read_f32_buf(sc.weights, rows.to_u64() * n_used.to_u64())?
+    let matched_w: Vec<f32> = []
+    for r in 0u64..rows.to_u64() {
+        let lo = r * n_used.to_u64()
+        let hi = lo + n_used.to_u64()
+        assert q4_sets_equal(got_ids[lo..hi], ref_ids[lo..hi])
+        // Match each ref expert weight to the corresponding chosen expert
+        for k in 0u64..n_used.to_u64() {
+            let want_id = ref_ids[lo + k]
+            let found_w: f32 = 0.0f32
+            for j in 0u64..n_used.to_u64() {
+                if got_ids[lo + j] == want_id { found_w = got_w[lo + j] }
+            }
+            matched_w.push(found_w)
+        }
+    }
+    assert q4_rel_err(matched_w, ref_weights)? <= 2.0e-4f64
+    let got_y_grp = q4_read_f32_buf(y_buf, rows.to_u64() * n_embd.to_u64())?
+    let err_grp = q4_rel_err(got_y_grp, ref_y)?
+
+    // Single-row decode (rows == 1 for each row, checking indirect dispatch + ids)
+    let y_r1_buf = g.buffer(rows.to_u64() * n_embd.to_u64() * 4)?
+    for r in 0u32..rows {
+        let er = g.begin()?
+        let x_off = r.to_u64() * n_embd.to_u64() * 4
+        let y_off = r.to_u64() * n_embd.to_u64() * 4
+        moe.enc_routed(er, w_buf, mw, sc, At { buf: x_buf, off: x_off }, At { buf: y_r1_buf, off: y_off }, 1)?
+        er.barrier()?
+        er.submit()?
+        let _sr = er.wait()?
+        let r_ids = q4_read_u32_buf(sc.ids, n_used.to_u64())?
+        let lo = r.to_u64() * n_used.to_u64()
+        assert q4_sets_equal(r_ids, ref_ids[lo..(lo + n_used.to_u64())])
+    }
+    let got_y_r1 = q4_read_f32_buf(y_r1_buf, rows.to_u64() * n_embd.to_u64())?
+    let err_r1 = q4_rel_err(got_y_r1, ref_y)?
+    sc.release()
+    (err_r1, err_grp)
+}
+
+test "q4 moe all 3 sheets r1 and grouped" {
+    provide { GpuSys, std.sys.SystemFs } {
+        let (r1a, ga) = q4_check_moe_sheet("tests/qwen4/vec/moe_iq1s_iq2xxs",  19, 16, 100, 66)?
+        assert r1a <= 2.0e-4f64 && ga <= 2.0e-4f64
+        let (r1b, gb) = q4_check_moe_sheet("tests/qwen4/vec/moe_iq1m_iq2s",    29, 22, 112, 82)?
+        assert r1b <= 2.0e-4f64 && gb <= 2.0e-4f64
+        let (r1c, gc) = q4_check_moe_sheet("tests/qwen4/vec/moe_iq2xxs_iq2xs", 16, 17, 132, 74)?
+        assert r1c <= 2.0e-4f64 && gc <= 2.0e-4f64
+    }
+}
+
+priv fn q4_exp_f64(x: f64) -> f64 { std.f64.exp(x) }
+
+test "q4 moe shared expert and sigmoid gate both forms" {
+    provide { GpuSys, std.sys.SystemFs } {
+        let g = Gpu.open()?
+        let mm = Q4Mm.open(g)?
+        let moe = Q4Moe.open(g, mm)?
+        let dir = "tests/qwen4/vec/moe_iq1s_iq2xxs"
+        let n_embd: u32 = 512
+        let n_ff: u32 = 256
+        let n_ff_sh: u32 = 256
+        let n_exp: u32 = 32
+        let n_used: u32 = 8
+        let rows: u32 = 6
+
+        let r_bytes = std.sys.Fs.read("$dir/router.f32")?
+        let g_bytes = std.sys.Fs.read("$dir/gate.bin")?
+        let u_bytes = std.sys.Fs.read("$dir/up.bin")?
+        let d_bytes = std.sys.Fs.read("$dir/down.bin")?
+        let x_bytes = std.sys.Fs.read("$dir/x.f32")?
+        let x_f32 = q4_bytes_to_f32s(x_bytes)?
+        let ref_routed = q4_bytes_to_f32s(std.sys.Fs.read("$dir/y.f32")?)?
+
+        // Build F32 shared expert weights + F32 sigmoid gate_inp and compute float64 reference
+        let sh_g_f32: Vec<f32> = []
+        let sh_u_f32: Vec<f32> = []
+        let sh_d_f32: Vec<f32> = []
+        let sh_gi_f32: Vec<f32> = []
+        let sh_g_b: Vec<u8> = []
+        let sh_u_b: Vec<u8> = []
+        let sh_d_b: Vec<u8> = []
+        let sh_gi_b: Vec<u8> = []
+        for o in 0u32..n_ff_sh {
+            for k in 0u32..n_embd {
+                let vg = (((o * 19 + k * 7) % 61).to_i32() - 30).to_f32() * 0.01f32
+                let vu = (((o * 29 + k * 11) % 67).to_i32() - 33).to_f32() * 0.01f32
+                sh_g_f32.push(vg); sh_g_b.push_u32_le(vg.to_bits())
+                sh_u_f32.push(vu); sh_u_b.push_u32_le(vu.to_bits())
+            }
+        }
+        for o in 0u32..n_embd {
+            for k in 0u32..n_ff_sh {
+                let vd = (((o * 13 + k * 23) % 59).to_i32() - 29).to_f32() * 0.01f32
+                sh_d_f32.push(vd); sh_d_b.push_u32_le(vd.to_bits())
+            }
+        }
+        for k in 0u32..n_embd {
+            let vi = (((k * 37 + 5) % 53).to_i32() - 26).to_f32() * 0.02f32
+            sh_gi_f32.push(vi); sh_gi_b.push_u32_le(vi.to_bits())
+        }
+
+        // Float64 reference for routed + sigmoid(x @ gi) * (sh_d @ (silu(sh_g @ x) * (sh_u @ x)))
+        let ref_total: Vec<f32> = []
+        for r in 0u32..rows {
+            let dot_gi: f64 = 0.0f64
+            for k in 0u32..n_embd {
+                dot_gi += x_f32[r.to_u64() * n_embd.to_u64() + k.to_u64()].to_f64() * sh_gi_f32[k.to_u64()].to_f64()
+            }
+            let sig = 1.0f64 / (1.0f64 + q4_exp_f64(-dot_gi))
+            let mid: Vec<f64> = []
+            for o in 0u32..n_ff_sh {
+                let sg: f64 = 0.0f64
+                let su: f64 = 0.0f64
+                for k in 0u32..n_embd {
+                    let xv = x_f32[r.to_u64() * n_embd.to_u64() + k.to_u64()].to_f64()
+                    let idx = o.to_u64() * n_embd.to_u64() + k.to_u64()
+                    sg += xv * sh_g_f32[idx].to_f64()
+                    su += xv * sh_u_f32[idx].to_f64()
+                }
+                mid.push((sg / (1.0f64 + q4_exp_f64(-sg))) * su)
+            }
+            for o in 0u32..n_embd {
+                let sd: f64 = 0.0f64
+                for k in 0u32..n_ff_sh {
+                    sd += mid[k.to_u64()] * sh_d_f32[o.to_u64() * n_ff_sh.to_u64() + k.to_u64()].to_f64()
+                }
+                let base = ref_routed[r.to_u64() * n_embd.to_u64() + o.to_u64()].to_f64()
+                ref_total.push((base + sig * sd).to_f32())
+            }
+        }
+
+        let off_r: u64 = 0
+        let off_g: u64 = q4_align256(r_bytes.len())
+        let off_u: u64 = off_g + q4_align256(g_bytes.len())
+        let off_d: u64 = off_u + q4_align256(u_bytes.len())
+        let off_sg: u64 = off_d + q4_align256(d_bytes.len())
+        let off_su: u64 = off_sg + q4_align256(sh_g_b.len())
+        let off_sd: u64 = off_su + q4_align256(sh_u_b.len())
+        let off_sgi: u64 = off_sd + q4_align256(sh_d_b.len())
+        let total_w: u64 = off_sgi + q4_align256(sh_gi_b.len())
+        let w_buf = g.buffer(total_w)?
+        w_buf.write(off_r, r_bytes)?; w_buf.write(off_g, g_bytes)?; w_buf.write(off_u, u_bytes)?; w_buf.write(off_d, d_bytes)?
+        w_buf.write(off_sg, sh_g_b)?; w_buf.write(off_su, sh_u_b)?; w_buf.write(off_sd, sh_d_b)?; w_buf.write(off_sgi, sh_gi_b)?
+
+        let mw = Q4MoeWeights {
+            router: TensorRef { off: off_r, ggml_type: 0, n_in: n_embd, n_out: n_exp, row_bytes: n_embd * 4 },
+            gate: TensorRef { off: off_g, ggml_type: 19, n_in: n_embd, n_out: n_ff, row_bytes: 100 },
+            up: TensorRef { off: off_u, ggml_type: 19, n_in: n_embd, n_out: n_ff, row_bytes: 100 },
+            down: TensorRef { off: off_d, ggml_type: 16, n_in: n_ff, n_out: n_embd, row_bytes: 66 },
+            n_experts: n_exp,
+            n_used: n_used,
+        }
+        let sh = Q4MoeShared {
+            gate: TensorRef { off: off_sg, ggml_type: 0, n_in: n_embd, n_out: n_ff_sh, row_bytes: n_embd * 4 },
+            up: TensorRef { off: off_su, ggml_type: 0, n_in: n_embd, n_out: n_ff_sh, row_bytes: n_embd * 4 },
+            down: TensorRef { off: off_sd, ggml_type: 0, n_in: n_ff_sh, n_out: n_embd, row_bytes: n_ff_sh * 4 },
+            gate_inp: TensorRef { off: off_sgi, ggml_type: 0, n_in: n_embd, n_out: 1, row_bytes: n_embd * 4 },
+        }
+        let sc = Q4MoeScratch.open(g, rows, n_exp, n_used, n_embd, n_ff, n_ff_sh)?
+        let x_buf = g.buffer(x_bytes.len())?
+        x_buf.write(0, x_bytes)?
+        let y_buf = g.buffer(rows.to_u64() * n_embd.to_u64() * 4)?
+
+        // Multi-row full MoE (routed + shared)
+        let e = g.begin()?
+        moe.enc(e, w_buf, mw, sh, sc, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, rows)?
+        e.barrier()?
+        e.submit()?
+        let _s = e.wait()?
+        assert q4_rel_err(q4_read_f32_buf(y_buf, rows.to_u64() * n_embd.to_u64())?, ref_total)? <= 2.0e-4f64
+
+        // Single-row full MoE (row 0)
+        let e1 = g.begin()?
+        moe.enc(e1, w_buf, mw, sh, sc, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, 1)?
+        e1.barrier()?
+        e1.submit()?
+        let _s1 = e1.wait()?
+        assert q4_rel_err(q4_read_f32_buf(y_buf, n_embd.to_u64())?, ref_total[0..n_embd.to_u64()])? <= 2.0e-4f64
+        sc.release()
+    }
+}
+
+test "q4 moe 256 experts qwen4 scale and validation" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let mm = Q4Mm.open(g)?
+        let moe = Q4Moe.open(g, mm)?
+        let n_embd: u32 = 2048
+        let n_ff: u32 = 512
+        let n_exp: u32 = 256
+        let n_used: u32 = 8
+        let rows: u32 = 16
+        // IQ2_XXS for gate/up (row_bytes=528) and down (row_bytes=132)
+        let r_len = n_exp.to_u64() * n_embd.to_u64() * 4u64
+        let g_len = n_exp.to_u64() * n_ff.to_u64() * 528u64
+        let d_len = n_exp.to_u64() * n_embd.to_u64() * 132u64
+        let off_r: u64 = 0
+        let off_g: u64 = q4_align256(r_len)
+        let off_u: u64 = off_g // reuse same IQ2_XXS data for up to keep allocation compact
+        let off_d: u64 = off_g + q4_align256(g_len)
+        let w_buf = g.buffer(off_d + q4_align256(d_len))?
+
+        // Write deterministic non-zero router weights and sample IQ2_XXS blocks
+        let r_bytes: Vec<u8> = []
+        for i in 0u64..(n_exp.to_u64() * n_embd.to_u64()) {
+            let v = (((i * 17 + 3) % 41).to_i32() - 20).to_f32() * 0.01f32
+            r_bytes.push_u32_le(v.to_bits())
+        }
+        w_buf.write(off_r, r_bytes)?
+        // Fill a few bytes of gate/down with valid non-zero f16 scale (0x3800 = 0.5) and grid indices
+        let blk_g: Vec<u8> = [0u8 for _ in 0u64..528u64]
+        for b in 0u64..8u64 {
+            blk_g[b * 66] = 0x00u8
+            blk_g[b * 66 + 1] = 0x38u8
+            blk_g[b * 66 + 2] = 7u8
+            blk_g[b * 66 + 6] = 0x13u8
+        }
+        for e_i in 0u64..16u64 {
+            w_buf.write(off_g + e_i * 512u64 * 528u64, blk_g)?
+        }
+
+        let x_bytes: Vec<u8> = []
+        for i in 0u64..(rows.to_u64() * n_embd.to_u64()) {
+            let v = (((i * 29 + 11) % 37).to_i32() - 18).to_f32() * 0.05f32
+            x_bytes.push_u32_le(v.to_bits())
+        }
+        let x_buf = g.buffer(x_bytes.len())?
+        x_buf.write(0, x_bytes)?
+        let y_grp = g.buffer(rows.to_u64() * n_embd.to_u64() * 4u64)?
+        let y_r1 = g.buffer(rows.to_u64() * n_embd.to_u64() * 4u64)?
+        let mw = Q4MoeWeights {
+            router: TensorRef { off: off_r, ggml_type: 0, n_in: n_embd, n_out: n_exp, row_bytes: n_embd * 4 },
+            gate: TensorRef { off: off_g, ggml_type: 16, n_in: n_embd, n_out: n_ff, row_bytes: 528 },
+            up: TensorRef { off: off_u, ggml_type: 16, n_in: n_embd, n_out: n_ff, row_bytes: 528 },
+            down: TensorRef { off: off_d, ggml_type: 16, n_in: n_ff, n_out: n_embd, row_bytes: 132 },
+            n_experts: n_exp,
+            n_used: n_used,
+        }
+        let sc = Q4MoeScratch.open(g, rows, n_exp, n_used, n_embd, n_ff, 0)?
+        let e = g.begin()?
+        moe.enc_routed(e, w_buf, mw, sc, At { buf: x_buf, off: 0 }, At { buf: y_grp, off: 0 }, rows)?
+        e.barrier()?
+        e.submit()?
+        let _s = e.wait()?
+        for r in 0u32..rows {
+            let er = g.begin()?
+            let off = r.to_u64() * n_embd.to_u64() * 4u64
+            moe.enc_routed(er, w_buf, mw, sc, At { buf: x_buf, off: off }, At { buf: y_r1, off: off }, 1)?
+            er.barrier()?
+            er.submit()?
+            let _sr = er.wait()?
+        }
+        let g_out = q4_read_f32_buf(y_grp, rows.to_u64() * n_embd.to_u64())?
+        let r1_out = q4_read_f32_buf(y_r1, rows.to_u64() * n_embd.to_u64())?
+        assert q4_rel_err(g_out, r1_out)? <= 1.0e-5f64
+
+        // Validation checks on bad inputs (untrusted model files must fail cleanly, never trap)
+        let bad_type = TensorRef { off: 0, ggml_type: 99, n_in: 256, n_out: 4, row_bytes: 128 }
+        let bad_in = TensorRef { off: 0, ggml_type: 16, n_in: 128, n_out: 4, row_bytes: 33 }
+        let bad_out = TensorRef { off: 0, ggml_type: 16, n_in: 256, n_out: 6, row_bytes: 66 }
+        let bad_rb = TensorRef { off: 0, ggml_type: 16, n_in: 256, n_out: 4, row_bytes: 64 }
+        for bad in [bad_type, bad_in, bad_out, bad_rb] {
+            let eb = g.begin()?
+            let ok_rej = try {
+                mm.enc(eb, w_buf, bad, At { buf: x_buf, off: 0 }, At { buf: y_r1, off: 0 }, 1)?
+                false
+            } catch { GpuError { .. } => true }
+            assert ok_rej
+        }
+        let eb2 = g.begin()?
+        let bad_rows = try {
+            mm.enc(eb2, w_buf, mw.router, At { buf: x_buf, off: 0 }, At { buf: y_r1, off: 0 }, 513)?
+            false
+        } catch { GpuError { .. } => true }
+        assert bad_rows
+
+        sc.release()
+        w_buf.release()
+        x_buf.release()
+        y_grp.release()
+        y_r1.release()
+    }
+}
+
+test "q4 timing iq2_xxs 2048x512" {
+    provide { GpuSys, std.sys.Host } {
+        let g = Gpu.open()?
+        let mm = Q4Mm.open(g)?
+        let n_in: u32 = 2048
+        let n_out: u32 = 512
+        let row_bytes: u32 = 528
+        let mat_bytes: u64 = n_out.to_u64() * row_bytes.to_u64()
+        let n_mats: u32 = 128
+        let w_buf = g.buffer(mat_bytes * n_mats.to_u64())?
+        let pre_rows: u32 = 512
+        let x_buf = g.buffer(pre_rows.to_u64() * n_in.to_u64() * 4u64)?
+        let y_dec_buf = g.buffer(n_mats.to_u64() * n_out.to_u64() * 4u64)?
+        let y_pre_buf = g.buffer(pre_rows.to_u64() * n_out.to_u64() * 4u64)?
+
+        // Warmup GPU to steady-state boost clock
+        let ew = g.begin()?
+        for i in 0u32..32u32 {
+            let tw = TensorRef { off: i.to_u64() * mat_bytes, ggml_type: 16, n_in: n_in, n_out: n_out, row_bytes: row_bytes }
+            mm.enc(ew, w_buf, tw, At { buf: x_buf, off: 0 }, At { buf: y_pre_buf, off: 0 }, pre_rows)?
+            ew.barrier()?
+        }
+        ew.submit()?
+        let _sw = ew.wait()?
+
+        // Decode (rows == 1) across 128 distinct 2048x512 matrices (34.6 MB total, DRAM-bound), serialized & concurrent
+        let e1b = g.begin()?
+        for i in 0u32..n_mats {
+            let ti = TensorRef { off: i.to_u64() * mat_bytes, ggml_type: 16, n_in: n_in, n_out: n_out, row_bytes: row_bytes }
+            mm.enc(e1b, w_buf, ti, At { buf: x_buf, off: 0 }, At { buf: y_dec_buf, off: i.to_u64() * n_out.to_u64() * 4u64 }, 1)?
+            e1b.barrier()?
+        }
+        e1b.submit()?
+        let sp1b = e1b.wait()?
+        let dt1b_ns = sp1b.end_ns - sp1b.start_ns
+        let us_r1_ser = dt1b_ns.to_f64() / (n_mats.to_f64() * 1000.0f64)
+        let gbs_r1_ser = (mat_bytes.to_f64() * n_mats.to_f64()) / dt1b_ns.to_f64()
+
+        let e1c = g.begin()?
+        for i in 0u32..n_mats {
+            let ti = TensorRef { off: i.to_u64() * mat_bytes, ggml_type: 16, n_in: n_in, n_out: n_out, row_bytes: row_bytes }
+            mm.enc(e1c, w_buf, ti, At { buf: x_buf, off: 0 }, At { buf: y_dec_buf, off: i.to_u64() * n_out.to_u64() * 4u64 }, 1)?
+        }
+        e1c.barrier()?
+        e1c.submit()?
+        let sp1c = e1c.wait()?
+        let dt1c_ns = sp1c.end_ns - sp1c.start_ns
+        let us_r1_con = dt1c_ns.to_f64() / (n_mats.to_f64() * 1000.0f64)
+        let gbs_r1_con = (mat_bytes.to_f64() * n_mats.to_f64()) / dt1c_ns.to_f64()
+
+        // Prompt (rows == 512) across 32 distinct 2048x512 matrices
+        let pre_reps: u32 = 32
+        let ep = g.begin()?
+        for i in 0u32..pre_reps {
+            let ti = TensorRef { off: i.to_u64() * mat_bytes, ggml_type: 16, n_in: n_in, n_out: n_out, row_bytes: row_bytes }
+            mm.enc(ep, w_buf, ti, At { buf: x_buf, off: 0 }, At { buf: y_pre_buf, off: 0 }, pre_rows)?
+            ep.barrier()?
+        }
+        ep.submit()?
+        let spp = ep.wait()?
+        let dtp_ns = spp.end_ns - spp.start_ns
+        let us_pre_row = dtp_ns.to_f64() / (pre_reps.to_f64() * pre_rows.to_f64() * 1000.0f64)
+        let gbs_pre_eff = (mat_bytes.to_f64() * pre_reps.to_f64() * pre_rows.to_f64()) / dtp_ns.to_f64()
+        let gbs_pre_wt = (mat_bytes.to_f64() * pre_reps.to_f64()) / dtp_ns.to_f64()
+
+        std.sys.Stdio.eprintln("Q4 TIMING IQ2_XXS 2048x512 (270336 B weights):")
+        std.sys.Stdio.eprintln("  decode rows=1 (serialized): ${us_r1_ser} us/row, ${gbs_r1_ser} GB/s weights read")
+        std.sys.Stdio.eprintln("  decode rows=1 (concurrent): ${us_r1_con} us/row, ${gbs_r1_con} GB/s weights read")
+        std.sys.Stdio.eprintln("  prompt rows=512:            ${us_pre_row} us/row, ${gbs_pre_wt} GB/s weights read (${gbs_pre_eff} GB/s row-equiv)")
+        w_buf.release()
+        x_buf.release()
+        y_dec_buf.release()
+        y_pre_buf.release()
+    }
+}

@@ -1,0 +1,22 @@
+{
+ "ggml_type": 20,
+ "dim": 128,
+ "rows": 48,
+ "row_bytes": 72,
+ "files": {
+  "table": {
+   "file": "table.bin",
+   "shape": [
+    48,
+    72
+   ]
+  },
+  "dequant": {
+   "file": "dequant.f32",
+   "shape": [
+    48,
+    128
+   ]
+  }
+ }
+}

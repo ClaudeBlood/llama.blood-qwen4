@@ -32,3 +32,4 @@ gate0/data/
 gate0/out/
 verify-output/
 tests/fixtures/
+tests/qwen4/ref/header.bin

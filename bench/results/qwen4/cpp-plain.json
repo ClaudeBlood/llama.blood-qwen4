@@ -1,21 +1,21 @@
 {
  "story": {
   "tok_s": [
-   33.3,
+   33.0,
    34.1
   ],
   "text": " there lived a young boy named Jack. Jack was a curious and adventurous soul, always eager to explore the world beyond his village. One day, as he was wandering along the beach, he stumbled upon an old, weathered map. It was filled with strange symbols and markings, but Jack's excitement knew no bounds. He believed that this map held the key to a hidden treasure.\n\nWith the map in hand, Jack set off on a thrilling adventure. He followed the clues and navigated through dense forests, treacherous mountains, and even crossed a raging river. Along the way, he faced numerous challenges and dangers, but his"
  },
  "typescript": {
   "tok_s": [
-   33.3,
-   33.8
+   33.7,
+   33.6
   ],
   "text": "  const result: string[] = [];\n  let current = \"\";\n  let inQuotes = false;\n\n  for (let i = 0; i < line.length; i++) {\n    const char = line[i];\n\n    if (char === '\"') {\n      inQuotes = !inQuotes;\n    } else if (char === \",\" && !inQuotes) {\n      result.push(current);\n      current = \"\";\n    } else {\n      current += char;\n    }\n  }\n\n  result.push(current);\n  return result;\n}\n\n// Example usage\nconst"
  },
  "facts": {
   "tok_s": [
-   33.8,
+   33.9,
    34.1
   ],
   "text": ":\n(A) Nationalism Imperialism and Alliances (B) Nationalism Imperialism and Militarism (C) Nationalism Imperialism and Militarism (D) Nationalism Imperialism and Militarism\n\nB. Nationalism, Imperialism, and Militarism.\n\nThe three main causes of the First World War are commonly identified as nationalism, imperialism, and militarism. These factors contributed to the tensions and alliances that ultimately led to the outbreak of the war. Nationalism refers to the intense pride and loyalty to one's country, which created rivalries and conflicts. Imperialism refers to the competition for colonies and resources, which led"
@@ -23,35 +23,35 @@
  "french": {
   "tok_s": [
    33.2,
-   34.1
+   34.0
   ],
   "text": "\n- Faire fondre 20 g de beurre dans une casserole à feu moyen.\n- Ajouter 2 oignons hachés finement et laisser-les fondre à feu doux pendant 10 minutes, en remuant régulièrement.\n- Saler et poivrer à votre goût.\n- Ajouter 1 cuillère à café de farine et mélanger pendant 1 minute.\n- Verser 1 litre de bouillon de poule et porter à ébullition.\n- Laisser mijoter pendant 20 minutes, en remuant de temps en temps.\n- Verser la soupe"
  },
  "email": {
   "tok_s": [
    33.7,
-   33.6
+   33.8
   ],
   "text": " I understand how uncomfortable it must be, especially with the cold weather. I apologize for the inconvenience this has caused you.\n\nI have forwarded your request to our maintenance team, and they will be coming to your apartment as soon as possible to fix the heater. In the meantime, I recommend using a portable heater or wearing warm clothing to stay comfortable.\n\nIf you have any other questions or concerns, please don't hesitate to contact me. I am here to help you in any way I can.\n\nBest regards,\n\n[Your Name]\nProperty Manager\n[Company Name]\n[Contact Information]\nP.S. If you"
  },
  "python": {
   "tok_s": [
-   33.7,
-   34.1
+   33.3,
+   33.9
   ],
   "text": "        self.path = path\n        self.conn = sqlite3.connect(path)\n        self._init_db()\n\n    def _init_db(self):\n        with self.conn:\n            self.conn.execute(\n                \"\"\"CREATE TABLE IF NOT EXISTS notes (\n                    id INTEGER PRIMARY KEY AUTOINCREMENT,\n                    title TEXT,\n                    content TEXT,\n                    created_at TEXT\n                )\"\"\"\n            )\n\n    def add_note(self, title, content, created_at):\n        with self.conn:\n            self.conn.execute(\n                \"INSERT INTO notes (title, content, created_at) VALUES (?, ?, ?)\","
  },
  "german": {
   "tok_s": [
-   33.4,
-   34.1
+   33.6,
+   33.6
   ],
   "text": " der Zeitraum, über den die Daten gemessen werden.\nWetter ist das, was Sie jeden Tag sehen, wenn Sie nach draußen schauen.\nKlima ist das, was Sie in einem bestimmten Ort im Laufe der Zeit erwarten.\nKlima ist das, was Sie in einem bestimmten Ort im Laufe der Zeit erwarten.\nKlima ist das, was Sie in einem bestimmten Ort im Laufe der Zeit erwarten.\nKlima ist das, was Sie in einem bestimmten Ort im Laufe der Zeit erwarten.\nKlima ist das, was Sie in einem bestimmten Ort im Laufe der Zeit erwarten.\nKlima ist das, was Sie in"
  },
  "list": {
   "tok_s": [
-   33.8,
-   34.0
+   33.6,
+   33.8
   ],
   "text": " The octopus's brain is the largest among all invertebrates, with a complex structure that includes a central brain and nine smaller brains, one in each arm.\n2. Octopuses possess a rudimentary heart, which is located beneath their heads and pumps blood through their bodies.\n3. The octopus's eyes are remarkably similar to those of humans, capable of detecting movement and adjusting focus.\n4. The octopus's skin is covered with millions of tiny, pigment-containing cells called chromatophores, enabling it to change color and blend into its surroundings.\n5. Octopuses have a unique reproductive strategy,"
  }

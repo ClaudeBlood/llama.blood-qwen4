@@ -12,14 +12,14 @@ Tokens per second while writing. MacBook Pro with a plain M4 and 16 GB, macOS 15
 
 | Text | this engine | llama.cpp | this engine, no drafting | llama.cpp, no drafting |
 |---|---:|---:|---:|---:|
-| Story | **43.6** | 29.0 | 37.5 | 33.7 |
+| Story | **43.6** | 29.0 | 37.5 | 33.6 |
 | Facts | **49.0** | 37.8 | 37.5 | 34.0 |
-| French | **39.0** | 32.6 | 38.2 | 33.7 |
-| Email | **47.6** | 34.8 | 37.4 | 33.7 |
-| German | **43.2** | 29.5 | 38.0 | 33.8 |
-| List | **45.4** | 29.4 | 37.5 | 33.9 |
-| Python | **63.0** | 51.0 | 38.0 | 33.9 |
-| TypeScript | **69.3** | 59.2 | 36.9 | 33.5 |
+| French | **39.0** | 32.6 | 38.2 | 33.6 |
+| Email | **47.6** | 34.8 | 37.4 | 33.8 |
+| German | **43.2** | 29.5 | 38.0 | 33.6 |
+| List | **45.4** | 29.4 | 37.5 | 33.7 |
+| Python | **63.0** | 51.0 | 38.0 | 33.6 |
+| TypeScript | **69.3** | 59.2 | 36.9 | 33.7 |
 
 - macOS was analysing photos in the background during these runs, and single runs of the same text can differ by several tok/s from one session to the next.
 - "Drafting" means guessing up to 4 tokens ahead and checking them in one pass. Both engines do it by default. It pays off on predictable text and can cost a little on the rest.

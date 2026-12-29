@@ -1,0 +1,424 @@
+/// Pure-CPU n-gram copy-ahead proposer and adaptive cost controller for Inkling 2 Mini.
+/// Maintains a 32k+ token history with an O(1) intrusive hash index (updated incrementally on push
+/// and truncate/pop) and gates speculative guesses using measured pass times so non-repeating
+/// text loses at most 1% while repeating text accelerates up to ~1.5-2.0x.
+namespace bcpp
+
+/// Default n-gram match length (`m = 6` tokens) and guess length bounds (`2..=7` guesses -> `3..=8` rows).
+pub const INK_COPY_DEFAULT_M: u32 = 6u32
+pub const INK_COPY_MIN_GUESSES: u32 = 2u32
+pub const INK_COPY_MAX_GUESSES: u32 = 7u32
+
+priv const INK_COPY_BUCKETS: u64 = 65536u64
+priv const INK_COPY_BUCKET_MASK: u64 = 65535u64
+priv const INK_COPY_NONE: u32 = 0xFFFF_FFFFu32
+priv const INK_COPY_MAX_PROBE: u32 = 64u32
+
+/// Measured M4 baseline pass time for `r = 1` (ms) and prior ratios for `r = 1..=8`:
+/// 1: 30.4 | 2: 56.0 | 3: 67.6 | 4: 76.6 | 5: 86.6 | 6: 97.7 | 7: 106.0 | 8: 111.4 ms.
+priv const INK_COPY_DEFAULT_BASE_MS: f32 = 30.4f32
+priv const INK_COPY_PRIOR_RATIO: [f32; 8] = [
+    1.0000f32, 1.8421f32, 2.2237f32, 2.5197f32,
+    2.8487f32, 3.2138f32, 3.4868f32, 3.6645f32,
+]
+priv const INK_COPY_PRIOR_UNDO_RATIO: f32 = 0.005f32
+
+priv const INK_COPY_INIT_COOLDOWN: u32 = 32u32
+priv const INK_COPY_MAX_COOLDOWN: u32 = 256u32
+
+@overflow(wrap)
+priv fn ink_copy_hash_ngram(tokens: [u32], start: u64, m: u64) -> u64 {
+    let h: u64 = 0x9E37_79B9_7F4A_7C15u64
+    for i in 0u64..m {
+        let x = tokens[start + i].to_u64() + 0x9E37_79B9_7F4A_7C15u64
+        h = (h ^ x) * 0xBF58_476D_1CE4_E5B9u64
+        h = h ^ (h >> 31)
+    }
+    h = h * 0x94D0_49BB_1331_11EBu64
+    h ^ (h >> 32)
+}
+
+/// Token history with an O(1) intrusive hash index over every `m`-gram, supporting both
+/// incremental `push` and exact LIFO `pop` / `truncate`.
+pub struct InkCopyIndex {
+    pub m: u32
+    pub tokens: Vec<u32>
+    priv heads: Vec<u32>
+    priv prev: Vec<u32>
+}
+
+pub fn InkCopyIndex.new(m: u32) -> InkCopyIndex {
+    let eff_m = if m == 0u32 { INK_COPY_DEFAULT_M } else { m }
+    InkCopyIndex {
+        m: eff_m,
+        tokens: [],
+        heads: Vec.filled(INK_COPY_BUCKETS, INK_COPY_NONE),
+        prev: [],
+    }
+}
+
+pub fn InkCopyIndex.len(idx: InkCopyIndex) -> u64 {
+    idx.tokens.len()
+}
+
+/// Appends one token and indexes the newly completed `m`-gram in O(1).
+pub fn InkCopyIndex.push(mut idx: InkCopyIndex, tok: u32) {
+    idx.tokens.push(tok)
+    let n = idx.tokens.len()
+    let m64 = idx.m.to_u64()
+    if n >= m64 {
+        let pos = n - m64
+        let b = ink_copy_hash_ngram(idx.tokens, pos, m64) & INK_COPY_BUCKET_MASK
+        let old = idx.heads[b]
+        idx.prev.push(old)
+        idx.heads[b] = pos.to_u32()
+    }
+}
+
+/// Appends a slice of tokens in O(toks.len()).
+pub fn InkCopyIndex.push_slice(mut idx: InkCopyIndex, toks: [u32]) {
+    for t in toks { idx.push(t) }
+}
+
+/// Removes the last token and unlinks its `m`-gram from the hash index in O(1).
+pub fn InkCopyIndex.pop(mut idx: InkCopyIndex) {
+    let n = idx.tokens.len()
+    if n == 0u64 { return }
+    let m64 = idx.m.to_u64()
+    if n >= m64 {
+        let pos = n - m64
+        let b = ink_copy_hash_ngram(idx.tokens, pos, m64) & INK_COPY_BUCKET_MASK
+        idx.heads[b] = idx.prev[pos]
+        idx.prev.truncate(pos)
+    }
+    idx.tokens.truncate(n - 1u64)
+}
+
+/// Truncates history to `new_len` tokens, keeping the hash index exact.
+pub fn InkCopyIndex.truncate(mut idx: InkCopyIndex, new_len: u64) {
+    if new_len >= idx.tokens.len() { return }
+    if new_len == 0u64 && idx.tokens.len() >= 8192u64 {
+        idx.clear()
+        return
+    }
+    while idx.tokens.len() > new_len {
+        idx.pop()
+    }
+}
+
+/// Clears all tokens and resets the hash table.
+pub fn InkCopyIndex.clear(mut idx: InkCopyIndex) {
+    if idx.tokens.len() < 8192u64 {
+        while !idx.tokens.is_empty() { idx.pop() }
+        return
+    }
+    idx.tokens.clear()
+    idx.prev.clear()
+    for i in 0u64..INK_COPY_BUCKETS { idx.heads[i] = INK_COPY_NONE }
+}
+
+/// Finds the latest earlier start position `p < len - m` whose `m`-gram equals the last `m` tokens.
+pub fn InkCopyIndex.find_match(idx: InkCopyIndex) -> Option<u64> {
+    let n = idx.tokens.len()
+    let m64 = idx.m.to_u64()
+    if n <= m64 { return .None }
+    let cur = n - m64
+    let p_u32 = idx.prev[cur]
+    let probes: u32 = 0u32
+    while p_u32 != INK_COPY_NONE && probes < INK_COPY_MAX_PROBE {
+        let p = p_u32.to_u64()
+        let eq = true
+        for i in 0u64..m64 {
+            if idx.tokens[p + i] != idx.tokens[cur + i] {
+                eq = false
+                break
+            }
+        }
+        if eq { return .Some(p) }
+        p_u32 = idx.prev[p]
+        probes += 1u32
+    }
+    .None
+}
+
+/// Returns up to `max_n` tokens following the latest earlier match of the last `m` tokens.
+/// When the match overlaps the current suffix (`avail = len - (p + m) < max_n`), continues
+/// periodically with period `avail` (handles repeated indentation, separators, and short cycles).
+pub fn InkCopyIndex.draft(idx: InkCopyIndex, max_n: u32) -> Vec<u32> {
+    if max_n == 0u32 { return [] }
+    let .Some(p) = idx.find_match() else { return [] }
+    let start = p + idx.m.to_u64()
+    let n = idx.tokens.len()
+    if start >= n { return [] }
+    let avail = n - start
+    let take = max_n.to_u64()
+    let out: Vec<u32> = Vec.with_capacity<u32>(take)
+    for i in 0u64..take { out.push(idx.tokens[start + (i % avail)]) }
+    out
+}
+
+/// Snapshot of learned GPU pass times (ms) for batch sizes `r = 1..=8` and undo cost.
+@derive(Copy)
+pub struct InkCopyCosts {
+    pub pass_ms: [f32; 8]
+    pub undo_ms: f32
+}
+
+/// Online trimmed-mean latency learner for Inkling `r = 1..=8` passes and `keep_rows` undo,
+/// reusing `Q4RobustStat` for outlier immunity.
+@derive(Copy)
+pub struct InkCopyCostLearner {
+    pub pass_st: [Q4RobustStat; 8]
+    pub undo_st: Q4RobustStat
+}
+
+pub fn InkCopyCostLearner.new() -> InkCopyCostLearner {
+    InkCopyCostLearner {
+        pass_st: [Q4RobustStat.empty(); 8],
+        undo_st: Q4RobustStat.empty(),
+    }
+}
+
+pub fn InkCopyCostLearner.record_pass_ns(mut l: InkCopyCostLearner, rows: u32, gpu_ns: u64) {
+    if rows < 1u32 || rows > 8u32 || gpu_ns == 0u64 { return }
+    l.pass_st[(rows - 1u32).to_u64()].push(gpu_ns.to_f32() / 1_000_000.0f32)
+}
+
+pub fn InkCopyCostLearner.record_undo_ns(mut l: InkCopyCostLearner, gpu_ns: u64) {
+    if gpu_ns == 0u64 { return }
+    l.undo_st.push(gpu_ns.to_f32() / 1_000_000.0f32)
+}
+
+pub fn InkCopyCostLearner.snapshot(l: InkCopyCostLearner) -> InkCopyCosts {
+    let base_ms = INK_COPY_DEFAULT_BASE_MS
+    for i in 0u64..8u64 {
+        if l.pass_st[i].count > 0u32 {
+            base_ms = l.pass_st[i].estimate(INK_COPY_DEFAULT_BASE_MS) / INK_COPY_PRIOR_RATIO[i]
+            break
+        }
+    }
+    if !std.f32.is_finite(base_ms) || base_ms < 0.01f32 { base_ms = 0.01f32 }
+
+    let v: [f32; 8] = [0.0f32; 8]
+    for i in 0u64..8u64 {
+        if l.pass_st[i].count > 0u32 {
+            v[i] = l.pass_st[i].estimate(base_ms * INK_COPY_PRIOR_RATIO[i])
+        }
+    }
+    for i in 0u64..8u64 {
+        if l.pass_st[i].count > 0u32 { continue }
+        let lo = 99u64
+        for j in 0u64..i { if l.pass_st[j].count > 0u32 { lo = j } }
+        let hi = 99u64
+        for j in (i + 1u64)..8u64 {
+            if l.pass_st[j].count > 0u32 { hi = j; break }
+        }
+        if lo < 8u64 && hi < 8u64 {
+            let t = (i - lo).to_f32() / (hi - lo).to_f32()
+            v[i] = v[lo] + (v[hi] - v[lo]) * t
+        } else if lo < 8u64 {
+            v[i] = v[lo] + base_ms * (INK_COPY_PRIOR_RATIO[i] - INK_COPY_PRIOR_RATIO[lo])
+        } else {
+            v[i] = base_ms * INK_COPY_PRIOR_RATIO[i]
+        }
+    }
+    let undo_ms = l.undo_st.estimate(base_ms * INK_COPY_PRIOR_UNDO_RATIO)
+    InkCopyCosts { pass_ms: v, undo_ms: undo_ms }
+}
+
+/// Cumulative copy-ahead decode statistics.
+@derive(Copy)
+pub struct InkCopyStats {
+    pub passes: u64
+    pub plain_passes: u64
+    pub guess_passes: u64
+    pub guesses: u64
+    pub accepted: u64
+    pub tokens: u64
+}
+
+pub fn InkCopyStats.zero() -> InkCopyStats {
+    InkCopyStats {
+        passes: 0u64, plain_passes: 0u64, guess_passes: 0u64,
+        guesses: 0u64, accepted: 0u64, tokens: 0u64,
+    }
+}
+
+/// Adaptive copy-ahead controller: n-gram hash index + length schedule (`2..=7`) +
+/// running cost vs plain decoding with exponential-backoff cooldown.
+pub struct InkCopyCtrl {
+    pub index: InkCopyIndex
+    pub costs: InkCopyCostLearner
+    pub min_len: u32
+    pub max_len: u32
+    pub cur_len: u32
+    pub ema_profit: f32
+    pub active_rounds: u32
+    pub loss_streak: u32
+    pub cooldown: u32
+    pub cooldown_len: u32
+    pub in_probe: bool
+    pub stats: InkCopyStats
+}
+
+pub fn InkCopyCtrl.new(m: u32) -> InkCopyCtrl {
+    InkCopyCtrl {
+        index: InkCopyIndex.new(m),
+        costs: InkCopyCostLearner.new(),
+        min_len: INK_COPY_MIN_GUESSES,
+        max_len: INK_COPY_MAX_GUESSES,
+        cur_len: INK_COPY_MIN_GUESSES,
+        ema_profit: 0.0f32,
+        active_rounds: 0u32,
+        loss_streak: 0u32,
+        cooldown: 0u32,
+        cooldown_len: INK_COPY_INIT_COOLDOWN,
+        in_probe: false,
+        stats: InkCopyStats.zero(),
+    }
+}
+
+/// Resets per-request history, length schedule, and stats while keeping learned hardware pass costs.
+pub fn InkCopyCtrl.reset_turn(mut c: InkCopyCtrl) {
+    c.index.clear()
+    c.cur_len = c.min_len
+    c.ema_profit = 0.0f32
+    c.active_rounds = 0u32
+    c.loss_streak = 0u32
+    c.cooldown = 0u32
+    c.cooldown_len = INK_COPY_INIT_COOLDOWN
+    c.in_probe = false
+    c.stats = InkCopyStats.zero()
+}
+
+pub fn InkCopyCtrl.push(mut c: InkCopyCtrl, tok: u32) { c.index.push(tok) }
+pub fn InkCopyCtrl.push_slice(mut c: InkCopyCtrl, toks: [u32]) { c.index.push_slice(toks) }
+pub fn InkCopyCtrl.truncate(mut c: InkCopyCtrl, new_len: u64) { c.index.truncate(new_len) }
+
+/// Proposes `0` or `min_len..=max_len` guesses for the next pass.
+/// `ctx_room` is remaining KV slots (`ctx_len - pos`, must be >= 1 to run);
+/// `remaining` is remaining requested output tokens (must be >= 1 to run).
+/// Never guesses past `ctx_room - 1` or `remaining - 1`, and returns `[]` during cooldown
+/// or when the learned pass cost cannot beat plain decoding even at 100% acceptance.
+pub fn InkCopyCtrl.propose(c: InkCopyCtrl, ctx_room: u32, remaining: u32) -> Vec<u32> {
+    if c.cooldown > 0u32 || ctx_room <= 1u32 || remaining <= 1u32 { return [] }
+    let lim_ctx = ctx_room - 1u32
+    let lim_rem = remaining - 1u32
+    let cap = if lim_ctx < lim_rem { lim_ctx } else { lim_rem }
+    let want = if c.in_probe { c.min_len } else { c.cur_len }
+    if want > c.max_len { want = c.max_len }
+    if want > cap { want = cap }
+    if want < c.min_len { return [] }
+
+    // Check learned pass cost: require `V(r) < r * V(1)` (with 2% margin) so full acceptance actually pays off.
+    let snap = c.costs.snapshot()
+    let v1 = snap.pass_ms[0]
+    if !std.f32.is_finite(v1) || v1 <= 0.0f32 { return [] }
+    while want >= c.min_len {
+        let r = want + 1u32
+        let vr = snap.pass_ms[(r - 1u32).to_u64()]
+        if std.f32.is_finite(vr) && vr < r.to_f32() * v1 * 0.98f32 {
+            break
+        }
+        want -= 1u32
+    }
+    if want < c.min_len { return [] }
+
+    let guesses = c.index.draft(want)
+    if guesses.len() < c.min_len.to_u64() { return [] }
+    let r_got = guesses.len().to_u32() + 1u32
+    let vr_got = snap.pass_ms[(r_got - 1u32).to_u64()]
+    if !std.f32.is_finite(vr_got) || vr_got >= r_got.to_f32() * v1 * 0.98f32 { return [] }
+    guesses
+}
+
+/// Records one plain 1-row pass (`gpu_ns` may be 0 if unmeasured).
+pub fn InkCopyCtrl.record_plain(mut c: InkCopyCtrl, gpu_ns: u64) {
+    c.costs.record_pass_ns(1u32, gpu_ns)
+    c.stats.passes += 1u64
+    c.stats.plain_passes += 1u64
+    c.stats.tokens += 1u64
+    if c.cooldown > 0u32 {
+        c.cooldown -= 1u32
+        if c.cooldown == 0u32 { c.in_probe = true }
+    }
+}
+
+/// Records one speculative pass of `r = 1 + n_guesses` rows where `accepted` guesses matched
+/// (`0 <= accepted <= n_guesses`) and `produced` real tokens were emitted (`1 <= produced <= n_guesses + 1`).
+pub fn InkCopyCtrl.record_guesses(
+    mut c: InkCopyCtrl,
+    n_guesses: u32,
+    accepted: u32,
+    produced: u32,
+    pass_gpu_ns: u64,
+    undo_gpu_ns: u64,
+) {
+    if n_guesses == 0u32 {
+        c.record_plain(pass_gpu_ns)
+        return
+    }
+    let rows = n_guesses + 1u32
+    c.costs.record_pass_ns(rows, pass_gpu_ns)
+    if undo_gpu_ns > 0u64 {
+        c.costs.record_undo_ns(undo_gpu_ns)
+    }
+
+    c.stats.passes += 1u64
+    c.stats.guess_passes += 1u64
+    c.stats.guesses += n_guesses.to_u64()
+    c.stats.accepted += accepted.to_u64()
+    c.stats.tokens += produced.to_u64()
+
+    // Guess length schedule: start at 2, grow to 7 while every guess is right, back to 2 after a miss.
+    if accepted >= n_guesses {
+        if c.cur_len < c.max_len { c.cur_len += 1u32 }
+    } else {
+        c.cur_len = c.min_len
+    }
+
+    // Running profit in plain-token equivalents using robust learned pass costs.
+    let snap = c.costs.snapshot()
+    let v1 = snap.pass_ms[0]
+    let exp_ms = snap.pass_ms[(rows - 1u32).to_u64()]
+        + (if accepted < n_guesses { snap.undo_ms } else { 0.0f32 })
+    let profit = if v1 > 0.01f32 {
+        produced.to_f32() - (exp_ms / v1)
+    } else {
+        0.0f32
+    }
+
+    let was_probe = c.in_probe
+    c.in_probe = false
+    if was_probe {
+        if profit <= 0.0f32 {
+            let next_cd = c.cooldown_len * 2u32
+            c.cooldown_len = if next_cd > INK_COPY_MAX_COOLDOWN { INK_COPY_MAX_COOLDOWN } else { next_cd }
+            c.cooldown = c.cooldown_len
+            c.loss_streak = 0u32
+            c.ema_profit = std.f32.min(c.ema_profit, -0.25f32)
+        } else {
+            c.cooldown_len = INK_COPY_INIT_COOLDOWN
+            c.loss_streak = 0u32
+            c.active_rounds = 1u32
+            c.ema_profit = std.f32.max(0.5f32 * c.ema_profit + 0.5f32 * profit, 0.25f32)
+        }
+        return
+    }
+
+    if c.active_rounds < 1_000_000u32 { c.active_rounds += 1u32 }
+    c.ema_profit = 0.75f32 * c.ema_profit + 0.25f32 * profit
+    if profit < 0.0f32 {
+        c.loss_streak += 1u32
+    } else {
+        c.loss_streak = 0u32
+        if profit > 0.25f32 && c.ema_profit > 0.15f32 {
+            c.cooldown_len = INK_COPY_INIT_COOLDOWN
+        }
+    }
+    if c.ema_profit < -0.20f32 || c.loss_streak >= 3u32 {
+        c.cooldown = c.cooldown_len
+        c.loss_streak = 0u32
+        c.active_rounds = 0u32
+    }
+}

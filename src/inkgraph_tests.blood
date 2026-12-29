@@ -49,6 +49,13 @@ priv fn InkSynthGg.strs(mut g: InkSynthGg, k: str, vs: [str]) {
     g.key(k, 9); g.kv.push_u32_le(8); inkg_put_u64(mut g.kv, vs.len())
     for v in vs { inkg_put_str(mut g.kv, v) }
 }
+priv fn InkSynthGg.flag(mut g: InkSynthGg, k: str, v: bool) {
+    g.key(k, 7); g.kv.push(if v { 1u8 } else { 0u8 })
+}
+priv fn InkSynthGg.i32s(mut g: InkSynthGg, k: str, vs: [i32]) {
+    g.key(k, 9); g.kv.push_u32_le(5); inkg_put_u64(mut g.kv, vs.len())
+    for v in vs { g.kv.push_u32_le(v.to_u32()) }
+}
 
 priv fn InkSynthGg.push_meta(mut g: InkSynthGg, name: str, ty: u32, dims: [u64]) {
     inkg_put_str(mut g.ti, name)
@@ -145,10 +152,19 @@ priv fn InkSynthGg.build(g: InkSynthGg) -> Vec<u8> {
 /// `n_embd = 256, heads = 4, kv_heads = 2, head_dim = 128, n_rel = 16, n_swa = 8, n_rel_ext = 16,
 ///  log_scale_floor = 12, vocab_padded = 32, vocab_unpadded = 27 (Q5_K head), experts = 4, used = 2, n_ff = 64`.
 priv fn build_tiny_ink_model() -> Vec<u8> {
+    build_tiny_ink_model_head(true)
+}
+
+/// The same model; `q5_head` false stores the output head as f32, which takes the plain head path.
+priv fn build_tiny_ink_model_head(q5_head: bool) -> Vec<u8> {
+    build_tiny_ink_model_ex(q5_head, 64u32)
+}
+
+priv fn build_tiny_ink_model_ex(q5_head: bool, ctx_len: u32) -> Vec<u8> {
     let g = InkSynthGg.new(0x5A17_9C31_F042_8813u64)
     g.text("general.architecture", "inkling2_loop")
     g.u32("inkling2_loop.block_count", 8)
-    g.u32("inkling2_loop.context_length", 64)
+    g.u32("inkling2_loop.context_length", ctx_len)
     g.u32("inkling2_loop.embedding_length", 256)
     g.u32("inkling2_loop.attention.head_count", 4)
     g.u32("inkling2_loop.attention.head_count_kv", 2)
@@ -188,7 +204,7 @@ priv fn build_tiny_ink_model() -> Vec<u8> {
 
     g.add_bf16("token_embd.weight", [256u64, 32u64], 0.5f32)
     g.add_f32("token_embd_norm.weight", [256u64], 1.0f32, 0.1f32)
-    g.add_q5_k("output.weight", [256u64, 32u64])
+    if q5_head { g.add_q5_k("output.weight", [256u64, 32u64]) } else { g.add_f32("output.weight", [256u64, 32u64], 0.0f32, 2.0f32) }
     g.add_f32("output_norm.weight", [256u64], 1.0f32, 0.1f32)
     g.add_f32("output_res_query.weight", [256u64], 0.0f32, 0.25f32)
 
@@ -701,5 +717,990 @@ test "ink_graph synthetic dump, verify, and model detection" {
                 assert false
             }
         }
+    }
+}
+
+priv fn inkg_cp_str(cp: u32) -> str {
+    if cp < 0x80u32 {
+        let a: [u8; 1] = [cp.to_u8()]
+        return std.text.from_utf8_lossy(a)
+    }
+    let b0 = (0xC0u32 | (cp >> 6)).to_u8()
+    let b1 = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+    let pair: [u8; 2] = [b0, b1]
+    std.text.from_utf8_lossy(pair)
+}
+
+priv fn inkg_gpt2_tok(b: u32) -> str {
+    let plain = (b >= 33u32 && b < 127u32) || (b >= 161u32 && b < 173u32) || (b >= 174u32 && b < 256u32)
+    if plain { return inkg_cp_str(b) }
+    if b < 33u32 { return inkg_cp_str(256u32 + b) }
+    if b < 161u32 { return inkg_cp_str(256u32 + 33u32 + (b - 127u32)) }
+    inkg_cp_str(256u32 + 67u32)
+}
+
+priv fn build_tiny_ink_model_with_tok() -> Vec<u8> {
+    let g = InkSynthGg.new(0x5A17_9C31_F042_8813u64)
+    g.text("general.architecture", "inkling2_loop")
+    g.u32("inkling2_loop.block_count", 8)
+    g.u32("inkling2_loop.context_length", 128)
+    g.u32("inkling2_loop.embedding_length", 256)
+    g.u32("inkling2_loop.attention.head_count", 4)
+    g.u32("inkling2_loop.attention.head_count_kv", 2)
+    g.u32("inkling2_loop.attention.key_length", 128)
+    g.u32("inkling2_loop.attention.value_length", 128)
+    g.f32("inkling2_loop.attention.layer_norm_rms_epsilon", 0.000001f32)
+    g.f32("inkling2_loop.attention.qk_clip", 22.627417f32)
+    g.u32("inkling2_loop.attn_res.block_size", 2)
+    g.u32("inkling2_loop.shortconv.l_cache", 4)
+    g.u32("inkling2_loop.attention.relative_length", 16)
+    g.u32("inkling2_loop.attention.relative_extent", 16)
+    g.f32("inkling2_loop.attention.relative_clip", 8.0f32)
+    g.u32("inkling2_loop.attention.log_scale_floor", 12)
+    g.f32("inkling2_loop.attention.log_scale_alpha", 0.1f32)
+    g.u32("inkling2_loop.vocab_size", 288)
+    g.u32("inkling2_loop.vocab_size_unpadded", 267)
+    g.u32("inkling2_loop.expert_count", 4)
+    g.u32("inkling2_loop.expert_used_count", 2)
+    g.u32("inkling2_loop.expert_feed_forward_length", 64)
+    g.f32("inkling2_loop.activation.situ_beta", 4.0f32)
+    g.f32("inkling2_loop.activation.situ_linear_beta", 25.0f32)
+    g.f32("inkling2_loop.expert_weights_scale", 2.0f32)
+    g.f32("inkling2_loop.final_logit_softcapping", 30.0f32)
+    g.u32("inkling2_loop.attention.sliding_window", 8)
+    let is_swa: [bool; 8] = [true, false, true, false, true, false, true, false]
+    g.bools("inkling2_loop.attention.sliding_window_pattern", is_swa)
+    g.u32("inkling2_loop.loop.start", 2)
+    g.u32("inkling2_loop.loop.end", 6)
+    g.u32("inkling2_loop.loop.count", 3)
+    g.u32("inkling2_loop.loop.gate_rank", 16)
+
+    let toks: Vec<str> = []
+    let types: Vec<i32> = []
+    for b in 0u32..256u32 {
+        toks.push(inkg_gpt2_tok(b))
+        types.push(1i32)
+    }
+    for sp in [
+        "<|endoftext|>", "<|message_system|>", "<|message_user|>", "<|message_model|>",
+        "<|message_tool|>", "<|content_thinking|>", "<|content_text|>", "<|content_xml|>",
+        "<|content_invoke_tool_json|>", "<|end_message|>", "<|content_model_end_sampling|>",
+    ] {
+        toks.push(sp.clone())
+        types.push(3i32)
+    }
+    let no_merges: Vec<str> = []
+    g.text("tokenizer.ggml.pre", "inkling2")
+    g.flag("tokenizer.ggml.add_bos_token", false)
+    g.strs("tokenizer.ggml.tokens", toks)
+    g.i32s("tokenizer.ggml.token_type", types)
+    g.strs("tokenizer.ggml.merges", no_merges)
+    g.u32("tokenizer.ggml.eos_token_id", 266)
+
+    g.add_bf16("token_embd.weight", [256u64, 288u64], 0.5f32)
+    g.add_f32("token_embd_norm.weight", [256u64], 1.0f32, 0.1f32)
+    g.add_q5_k("output.weight", [256u64, 288u64])
+    g.add_f32("output_norm.weight", [256u64], 1.0f32, 0.1f32)
+    g.add_f32("output_res_query.weight", [256u64], 0.0f32, 0.25f32)
+
+    for l in 0u32..8u32 {
+        let p = "blk.$l."
+        let swa = is_swa[l.to_u64()]
+        let ext: u64 = if swa { 8u64 } else { 16u64 }
+        g.add_f32("${p}attn_q.weight", [256u64, 512u64], 0.0f32, 0.06f32)
+        g.add_f32("${p}attn_k.weight", [256u64, 256u64], 0.0f32, 0.06f32)
+        g.add_f32("${p}attn_v.weight", [256u64, 256u64], 0.0f32, 0.06f32)
+        g.add_f32("${p}attn_output.weight", [512u64, 256u64], 0.0f32, 0.05f32)
+        g.add_f32("${p}attn_gate.weight", [256u64, 512u64], 0.0f32, 0.06f32)
+        g.add_f32("${p}attn_q_clip.weight", [128u64, 4u64], 1.0f32, 0.15f32)
+        g.add_f32("${p}attn_sink_proj.weight", [256u64, 4u64], 0.0f32, 0.06f32)
+        g.add_f32("${p}attn_rel.weight", [256u64, 64u64], 0.0f32, 0.06f32)
+        g.add_f32("${p}attn_rel_bias.weight", [16u64, ext], 0.0f32, 0.1f32)
+        g.add_f32("${p}attn_rel_clip.weight", [16u64, 4u64], 1.0f32, 0.15f32)
+        g.add_f32("${p}attn_k_conv.weight", [4u64, 256u64], 0.0f32, 0.2f32)
+        g.add_f32("${p}attn_v_conv.weight", [4u64, 256u64], 0.0f32, 0.2f32)
+        g.add_f32("${p}attn_post_conv.weight", [4u64, 256u64], 0.0f32, 0.2f32)
+        g.add_f32("${p}ffn_post_conv.weight", [4u64, 256u64], 0.0f32, 0.2f32)
+        if swa {
+            g.add_f32("${p}attn_norm.weight", [256u64], 1.0f32, 0.1f32)
+        } else {
+            g.add_f32("${p}attn_q_inp_norm.weight", [256u64], 1.0f32, 0.1f32)
+            g.add_f32("${p}attn_k_inp_norm.weight", [256u64], 1.0f32, 0.1f32)
+            g.add_f32("${p}attn_v_inp_norm.weight", [256u64], 1.0f32, 0.1f32)
+            g.add_f32("${p}attn_k_conv_proj.weight", [256u64, 8u64], 0.0f32, 0.1f32)
+            g.add_f32("${p}attn_v_conv_proj.weight", [256u64, 8u64], 0.0f32, 0.1f32)
+        }
+        if l > 0u32 {
+            if swa {
+                g.add_f32("${p}attn_res_query.weight", [256u64], 0.0f32, 0.25f32)
+            } else {
+                g.add_f32("${p}attn_res_query.weight", [256u64, 3u64], 0.0f32, 0.25f32)
+            }
+        }
+        g.add_f32("${p}ffn_res_query.weight", [256u64], 0.0f32, 0.25f32)
+        g.add_f32("${p}ffn_norm.weight", [256u64], 1.0f32, 0.1f32)
+        g.add_f32("${p}ffn_gate_inp.weight", [256u64, 4u64], 0.0f32, 0.15f32)
+        g.add_f32("${p}exp_probs_b.bias", [4u64], 0.0f32, 0.1f32)
+        g.add_iq3_xxs("${p}ffn_gate_up_exps.weight", [256u64, 128u64, 4u64])
+        g.add_q2_0("${p}ffn_down_exps.weight", [64u64, 256u64, 4u64])
+        if l >= 2u32 && l < 6u32 {
+            g.add_f32("${p}loop_msg_query.weight", [256u64, 4u64], 0.0f32, 0.25f32)
+            for ch in ["q", "k", "v", "ffn"] {
+                g.add_f32("${p}loop_${ch}_ctrl_down.weight", [512u64, 16u64], 0.0f32, 0.05f32)
+                g.add_f32("${p}loop_${ch}_ctrl_gain.weight", [16u64, 256u64], 0.0f32, 0.05f32)
+                g.add_f32("${p}loop_${ch}_ctrl_forget.weight", [16u64, 256u64], 0.0f32, 0.05f32)
+            }
+        }
+    }
+    g.build()
+}
+
+priv fn inkg_f16_bytes_to_f32(raw: [u8]) -> Vec<f32> {
+    let n = raw.len() / 2u64
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let h = raw[i * 2u64].to_u16() | (raw[i * 2u64 + 1u64].to_u16() << 8)
+        out.push(q4_f16_to_f32(h))
+    }
+    out
+}
+
+test "ink_graph synthetic ink-taps matches forward_dump and plain greedy" {
+    provide { GpuSys, std.sys.Host } {
+        try {
+            let tmp_dir = "tests/inkling/tmp_inktaps_test"
+            let out_dir = "$tmp_dir/out"
+            let head_dir = "$tmp_dir/head"
+            let path = "$tmp_dir/tiny_taps.gguf"
+            let pfile = "$tmp_dir/prompt.txt"
+            try { std.sys.Fs.make_dir_all(tmp_dir)? } catch { std.sys.IoError { .. } => fail GpuError { message: "mkdir failed" } }
+            let raw = build_tiny_ink_model()
+            try { std.sys.Fs.write_atomic(path, raw)? } catch { std.sys.IoError { .. } => fail GpuError { message: "write failed" } }
+            try { std.sys.Fs.write_atomic(pfile, std.bytes.of_str("t2t5t9"))? } catch { std.sys.IoError { .. } => fail GpuError { message: "write prompt failed" } }
+
+            let g = Gpu.open()?
+            let m = InkModel.open(g, path)?
+            let run_res = try {
+                let gr = InkGraph.open(g, m, 32u32)?
+                let inner = try {
+                    let prompt: Vec<u32> = [2u32, 5, 9, 13, 17, 21, 25]
+                    let n_ans: u32 = 5u32
+
+                    // 1. Plain greedy run without taps
+                    gr.reset()?
+                    let _ = gr.forward_chunked(prompt, 32u32, true, false)?
+                    let plain_ans: Vec<u32> = []
+                    let cur = gr.read_argmax()?
+                    for s in 0u32..n_ans {
+                        plain_ans.push(cur)
+                        if s + 1u32 < n_ans { cur = gr.step_greedy(cur, true)? }
+                    }
+
+                    // 2. Same sequence via forward_taps_chunk (chunked 4 + 3 prefill, then 5 decode steps)
+                    // Visits for tiny model (n_slots=16):
+                    //   vi=1 -> before (0,1) = slot_l[0]
+                    //   vi=6 -> before (1,2) [core_start] = gr.prelude = slot_l[1]
+                    //   vi=13 -> before (2,5) = slot_l[14] (after vi=12=(2,4), slot=8+4+2=14)
+                    //   vi=16 -> final post-norm hidden state
+                    let tap_visits: Vec<u32> = [1u32, 6, 13, 16]
+                    let ne: u64 = 256u64
+                    let nt: u64 = 4u64
+                    let pos_bytes = nt * ne * 2u64
+                    let all_taps: Vec<u8> = []
+                    let all_toks: Vec<u32> = prompt.clone()
+                    let tap_ans: Vec<u32> = []
+
+                    gr.reset()?
+                    let (tb0, _) = gr.forward_taps_chunk(prompt[0..4], tap_visits, false, true)?
+                    for b in tb0 { all_taps.push(b) }
+                    let (tb1, t_next) = gr.forward_taps_chunk(prompt[4..7], tap_visits, true, true)?
+                    for b in tb1 { all_taps.push(b) }
+                    for s in 0u32..n_ans {
+                        tap_ans.push(t_next)
+                        all_toks.push(t_next)
+                        let (tbs, nt_next) = gr.forward_taps_chunk([t_next], tap_visits, s + 1u32 < n_ans, true)?
+                        for b in tbs { all_taps.push(b) }
+                        t_next = nt_next
+                    }
+
+                    // Answer tokens must be identical with and without taps
+                    assert tap_ans.len() == plain_ans.len()
+                    for k in 0u64..plain_ans.len() { assert tap_ans[k] == plain_ans[k] }
+                    assert all_taps.len() == all_toks.len() * pos_bytes
+
+                    // 3. Compare captured taps at last position against forward_dump
+                    let d = gr.forward_dump(all_toks, 1u32)?
+                    let last_off = (all_toks.len() - 1u64) * pos_bytes
+                    let tap_v1 = inkg_f16_bytes_to_f32(all_taps[last_off..last_off + ne * 2u64])
+                    let tap_v6 = inkg_f16_bytes_to_f32(all_taps[last_off + ne * 2u64..last_off + 2u64 * ne * 2u64])
+                    let tap_v13 = inkg_f16_bytes_to_f32(all_taps[last_off + 2u64 * ne * 2u64..last_off + 3u64 * ne * 2u64])
+                    let tap_v16 = inkg_f16_bytes_to_f32(all_taps[last_off + 3u64 * ne * 2u64..last_off + 4u64 * ne * 2u64])
+                    assert inkg_rel_err(tap_v1, d.slot_l[0]) < 2e-3
+                    assert inkg_rel_err(tap_v6, d.slot_l[1]) < 2e-3
+                    assert inkg_rel_err(tap_v13, d.slot_l[14]) < 2e-3
+
+                    // 4. Also check a prefill position (pos 6 = last prompt token) against forward_dump(prompt)
+                    let dp = gr.forward_dump(prompt, 1u32)?
+                    let p_off = 6u64 * pos_bytes
+                    let ptap_v1 = inkg_f16_bytes_to_f32(all_taps[p_off..p_off + ne * 2u64])
+                    let ptap_v6 = inkg_f16_bytes_to_f32(all_taps[p_off + ne * 2u64..p_off + 2u64 * ne * 2u64])
+                    let ptap_v13 = inkg_f16_bytes_to_f32(all_taps[p_off + 2u64 * ne * 2u64..p_off + 3u64 * ne * 2u64])
+                    assert inkg_rel_err(ptap_v1, dp.slot_l[0]) < 2e-3
+                    assert inkg_rel_err(ptap_v6, dp.slot_l[1]) < 2e-3
+                    assert inkg_rel_err(ptap_v13, dp.slot_l[14]) < 2e-3
+
+                    // 5. embed_normed_f16 must equal tap 0 (before visit 0)
+                    let emb_ids: Vec<u32> = [2u32, 5, 9]
+                    let emb_f16 = gr.embed_normed_f16(emb_ids)?
+                    gr.reset()?
+                    let (tap0_f16, _) = gr.forward_taps_chunk(emb_ids, [0u32], false, false)?
+                    assert emb_f16.len() == tap0_f16.len()
+                    for k in 0u64..emb_f16.len() { assert emb_f16[k] == tap0_f16[k] }
+
+                    // 6. dump_lm_head_f16 * tap_v16 (+ softcap) must match forward_dump logits
+                    let lm_path = "$tmp_dir/lm_head_check.f16"
+                    gr.dump_lm_head_f16(lm_path)?
+                    let lm_bytes = try { std.sys.Fs.read(lm_path)? } catch {
+                        std.sys.IoError { .. } => fail GpuError { message: "read lm_head failed" }
+                    }
+                    assert lm_bytes.len() == 27u64 * ne * 2u64
+                    let lm_f32 = inkg_f16_bytes_to_f32(lm_bytes)
+                    let recon: Vec<f32> = Vec.with_capacity<f32>(27u64)
+                    for v in 0u64..27u64 {
+                        let acc: f64 = 0.0
+                        for j in 0u64..ne {
+                            acc += lm_f32[v * ne + j].to_f64() * tap_v16[j].to_f64()
+                        }
+                        let sc = 30.0 * std.f64.tanh(acc / 30.0)
+                        recon.push(sc.to_f32())
+                    }
+                    assert inkg_rel_err(recon, d.logits) < 3e-3
+                    assert inkg_argmax_f32(recon) == inkg_argmax_f32(d.logits)
+                }
+                gr.release()
+                inner?
+            }
+            m.release()
+            run_res?
+
+            // 7. End-to-end CLI ink_taps_cmd with --out and --dump-head (using full-tokenizer synthetic GGUF)
+            let tok_path = "$tmp_dir/tiny_taps_tok.gguf"
+            let raw_tok = build_tiny_ink_model_with_tok()
+            try { std.sys.Fs.write_atomic(tok_path, raw_tok)? } catch { std.sys.IoError { .. } => fail GpuError { message: "write tok model failed" } }
+            ink_taps_cmd([
+                "ink-taps", "--model", tok_path.clone(), "--prompt-file", pfile.clone(),
+                "--raw", "--n", "4", "--ctx", "64", "--ignore-eos", "--taps", "1,6,13,16",
+                "--out", out_dir.clone(), "--dump-head", head_dir.clone(),
+            ])?
+            let tok_raw = try { std.sys.Fs.read("$out_dir/tokens.u32")? } catch { std.sys.IoError { .. } => fail GpuError { message: "missing tokens.u32" } }
+            let taps_raw = try { std.sys.Fs.read("$out_dir/taps.f16")? } catch { std.sys.IoError { .. } => fail GpuError { message: "missing taps.f16" } }
+            let eids_raw = try { std.sys.Fs.read("$head_dir/embed_ids.u32")? } catch { std.sys.IoError { .. } => fail GpuError { message: "missing embed_ids.u32" } }
+            let erows_raw = try { std.sys.Fs.read("$head_dir/embed_rows.f16")? } catch { std.sys.IoError { .. } => fail GpuError { message: "missing embed_rows.f16" } }
+            let lm_raw = try { std.sys.Fs.read("$head_dir/lm_head.f16")? } catch { std.sys.IoError { .. } => fail GpuError { message: "missing lm_head.f16" } }
+            let meta_txt = try { std.sys.Fs.read_text("$out_dir/meta.json")? } catch { _ => fail GpuError { message: "missing meta.json" } }
+            let hmeta_txt = try { std.sys.Fs.read_text("$head_dir/head_meta.json")? } catch { _ => fail GpuError { message: "missing head_meta.json" } }
+            let n_pos = tok_raw.len() / 4u64
+            let n_uniq = eids_raw.len() / 4u64
+            assert n_pos == 10u64 // 6 bytes in "t2t5t9" + 4 answer tokens
+            assert taps_raw.len() == n_pos * 4u64 * 256u64 * 2u64
+            assert erows_raw.len() == n_uniq * 256u64 * 2u64
+            assert lm_raw.len() == 267u64 * 256u64 * 2u64
+            assert meta_txt.contains("\"order\": \"pos_tap_hidden\"")
+            assert hmeta_txt.contains("\"head_dims\": [267, 256]")
+
+            // Cleanup
+            try { std.sys.Fs.remove_tree(tmp_dir)? } catch { std.sys.IoError { .. } => {} }
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("ink_graph ink-taps synthetic test failed: $message")
+                assert false
+            }
+        }
+    }
+}
+
+test "ink_graph synthetic: a greedy prompt's checkpoint never hands uncapped logits to a sampled turn" {
+    provide { GpuSys, std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ink-cap")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for q5 in [true, false] {
+            let path = dir.join("tiny_${q5}.gguf")?
+            std.sys.Fs.write_atomic(path, build_tiny_ink_model_head(q5))?
+            let g = Gpu.open()?
+            let m = InkModel.open(g, path)?
+            let gr = InkGraph.open(g, m, 32u32)?
+            let run = try {
+                let p: Vec<u32> = [3u32, 8, 13, 18, 23]
+                let (_, _, want_top) = gr.prefill_prompt(p, true, false)?
+                let want = gr.logits_row()?
+                gr.reset()?
+                let (r0, _, top) = gr.prefill_prompt(p, false, false)?
+                assert r0 == 0u32 && top == want_top
+                let _ = gr.prefill_prompt(p, true, false)?
+                assert inkg_rel_err(gr.logits_row()?, want) < 1e-6
+                // Now the saved logits are the capped ones, so the next sampled turn reuses the whole prompt.
+                let (r2, c2, _) = gr.prefill_prompt(p, true, false)?
+                assert r2 == p.len().to_u32() && c2 == 0u32
+                assert inkg_rel_err(gr.logits_row()?, want) < 1e-6
+            }
+            gr.release()
+            m.release()
+            run?
+        }
+    }
+}
+
+test "ink_graph synthetic: profile_rows 1..8 matches forward_chunked and validates" {
+    provide { GpuSys, std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ink-prof-rows")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("tiny.gguf")?
+        std.sys.Fs.write_atomic(path, build_tiny_ink_model())?
+        let g = Gpu.open()?
+        let m = InkModel.open(g, path)?
+        let gr = InkGraph.open(g, m, 32u32)?
+        let run = try {
+            assert gr.small_rows
+            let prefix: Vec<u32> = [2u32, 5, 9, 13]
+            let all_extra: Vec<u32> = [3u32, 7, 11, 15, 19, 23, 26, 4]
+            for r in 1u64..9u64 {
+                let batch = all_extra[0..r]
+                gr.reset()?
+                let _ = gr.forward_chunked(prefix, 32u32, false, false)?
+                let _ = gr.forward_chunked(batch, r.to_u32(), true, true)?
+                let want_am = gr.read_argmax()?
+                let want_next = gr.step_greedy(6u32, false)?
+
+                gr.reset()?
+                let _ = gr.forward_chunked(prefix, 32u32, false, false)?
+                let (got_am, pb) = gr.profile_rows(batch)?
+                assert gr.pos == 4u32 + r.to_u32()
+                assert got_am == want_am
+                assert pb.emb_norm_ns > 0u64 && pb.mix_ctrl_ns > 0u64 && pb.attn_mm_ns > 0u64
+                assert pb.conv_kv_ns > 0u64 && pb.attn_kern_ns > 0u64 && pb.attn_out_ns > 0u64
+                assert pb.conv_post_ns > 0u64 && pb.moe_ns > 0u64 && pb.head_ns > 0u64
+                let got_next = gr.step_greedy(6u32, false)?
+                assert got_next == want_next
+            }
+            // Reject 0 and 9 tokens cleanly.
+            gr.reset()?
+            let empty_toks: Vec<u32> = []
+            assert (try gr.profile_rows(empty_toks)) is .Err(_)
+            let nine_toks: Vec<u32> = [1u32, 2, 3, 4, 5, 6, 7, 8, 9]
+            assert (try gr.profile_rows(nine_toks)) is .Err(_)
+        }
+        gr.release()
+        m.release()
+        run?
+        // Verify ink-bench CLI accepts --profile --rows R and --no-small-rows
+        ink_bench_cmd(["ink-bench", "--model", path.clone(), "--prompt-tokens", "4", "--n", "1", "--ctx", "32", "--profile", "--rows", "4", "--no-small-rows"])?
+        assert (try ink_bench_cmd(["ink-bench", "--model", path, "--prompt-tokens", "4", "--n", "1", "--profile", "--rows", "9"])) is .Err(_)
+    }
+}
+
+test "ink_graph synthetic: chunk sizes 1..8 and forward_rows 1..8 match step-by-step (Q5_K and F32 head)" {
+    provide { GpuSys, std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ink-fwd-rows")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for q5 in [true, false] {
+            let path = dir.join("tiny_rows_${q5}.gguf")?
+            std.sys.Fs.write_atomic(path, build_tiny_ink_model_head(q5))?
+            let g = Gpu.open()?
+            let m = InkModel.open(g, path)?
+            let gr = InkGraph.open(g, m, 32u32)?
+            let run = try {
+                // 20-token sequence crosses sliding_window=8, log_scale_floor=12, and ring wrap
+                let seq: Vec<u32> = [2u32, 7, 13, 19, 25, 4, 11, 17, 23, 3, 9, 15, 21, 26, 5, 12, 18, 24, 6, 14]
+
+                // 1. Reference: old path (small_rows = false), 1 token at a time
+                gr.small_rows = false
+                gr.reset()?
+                let ref_next: Vec<u32> = Vec.with_capacity<u32>(seq.len())
+                for tok in seq {
+                    ref_next.push(gr.step_logits(tok)?)
+                }
+                let ref_logits = gr.logits_row()?
+                let ref_top = ref_next[seq.len() - 1u64]
+
+                // 2. Chunk sizes 1..8 with small_rows = true (and false) must give identical argmax and logits < 1e-4
+                for sr in [true, false] {
+                    gr.small_rows = sr
+                    for cs in 1u32..9u32 {
+                        gr.reset()?
+                        let _ = gr.forward_chunked(seq, cs, true, true)?
+                        let got_top = gr.read_argmax()?
+                        let got_logits = gr.logits_row()?
+                        assert got_top == ref_top
+                        assert inkg_rel_err(got_logits, ref_logits) < 1e-4
+                    }
+                }
+
+                // 3. forward_rows(tokens) for r = 1..8 from pos=0 AND after a 10-token prefix
+                for sr in [true, false] {
+                    gr.small_rows = sr
+                    for r in 1u64..9u64 {
+                        // From pos = 0
+                        gr.reset()?
+                        let got0 = gr.forward_rows(seq[0..r])?
+                        assert got0.len() == r
+                        assert gr.pos == r.to_u32()
+                        for i in 0u64..r { assert got0[i] == ref_next[i] }
+                        let after0 = gr.step_greedy(seq[r], false)?
+                        assert after0 == ref_next[r]
+
+                        // After 10-token prefix (crosses window=8 and log_scale_floor=12!)
+                        let pfx: u64 = 10u64
+                        gr.reset()?
+                        let _ = gr.forward_chunked(seq[0..pfx], 5u32, false, false)?
+                        let got1 = gr.forward_rows(seq[pfx..(pfx + r)])?
+                        assert got1.len() == r
+                        assert gr.pos == (pfx + r).to_u32()
+                        for i in 0u64..r { assert got1[i] == ref_next[pfx + i] }
+                        let after1 = gr.step_greedy(seq[pfx + r], false)?
+                        assert after1 == ref_next[pfx + r]
+                    }
+                }
+
+                // 4. Reject 0 and 9 tokens cleanly
+                gr.small_rows = true
+                gr.reset()?
+                let empty_toks: Vec<u32> = []
+                assert (try gr.forward_rows(empty_toks)) is .Err(_)
+                assert (try gr.forward_rows(seq[0..9])) is .Err(_)
+            }
+            gr.release()
+            m.release()
+            run?
+        }
+    }
+}
+
+test "ink_graph synthetic: keep_rows(k) all r=2..8 k=1..r, 20 tokens after, ring wrap, ctx end, checkpoints, error safety" {
+    provide { GpuSys, std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ink-keep-rows")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("tiny_ctx.gguf")?
+        // ctx=600 -> max_chunk=512, window=8, ring cap=520 so pos>520 truly wraps the SWA ring!
+        std.sys.Fs.write_atomic(path, build_tiny_ink_model_ex(true, 600u32))?
+        let g = Gpu.open()?
+        let m = InkModel.open(g, path)?
+
+        // 1. All r = 2..8 and k = 1..r after a 10-token prefix: compare logits (< 1e-4), argmax, and 20 more tokens!
+        let gr = InkGraph.open(g, m, 64u32)?
+        let run1 = try {
+            let pfx: Vec<u32> = [2u32, 7, 13, 19, 25, 4, 11, 17, 23, 3]
+            let cand: Vec<u32> = [9u32, 15, 21, 26, 5, 12, 18, 24]
+            let tail20: Vec<u32> = [6u32, 14, 22, 3, 10, 16, 20, 2, 8, 15, 25, 4, 11, 19, 7, 13, 21, 26, 5, 9]
+
+            // Precompute exact reference for each k = 1..8 (fresh run of pfx + cand[0..k], then 20 greedy steps).
+            let ref_am_k: Vec<u32> = []
+            let ref_lg_k: Vec<Vec<f32>> = []
+            let ref_after20: Vec<Vec<u32>> = []
+            for k in 1u64..9u64 {
+                gr.reset()?
+                let _ = gr.forward_chunked(pfx, 32u32, false, false)?
+                let _ = gr.forward_chunked(cand[0..k], k.to_u32(), true, true)?
+                ref_am_k.push(gr.read_argmax()?)
+                ref_lg_k.push(gr.logits_row()?)
+                let seq20: Vec<u32> = Vec.with_capacity<u32>(20u64)
+                let cur = ref_am_k[k - 1u64]
+                for step_i in 0u64..20u64 {
+                    cur = gr.step_greedy(tail20[step_i], false)?
+                    seq20.push(cur)
+                }
+                ref_after20.push(move seq20)
+            }
+
+            // Now test every r = 2..8 and every k = 1..r!
+            for r in 2u64..9u64 {
+                for k in 1u64..r + 1u64 {
+                    gr.reset()?
+                    let _ = gr.forward_chunked(pfx, 32u32, false, false)?
+                    let row_ams = gr.forward_rows(cand[0..r])?
+                    assert row_ams.len() == r
+                    assert gr.pos == (pfx.len() + r).to_u32()
+                    gr.keep_rows(k.to_u32())?
+                    assert gr.pos == (pfx.len() + k).to_u32()
+                    assert gr.history_tokens.len() == pfx.len() + k
+                    for j in 0u64..k { assert gr.history_tokens[pfx.len() + j] == cand[j] }
+                    assert gr.read_argmax()? == ref_am_k[k - 1u64]
+                    assert row_ams[k - 1u64] == ref_am_k[k - 1u64]
+
+                    // Calling keep_rows a second time without another forward_rows must fail cleanly.
+                    assert (try gr.keep_rows(1u32)) is .Err(_)
+
+                    // Run 1 step_logits on tail20[0] and verify logits rel err < 1e-4, then 19 more steps -> all 20 match!
+                    let first_after = gr.step_logits(tail20[0])?
+                    let got_after_lg = gr.logits_row()?
+                    assert first_after == ref_after20[k - 1u64][0]
+                    for step_i in 1u64..20u64 {
+                        let nxt = gr.step_greedy(tail20[step_i], false)?
+                        assert nxt == ref_after20[k - 1u64][step_i]
+                    }
+
+                    // Also check logits of step_logits(tail20[0]) against fresh pfx + cand[0..k] + tail20[0]
+                    if r == 8u64 {
+                        gr.reset()?
+                        let _ = gr.forward_chunked(pfx, 32u32, false, false)?
+                        let _ = gr.forward_chunked(cand[0..k], k.to_u32(), false, false)?
+                        let _ = gr.step_logits(tail20[0])?
+                        let ref_t0_lg = gr.logits_row()?
+                        assert inkg_rel_err(got_after_lg, ref_t0_lg) < 1e-4
+                    }
+                }
+            }
+
+            // 2. Checkpoint rollback after a mix of forward_rows + keep_rows + step_greedy!
+            gr.reset()?
+            let (reused0, comp0, am_p0) = gr.prefill_prompt(pfx, true, false)?
+            assert reused0 == 0u32 && comp0 == pfx.len().to_u32()
+            let want_p0_lg = gr.logits_row()?
+            let _ = gr.forward_rows(cand[0..6])?
+            gr.keep_rows(2u32)?
+            let _ = gr.step_greedy(10u32, false)?
+            let _ = gr.forward_rows(cand[2..7])?
+            gr.keep_rows(3u32)?
+            assert gr.can_rollback_to_checkpoint()
+            gr.rollback_to_checkpoint()?
+            assert gr.pos == pfx.len().to_u32()
+            assert gr.history_tokens.len() == pfx.len()
+            assert gr.read_argmax()? == am_p0
+            assert inkg_rel_err(gr.logits_row()?, want_p0_lg) < 1e-6
+            // Advancing after rollback must match a fresh run.
+            let _ = gr.forward_chunked(cand[0..3], 3u32, true, true)?
+            assert inkg_rel_err(gr.logits_row()?, ref_lg_k[2]) < 1e-4
+
+            // 3. Invalid keep_rows and failed forward_rows leave graph clean (no corrupt state).
+            gr.reset()?
+            let _ = gr.forward_chunked(pfx, 32u32, false, false)?
+            let _ = gr.forward_rows(cand[0..4])?
+            assert (try gr.keep_rows(0u32)) is .Err(_)
+            assert (try gr.keep_rows(5u32)) is .Err(_)
+            // Valid keep_rows(2) still works after rejected invalid k.
+            gr.keep_rows(2u32)?
+            assert gr.pos == 12u32
+            // Failed forward_rows (out-of-vocab token) must not advance pos or leave undo active.
+            assert (try gr.forward_rows([1u32, 99u32])) is .Err(_)
+            assert gr.pos == 12u32
+            assert (try gr.keep_rows(1u32)) is .Err(_)
+            // Graph continues cleanly after the rejected forward_rows.
+            assert gr.step_greedy(tail20[0], false)? == ref_after20[1][0]
+        }
+        gr.release()
+        run1?
+
+        // 4. Real SWA ring wrap (cap = 512 + 8 = 520) and right up to context end (ctx = 560)!
+        let gr_big = InkGraph.open(g, m, 560u32)?
+        let run2 = try {
+            let long_pfx: Vec<u32> = Vec.with_capacity<u32>(516u64)
+            for i in 0u32..516u32 { long_pfx.push(2u32 + (i * 7u32) % 25u32) }
+            let wrap_batch: Vec<u32> = [3u32, 9, 14, 20, 25, 6, 11, 17]
+            let post_toks: Vec<u32> = [4u32, 8, 12, 16, 20, 24, 5, 10]
+
+            // Reference: 516 + first 3 of wrap_batch + post_toks[0..5]
+            gr_big.reset()?
+            let _ = gr_big.forward_chunked(long_pfx, 512u32, false, false)?
+            let _ = gr_big.forward_chunked(wrap_batch[0..3], 3u32, true, true)?
+            let ref_wrap_am = gr_big.read_argmax()?
+            let _ = gr_big.step_logits(post_toks[0])?
+            let ref_post0_lg = gr_big.logits_row()?
+            let ref_post_seq: Vec<u32> = [gr_big.read_argmax()?]
+            for i in 1u64..5u64 { ref_post_seq.push(gr_big.step_greedy(post_toks[i], false)?) }
+
+            // Test: save checkpoint at pos=4, advance to 516, forward_rows(8) wraps ring (516+8=524 > 520 -> oldest_valid=4),
+            // keep_rows(3) -> pos=519, oldest_valid stays 4 so checkpoint at 4 (need_oldest=0) can NO LONGER roll back,
+            // while live continuation matches reference!
+            gr_big.reset()?
+            let (_, _, _) = gr_big.prefill_prompt(long_pfx[0..4], false, false)?
+            assert gr_big.can_rollback_to_checkpoint()
+            let _ = gr_big.forward_chunked(long_pfx[4..516], 512u32, false, false)?
+            assert gr_big.can_rollback_to_checkpoint() // pos=516 <= cap=520, oldest_valid=0 still
+            let wrap_ams = gr_big.forward_rows(wrap_batch)? // pos=524 > 520 -> cells 0..3 overwritten!
+            gr_big.keep_rows(3u32)? // back to pos=519, but cells 0..3 were overwritten!
+            assert gr_big.pos == 519u32
+            assert !gr_big.can_rollback_to_checkpoint() // oldest_valid stayed >= 4!
+            assert wrap_ams[2] == ref_wrap_am
+            assert gr_big.read_argmax()? == ref_wrap_am
+            let _ = gr_big.step_logits(post_toks[0])?
+            assert inkg_rel_err(gr_big.logits_row()?, ref_post0_lg) < 1e-4
+            assert gr_big.read_argmax()? == ref_post_seq[0]
+            for i in 1u64..5u64 {
+                assert gr_big.step_greedy(post_toks[i], false)? == ref_post_seq[i]
+            }
+
+            // Near context end: advance to pos = 552, forward_rows(8) hits exact ctx_len (560), keep_rows(2) -> 554, then fill to 560!
+            let fill_n = 552u64 - gr_big.pos.to_u64()
+            let filler: Vec<u32> = Vec.filled(fill_n, 7u32)
+            let _ = gr_big.forward_chunked(filler, 64u32, false, false)?
+            assert gr_big.pos == 552u32
+            let end_batch: Vec<u32> = [5u32, 10, 15, 20, 25, 2, 8, 13]
+            let _ = gr_big.forward_rows(end_batch)?
+            assert gr_big.pos == 560u32
+            gr_big.keep_rows(2u32)?
+            assert gr_big.pos == 554u32
+            let _ = gr_big.forward_rows(end_batch[2..8])?
+            assert gr_big.pos == 560u32
+            // Exceeding ctx_len must fail cleanly.
+            assert (try gr_big.forward_rows([1u32])) is .Err(_)
+            assert gr_big.pos == 560u32
+        }
+        gr_big.release()
+        m.release()
+        run2?
+    }
+}
+
+test "ink_graph synthetic: forward_rows_logits(1..8) softcap parity, no per-pass alloc, keep_rows(k) logits+argmax" {
+    provide { GpuSys, std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ink-rows-logits")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for q5 in [true, false] {
+            let path = dir.join("tiny_lg_${q5}.gguf")?
+            std.sys.Fs.write_atomic(path, build_tiny_ink_model_head(q5))?
+            let g = Gpu.open()?
+            let m = InkModel.open(g, path)?
+            let gr = InkGraph.open(g, m, 32u32)?
+            let run = try {
+                let pfx: Vec<u32> = [2u32, 7, 13, 19, 25, 4, 11, 17, 23, 3]
+                let cand: Vec<u32> = [9u32, 15, 21, 26, 5, 12, 18, 24]
+
+                // Reference: step_logits one by one after pfx (with softcap).
+                gr.small_rows = false
+                gr.reset()?
+                let _ = gr.forward_chunked(pfx, 32u32, false, false)?
+                let ref_rows: Vec<Vec<f32>> = []
+                let ref_ams: Vec<u32> = []
+                for t in cand {
+                    let am = gr.step_logits(t)?
+                    ref_ams.push(am)
+                    ref_rows.push(gr.logits_row()?)
+                }
+
+                // Test r = 1..8 with small_rows = true (and r = 4 with small_rows = false).
+                let alloc_before: u64 = 0u64
+                for r in 1u64..9u64 {
+                    gr.small_rows = true
+                    for k in 1u64..r + 1u64 {
+                        gr.reset()?
+                        let _ = gr.forward_chunked(pfx, 32u32, false, false)?
+                        if r == 1u64 && k == 1u64 { alloc_before = g.info(2) }
+                        let got_rows = gr.forward_rows_logits(cand[0..r])?
+                        assert g.info(2) == alloc_before
+                        assert got_rows.len() == r
+                        for i in 0u64..r {
+                            assert got_rows[i].len() == 27u64
+                            assert inkg_rel_err(got_rows[i], ref_rows[i]) < 1e-4
+                            assert inkg_argmax_f32(got_rows[i]) == ref_ams[i]
+                        }
+                        gr.keep_rows(k.to_u32())?
+                        assert gr.pos == (pfx.len() + k).to_u32()
+                        let kept_lg = gr.logits_row()?
+                        let kept_am = gr.read_argmax()?
+                        assert kept_am == ref_ams[k - 1u64]
+                        assert inkg_rel_err(kept_lg, got_rows[k - 1u64]) < 1e-6
+                        assert inkg_rel_err(kept_lg, ref_rows[k - 1u64]) < 1e-4
+                    }
+                }
+
+                // Also verify small_rows = false path and checkpoint saving after keep_rows(k).
+                gr.small_rows = false
+                gr.reset()?
+                let _ = gr.forward_chunked(pfx, 32u32, false, false)?
+                let sr_false_rows = gr.forward_rows_logits(cand[0..5])?
+                for i in 0u64..5u64 {
+                    assert inkg_rel_err(sr_false_rows[i], ref_rows[i]) < 1e-4
+                }
+                gr.keep_rows(3u32)?
+                gr.save_checkpoint(true, gr.read_argmax()?)?
+                let _ = gr.step_greedy(6u32, false)?
+                gr.rollback_to_checkpoint()?
+                assert gr.pos == 13u32
+                assert gr.read_argmax()? == ref_ams[2]
+                assert inkg_rel_err(gr.logits_row()?, ref_rows[2]) < 1e-4
+
+                // Reject 0 and 9 tokens cleanly.
+                gr.reset()?
+                let empty_toks: Vec<u32> = []
+                assert (try gr.forward_rows_logits(empty_toks)) is .Err(_)
+                assert (try gr.forward_rows_logits([1u32, 2, 3, 4, 5, 6, 7, 8, 9])) is .Err(_)
+            }
+            gr.release()
+            m.release()
+            run?
+        }
+    }
+}
+
+priv fn inkg_run_pair(
+    mut gr: InkGraph,
+    prompt: [u32],
+    max_n: u32,
+    eog: [u32],
+    ignore_eos: bool,
+    sp: SampleParams,
+    copy_m: u32,
+) -> (Vec<u32>, Vec<u32>, InkCopyStats, u32, u32, bool, bool) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let sampling = !sp.is_plain_greedy()
+    gr.set_eog(eog)?
+    gr.reset()?
+    let (_, _, am0) = gr.prefill_prompt(prompt, sampling, ignore_eos)?
+    let (plain_toks, _, _, hit0) = ink_decode_loop(mut gr, prompt, am0, max_n, eog, ignore_eos, sp, false, copy_m, .None)?
+    let pos0 = gr.pos
+
+    gr.reset()?
+    let (_, _, am1) = gr.prefill_prompt(prompt, sampling, ignore_eos)?
+    let (copy_toks, cstats, _, hit1) = ink_decode_loop(mut gr, prompt, am1, max_n, eog, ignore_eos, sp, true, copy_m, .None)?
+    let pos1 = gr.pos
+    (move plain_toks, move copy_toks, cstats, pos0, pos1, hit0, hit1)
+}
+
+test "ink_graph synthetic: copy-ahead greedy & sampled parity (heavy repeats, no repeats, mid-break, ring wrap, ctx end, eog-in-guess, CLI)" {
+    provide { GpuSys, std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ink-copy-loop")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("tiny_copy.gguf")?
+        // Large vocab (267) + ctx=600 so we can test no-repeats, heavy repeats, ring wrap (cap=520), ctx end, and CLI!
+        let raw_tok = build_tiny_ink_model_with_tok()
+        std.sys.Fs.write_atomic(path, raw_tok)?
+
+        let g = Gpu.open()?
+        let m = InkModel.open(g, path)?
+        let gr = InkGraph.open(g, m, 128u32)?
+        let run1 = try {
+            let eog: Vec<u32> = [266u32]
+            let greedy = SampleParams.greedy()
+
+            // 1. No-repeat prompt (all unique tokens 10..30): greedy copy-ahead OFF vs ON exact match.
+            let p_uniq: Vec<u32> = []
+            for i in 0u32..20u32 { p_uniq.push(10u32 + i) }
+            let (g_off, g_on, st_uniq, pos0, pos1, h0, h1) = inkg_run_pair(mut gr, p_uniq, 24u32, eog, true, greedy, 6u32)?
+            assert g_off == g_on && pos0 == pos1 && h0 == h1
+
+            // 2. Heavy-repeat prompt: embed a repeating pattern matching the model's generated stream
+            //    using m=2 (and also verify m=6 on a self-repeating prompt), so guesses are proposed and accepted!
+            //    First observe what the model generates from p_seed, then place repeated prefix+answer into p_rep
+            //    (plus an intentionally altered copy for mid-repeat break!).
+            let p_rep: Vec<u32> = []
+            for _ in 0u32..3u32 {
+                for t in g_off[0..10] { p_rep.push(t) }
+            }
+            for t in p_uniq[0..10] { p_rep.push(t) }
+            // Also test m=2 (forces frequent matches & both full and partial accepts / misses on synthetic weights!)
+            let (r_off, r_on, st_rep, rp0, rp1, rh0, rh1) = inkg_run_pair(mut gr, p_rep, 28u32, eog, true, greedy, 2u32)?
+            assert r_off == r_on && rp0 == rp1 && rh0 == rh1
+            // Also test with default m=6 on a prompt seeded directly with the model's own generated 6-grams!
+            // Build p_m6: put r_off[0..20] verbatim (plus a broken copy r_off[0..9]+99), then p_rep[0..12]
+            let p_m6: Vec<u32> = []
+            for t in r_off[0..18] { p_m6.push(t) }
+            p_m6.push(99u32)
+            for t in p_uniq[0..12] { p_m6.push(t) }
+            let (m6_off, m6_on, st_m6, m6p0, m6p1, _, _) = inkg_run_pair(mut gr, p_m6, 24u32, eog, true, greedy, 6u32)?
+            assert m6_off == m6_on && m6p0 == m6p1
+
+            // Verify guesses actually fired and accepted in st_rep (or on a repeating cycle with m=2)!
+            let p_cyc: Vec<u32> = []
+            for t in g_off { p_cyc.push(t) }
+            let (cyc_off, cyc_on, st_cyc, cp0, cp1, _, _) = inkg_run_pair(mut gr, p_cyc, 30u32, eog, true, greedy, 2u32)?
+            assert cyc_off == cyc_on && cp0 == cp1
+            assert st_rep.guesses > 0u64 || st_cyc.guesses > 0u64 || st_m6.guesses > 0u64
+
+            // 3. Repeat that breaks in the middle & accepted guesses on random weights:
+            let (mb_off, mb_on, st_mb, mbp0, mbp1, _, _) = inkg_run_pair(mut gr, p_rep, 24u32, eog, true, greedy, 1u32)?
+            assert mb_off == mb_on && mbp0 == mbp1
+            assert st_mb.guesses > 0u64
+            assert st_uniq.passes > 0u64
+
+            // 4. End token inside guesses: pick a generated token from mb_off (index 4..12) and mark it as EOG!
+            let eog_mid: Vec<u32> = [266u32, mb_off[6]]
+            let (eog_off, eog_on, _, ep0, ep1, _, _) = inkg_run_pair(mut gr, p_rep, 24u32, eog_mid, false, greedy, 1u32)?
+            assert eog_off == eog_on && ep0 == ep1
+            assert eog_off.len() <= 6u64
+
+            // 5. Up to the exact end of context (ctx = 128): prompt len 108, ask for 30 tokens -> hits ctx=128 at 20 tokens!
+            let p_end: Vec<u32> = Vec.with_capacity<u32>(108u64)
+            for i in 0u64..108u64 { p_end.push(r_off[i % r_off.len()]) }
+            let (ce_off, ce_on, st_ce, cep0, cep1, ceh0, ceh1) = inkg_run_pair(mut gr, p_end, 30u32, eog, true, greedy, 2u32)?
+            assert ce_off == ce_on && cep0 == 128u32 && cep1 == 128u32 && ceh0 && ceh1
+            assert st_ce.passes > 0u64
+
+            // 6. Sampled decoding with several seeds (temp=0.8, top_k=10, top_p=0.9, repeat_penalty=1.15)!
+            for seed in [1u64, 7u64, 42u64, 999u64] {
+                let sp = SampleParams {
+                    temperature: 0.8f32, top_k: 10u32, top_p: 0.9f32, min_p: 0.0f32,
+                    repeat_penalty: 1.15f32, repeat_last_n: 16u32, seed: seed,
+                }
+                let (s_off, s_on, st_s, sp0, sp1, sh0, sh1) = inkg_run_pair(mut gr, p_rep, 20u32, eog, true, sp, 1u32)?
+                assert s_off == s_on && sp0 == sp1 && sh0 == sh1
+                assert st_s.passes > 0u64
+            }
+        }
+        gr.release()
+        m.release()
+        run1?
+
+        // 6b. Default m = 6 heavy repeats, mid-repeat break, and sampled repeats on a biased 8-layer synthetic model.
+        let rep_path = dir.join("tiny_rep_m6.gguf")?
+        let g_rep = InkSynthGg.new(0x1234_5678_9ABC_DEF0u64)
+        g_rep.text("general.architecture", "inkling2_loop")
+        g_rep.u32("inkling2_loop.block_count", 8)
+        g_rep.u32("inkling2_loop.context_length", 128)
+        g_rep.u32("inkling2_loop.embedding_length", 256)
+        g_rep.u32("inkling2_loop.attention.head_count", 4)
+        g_rep.u32("inkling2_loop.attention.head_count_kv", 2)
+        g_rep.u32("inkling2_loop.attention.key_length", 128)
+        g_rep.u32("inkling2_loop.attention.value_length", 128)
+        g_rep.f32("inkling2_loop.attention.layer_norm_rms_epsilon", 0.000001f32)
+        g_rep.f32("inkling2_loop.attention.qk_clip", 22.627417f32)
+        g_rep.u32("inkling2_loop.attn_res.block_size", 2)
+        g_rep.u32("inkling2_loop.shortconv.l_cache", 4)
+        g_rep.u32("inkling2_loop.attention.relative_length", 16)
+        g_rep.u32("inkling2_loop.attention.relative_extent", 16)
+        g_rep.f32("inkling2_loop.attention.relative_clip", 8.0f32)
+        g_rep.u32("inkling2_loop.attention.log_scale_floor", 12)
+        g_rep.f32("inkling2_loop.attention.log_scale_alpha", 0.1f32)
+        g_rep.u32("inkling2_loop.vocab_size", 32)
+        g_rep.u32("inkling2_loop.vocab_size_unpadded", 27)
+        g_rep.u32("inkling2_loop.expert_count", 4)
+        g_rep.u32("inkling2_loop.expert_used_count", 2)
+        g_rep.u32("inkling2_loop.expert_feed_forward_length", 64)
+        g_rep.f32("inkling2_loop.activation.situ_beta", 4.0f32)
+        g_rep.f32("inkling2_loop.activation.situ_linear_beta", 25.0f32)
+        g_rep.f32("inkling2_loop.expert_weights_scale", 2.0f32)
+        g_rep.f32("inkling2_loop.final_logit_softcapping", 30.0f32)
+        g_rep.u32("inkling2_loop.attention.sliding_window", 8)
+        let swa_r: [bool; 8] = [true, false, true, false, true, false, true, false]
+        g_rep.bools("inkling2_loop.attention.sliding_window_pattern", swa_r)
+        g_rep.u32("inkling2_loop.loop.start", 2)
+        g_rep.u32("inkling2_loop.loop.end", 6)
+        g_rep.u32("inkling2_loop.loop.count", 3)
+        g_rep.u32("inkling2_loop.loop.gate_rank", 16)
+        let rtoks: Vec<str> = []
+        for t in 0u32..27u32 { rtoks.push("t$t") }
+        g_rep.strs("tokenizer.ggml.tokens", rtoks)
+        g_rep.u32("tokenizer.ggml.eos_token_id", 0)
+        g_rep.u32("tokenizer.ggml.bos_token_id", 1)
+        g_rep.add_f32("token_embd.weight", [256u64, 32u64], 0.5f32, 0.02f32)
+        g_rep.add_f32("token_embd_norm.weight", [256u64], 1.0f32, 0.01f32)
+        g_rep.push_meta("output.weight", 0u32, [256u64, 32u64])
+        for row in 0u32..32u32 {
+            let v = if row == 5u32 { 0.8f32 } else if row == 6u32 { 0.72f32 } else { -0.2f32 }
+            for _ in 0u32..256u32 { g_rep.data.push_u32_le(v.to_bits()) }
+        }
+        g_rep.pad32()
+        g_rep.add_f32("output_norm.weight", [256u64], 1.0f32, 0.01f32)
+        g_rep.add_f32("output_res_query.weight", [256u64], 0.0f32, 0.05f32)
+        for l in 0u32..8u32 {
+            let p = "blk.$l."
+            let swa = swa_r[l.to_u64()]
+            let ext: u64 = if swa { 8u64 } else { 16u64 }
+            g_rep.add_f32("${p}attn_q.weight", [256u64, 512u64], 0.0f32, 0.02f32)
+            g_rep.add_f32("${p}attn_k.weight", [256u64, 256u64], 0.0f32, 0.02f32)
+            g_rep.add_f32("${p}attn_v.weight", [256u64, 256u64], 0.0f32, 0.02f32)
+            g_rep.add_f32("${p}attn_output.weight", [512u64, 256u64], 0.0f32, 0.02f32)
+            g_rep.add_f32("${p}attn_gate.weight", [256u64, 512u64], 0.0f32, 0.02f32)
+            g_rep.add_f32("${p}attn_q_clip.weight", [128u64, 4u64], 1.0f32, 0.05f32)
+            g_rep.add_f32("${p}attn_sink_proj.weight", [256u64, 4u64], 0.0f32, 0.02f32)
+            g_rep.add_f32("${p}attn_rel.weight", [256u64, 64u64], 0.0f32, 0.02f32)
+            g_rep.add_f32("${p}attn_rel_bias.weight", [16u64, ext], 0.0f32, 0.02f32)
+            g_rep.add_f32("${p}attn_rel_clip.weight", [16u64, 4u64], 1.0f32, 0.05f32)
+            g_rep.add_f32("${p}attn_k_conv.weight", [4u64, 256u64], 0.0f32, 0.05f32)
+            g_rep.add_f32("${p}attn_v_conv.weight", [4u64, 256u64], 0.0f32, 0.05f32)
+            g_rep.add_f32("${p}attn_post_conv.weight", [4u64, 256u64], 0.0f32, 0.05f32)
+            g_rep.add_f32("${p}ffn_post_conv.weight", [4u64, 256u64], 0.0f32, 0.05f32)
+            if swa {
+                g_rep.add_f32("${p}attn_norm.weight", [256u64], 1.0f32, 0.01f32)
+            } else {
+                g_rep.add_f32("${p}attn_q_inp_norm.weight", [256u64], 1.0f32, 0.01f32)
+                g_rep.add_f32("${p}attn_k_inp_norm.weight", [256u64], 1.0f32, 0.01f32)
+                g_rep.add_f32("${p}attn_v_inp_norm.weight", [256u64], 1.0f32, 0.01f32)
+                g_rep.add_f32("${p}attn_k_conv_proj.weight", [256u64, 8u64], 0.0f32, 0.02f32)
+                g_rep.add_f32("${p}attn_v_conv_proj.weight", [256u64, 8u64], 0.0f32, 0.02f32)
+            }
+            if l > 0u32 {
+                if swa { g_rep.add_f32("${p}attn_res_query.weight", [256u64], 0.0f32, 0.05f32) }
+                else { g_rep.add_f32("${p}attn_res_query.weight", [256u64, 3u64], 0.0f32, 0.05f32) }
+            }
+            g_rep.add_f32("${p}ffn_res_query.weight", [256u64], 0.0f32, 0.05f32)
+            g_rep.add_f32("${p}ffn_norm.weight", [256u64], 1.0f32, 0.01f32)
+            g_rep.add_f32("${p}ffn_gate_inp.weight", [256u64, 4u64], 0.0f32, 0.05f32)
+            g_rep.add_f32("${p}exp_probs_b.bias", [4u64], 0.0f32, 0.02f32)
+            g_rep.add_iq3_xxs("${p}ffn_gate_up_exps.weight", [256u64, 128u64, 4u64])
+            g_rep.add_q2_0("${p}ffn_down_exps.weight", [64u64, 256u64, 4u64])
+            if l >= 2u32 && l < 6u32 {
+                g_rep.add_f32("${p}loop_msg_query.weight", [256u64, 4u64], 0.0f32, 0.05f32)
+                for ch in ["q", "k", "v", "ffn"] {
+                    g_rep.add_f32("${p}loop_${ch}_ctrl_down.weight", [512u64, 16u64], 0.0f32, 0.02f32)
+                    g_rep.add_f32("${p}loop_${ch}_ctrl_gain.weight", [16u64, 256u64], 0.0f32, 0.02f32)
+                    g_rep.add_f32("${p}loop_${ch}_ctrl_forget.weight", [16u64, 256u64], 0.0f32, 0.02f32)
+                }
+            }
+        }
+        std.sys.Fs.write_atomic(rep_path, g_rep.build())?
+        let m_r = InkModel.open(g, rep_path)?
+        let gr_r = InkGraph.open(g, m_r, 128u32)?
+        let run_r = try {
+            let p_h: Vec<u32> = Vec.filled(20u64, 5u32)
+            let (h_off, h_on, st_h, hp0, hp1, _, _) = inkg_run_pair(mut gr_r, p_h, 30u32, [0u32], true, SampleParams.greedy(), 6u32)?
+            assert h_off == h_on && hp0 == hp1
+            assert st_h.accepted >= 15u64 && st_h.tokens > st_h.passes * 2u64
+
+            // Mid-repeat break at default m = 6: [1,2,3,4,5,5] appears at 0 followed by [5, 9, 8, 7],
+            // then prompt ends with [1,2,3,4,5] + first_tok=5 -> guesses [5, 9] -> 1 right, 2nd wrong -> keep_rows(2)!
+            let p_brk: Vec<u32> = [1u32, 2, 3, 4, 5, 5, 5, 9, 8, 7, 11, 12, 1, 2, 3, 4, 5]
+            let (b_off, b_on, st_b, bp0, bp1, _, _) = inkg_run_pair(mut gr_r, p_brk, 16u32, [0u32], true, SampleParams.greedy(), 6u32)?
+            assert b_off == b_on && bp0 == bp1
+            assert st_b.guesses > 0u64 && st_b.accepted > 0u64 && st_b.accepted < st_b.guesses
+
+            for seed in [3u64, 19u64, 77u64] {
+                let sp_r = SampleParams {
+                    temperature: 1.0f32, top_k: 4u32, top_p: 1.0f32, min_p: 0.0f32,
+                    repeat_penalty: 1.05f32, repeat_last_n: 8u32, seed: seed,
+                }
+                let (sr_off, sr_on, st_sr, srp0, srp1, _, _) = inkg_run_pair(mut gr_r, p_h, 20u32, [0u32], true, sp_r, 6u32)?
+                assert sr_off == sr_on && srp0 == srp1
+                assert st_sr.guesses > 0u64
+            }
+            // EOG inside m = 6 guesses (sampled emits 5s then 6 -> mark 6 as EOG, stops inside guesses identically!).
+            let sp_eog = SampleParams {
+                temperature: 1.0f32, top_k: 4u32, top_p: 1.0f32, min_p: 0.0f32,
+                repeat_penalty: 1.05f32, repeat_last_n: 8u32, seed: 3u64,
+            }
+            let (se_off, se_on, _, sep0, sep1, _, _) = inkg_run_pair(mut gr_r, p_h, 20u32, [0u32, 6u32], false, sp_eog, 6u32)?
+            assert se_off == se_on && sep0 == sep1
+        }
+        gr_r.release()
+        m_r.release()
+        run_r?
+
+        // 7. Across real SWA ring wrap (ctx=560, max_chunk=512, window=8, cap=520)!
+        let wrap_path = dir.join("tiny_copy_wrap.gguf")?
+        std.sys.Fs.write_atomic(wrap_path, build_tiny_ink_model_ex(true, 600u32))?
+        let m_w = InkModel.open(g, wrap_path)?
+        let gr_w = InkGraph.open(g, m_w, 560u32)?
+        let run2 = try {
+            let eog_w: Vec<u32> = [0u32]
+            let p_wrap: Vec<u32> = Vec.with_capacity<u32>(514u64)
+            // Cover all 26 non-EOG tokens repeatedly so 1-gram and 2-gram matches fire across pos 514..538 (crossing cap=520)!
+            for i in 0u32..514u32 { p_wrap.push(1u32 + (i % 26u32)) }
+            let (w_off, w_on, st_w, wp0, wp1, _, _) = inkg_run_pair(mut gr_w, p_wrap, 24u32, eog_w, true, SampleParams.greedy(), 1u32)?
+            assert w_off == w_on && wp0 == wp1 && wp0 > 520u32
+            assert st_w.guesses > 0u64
+
+            let sp_w = SampleParams {
+                temperature: 0.7f32, top_k: 8u32, top_p: 0.9f32, min_p: 0.0f32,
+                repeat_penalty: 1.1f32, repeat_last_n: 32u32, seed: 123u64,
+            }
+            let (ws_off, ws_on, st_ws, wsp0, wsp1, _, _) = inkg_run_pair(mut gr_w, p_wrap, 16u32, eog_w, true, sp_w, 1u32)?
+            assert ws_off == ws_on && wsp0 == wsp1 && wsp0 > 520u32
+            assert st_ws.guesses > 0u64
+        }
+        gr_w.release()
+        m_w.release()
+        run2?
+
+        // 8. End-to-end CLI smoke test for ink-run --copy-ahead and ink-bench --copy-ahead.
+        ink_run_cmd(["ink-run", "--model", path.clone(), "--prompt", "abcabcabcabc", "--raw", "--n", "12", "--ctx", "64", "--ignore-eos", "--copy-ahead"])?
+        ink_run_cmd(["ink-run", "--model", path.clone(), "--prompt", "abcabcabcabc", "--raw", "--n", "12", "--ctx", "64", "--ignore-eos", "--temp", "0.8", "--seed", "7", "--copy-ahead"])?
+        ink_bench_cmd(["ink-bench", "--model", path, "--prompt-tokens", "16", "--n", "12", "--ctx", "64", "--copy-ahead"])?
     }
 }

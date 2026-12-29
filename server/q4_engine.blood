@@ -1,0 +1,237 @@
+/// Qwen4 (`qwen4exp`) backend for `llama-blood-server`: one request at a time while others wait in line.
+/// It goes on from the last prompt or answer when the next prompt repeats it, reads long prompts chunk by chunk,
+/// uses guess-ahead for greedy requests, and splits thinking from the answer by token ID.
+namespace llama_blood_server
+
+pub struct Q4Backend {
+    pub gr: bcpp.Q4Graph
+    pub model: bcpp.Q4Model
+    pub active_id: u64
+    /// Keeps the times it has measured from one request to the next.
+    priv ctrl: bcpp.Q4DraftCtrl
+    priv think_open: u32
+    priv think_close: u32
+    /// Where the prompt stands. `begun` is false until the graph has been asked what it still holds.
+    priv begun: bool
+    priv read: u64
+    priv prompt_done: bool
+    priv thinking: bool
+    /// Newlines at the start of the thinking part and of the answer belong to the template, not to the text.
+    priv at_start: bool
+    priv last: u32
+    priv cached_tokens: u64
+    priv prompt_ns: u64
+    priv decode_ns: u64
+}
+
+/// Opens a `qwen4exp` model and its graph.
+pub fn open_q4_engine(
+    path: str, ctx: u32, agents: u32, template: str, no_think: bool, kv_dir: str,
+) -> (Host, Q4Backend, u32) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    if agents > 1u32 { fail bcpp.GpuError { message: "qwen4exp serves one request at a time; --agents above 1 does not apply (got $agents)" } }
+    if !kv_dir.is_empty() { fail bcpp.GpuError { message: "qwen4exp keeps the last conversation in memory; --kv-cache-dir does not apply" } }
+    if template != "" && template != "qwen4" { fail bcpp.GpuError { message: "qwen4exp needs the chat template qwen4, got $template" } }
+    let g = bcpp.Gpu.open()?
+    let m = bcpp.Q4Model.open(g, path)?
+    let prep = try {
+        let tok = bcpp.Tokenizer.from_head(m.head)?
+        tok.check_model(m.config.n_vocab)?
+        let .Some(open) = tok.special_id("<think>") else { fail bcpp.GpuError { message: "this vocabulary has no special token <think>" } }
+        let .Some(close) = tok.special_id("</think>") else { fail bcpp.GpuError { message: "this vocabulary has no special token </think>" } }
+        let trained = m.config.context_length
+        let most = if trained > 0u32 { std.num.min(ctx, trained) } else { ctx }
+        let gr = bcpp.Q4Graph.open(g, m, most)?
+        let eog = try { gr.set_eog(tok.eog)? }
+        if eog is .Err(err) {
+            gr.release()
+            fail bcpp.GpuError { message: err.message.clone() }
+        }
+        if gr.mtp_error is .Some(why) { std.sys.Stdio.eprintln("guess-ahead is off: $why") }
+        let widest: u64 = 1
+        for t in tok.vocab { widest = std.num.max(widest, t.len()) }
+        let host = Host {
+            tok: move tok, style: bcpp.ChatStyle.Qwen4, model: model_name(path), no_think: no_think, ctx: most, widest: widest,
+            // As `q4-run`: greedy unless the request sets a temperature, because guess-ahead needs greedy.
+            default_sp: .Some(bcpp.SampleParams {
+                temperature: 0.0f32, top_k: 20u32, top_p: 0.95f32, min_p: 0.05f32, repeat_penalty: 1.0f32, repeat_last_n: 64u32, seed: 0u64,
+            }),
+        }
+        (move host, move gr, open, close, most)
+    }
+    if prep is .Err(err) {
+        m.release()
+        fail bcpp.GpuError { message: err.message.clone() }
+    }
+    let (host, gr, open, close, most) = prep?
+    let draft = if gr.has_mtp { bcpp.Q4_DEFAULT_DRAFT } else { 0u32 }
+    let backend = Q4Backend {
+        gr: move gr, model: move m, active_id: 0, ctrl: bcpp.Q4DraftCtrl.new(draft),
+        think_open: open, think_close: close, begun: false, read: 0, prompt_done: false,
+        thinking: false, at_start: true, last: 0, cached_tokens: 0, prompt_ns: 0, decode_ns: 0,
+    }
+    (move host, move backend, most)
+}
+
+pub fn Q4Backend.release(mut q: Q4Backend) needs { bcpp.GpuSys } {
+    q.gr.release()
+    q.model.release()
+}
+
+/// Called when a client disconnects or a request is over. The graph keeps what it has read.
+pub fn Q4Backend.drop(mut q: Q4Backend, id: u64) { if q.active_id == id { q.active_id = 0 } }
+
+priv fn q4_find(gens: [Gen], id: u64) -> Option<u64> {
+    if id == 0 { return .None }
+    for i in 0u64..gens.len() { if gens[i].id == id && gens[i].phase == Phase.Running { return .Some(i) } }
+    .None
+}
+
+/// The oldest waiting request, now running.
+priv fn Q4Backend.start_next(mut q: Q4Backend, mut gens: Vec<Gen>) -> Option<u64> {
+    for i in 0u64..gens.len() {
+        if gens[i].phase != Phase.Waiting { continue }
+        gens[i].phase = Phase.Running
+        q.active_id = gens[i].id
+        q.begun = false
+        q.read = 0
+        q.prompt_done = false
+        q.thinking = gens[i].thinks
+        q.at_start = true
+        q.last = 0
+        q.cached_tokens = 0
+        q.prompt_ns = 0
+        q.decode_ns = 0
+        return .Some(i)
+    }
+    .None
+}
+
+/// Sends decoded text to the part of the reply it belongs to.
+priv fn Q4Backend.say(mut q: Q4Backend, mut g: Gen, text: str) {
+    let s: str = text.clone()
+    if q.at_start {
+        while s.starts_with("\n") { s = s[1..s.len()].clone() }
+        if s.is_empty() { return }
+        q.at_start = false
+    }
+    if q.thinking {
+        g.reply.thinking_text(s)
+        return
+    }
+    let evs = g.filter.push(s)
+    for ev in evs { g.reply.event(ev) }
+}
+
+priv fn Q4Backend.finish(mut q: Q4Backend, mut g: Gen, why: Finish) {
+    let tail = g.dec.finish()
+    q.say(mut g, tail)
+    let rest = g.filter.finish()
+    for ev in rest { g.reply.event(ev) }
+    g.reply.cached_tokens = q.cached_tokens
+    g.reply.timings = .Some(Timings {
+        cache_n: q.cached_tokens,
+        prompt_n: q.read - q.cached_tokens,
+        prompt_ns: q.prompt_ns,
+        predicted_n: g.reply.made,
+        predicted_ns: q.decode_ns,
+    })
+    g.reply.end(why)
+    g.phase = Phase.Done
+    q.active_id = 0
+}
+
+/// Adds token `t` to the reply. True when the reply is over.
+priv fn Q4Backend.accept(mut q: Q4Backend, mut g: Gen, tok: bcpp.Tokenizer, t: u32) -> bool {
+    if tok.is_eog(t) {
+        q.finish(mut g, Finish.Stop)
+        return true
+    }
+    g.reply.made += 1
+    q.last = t
+    if t == q.think_close && q.thinking || t == q.think_open && !q.thinking {
+        let rest = g.dec.finish()
+        q.say(mut g, rest)
+        g.dec = bcpp.Utf8Decoder.new()
+        q.thinking = !q.thinking
+        q.at_start = true
+    } else {
+        let text = g.dec.push(tok.token_bytes(t))
+        q.say(mut g, text)
+    }
+    if g.filter.hit.clone() is .Some(s) {
+        q.finish(mut g, Finish.StopString(s))
+        return true
+    }
+    if g.reply.made >= g.limit.to_u64() {
+        q.finish(mut g, Finish.Length)
+        return true
+    }
+    false
+}
+
+/// Reads one chunk of the prompt. After the last one it makes the first token of the reply.
+priv fn Q4Backend.step_prompt(mut q: Q4Backend, mut g: Gen, tok: bcpp.Tokenizer) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let t0 = std.perf.now_ns()
+    let p = g.prompt.view_of()
+    if !q.begun {
+        q.read = q.gr.turn_begin(p)?
+        q.cached_tokens = q.read
+        g.reply.cached_tokens = q.read
+        q.begun = true
+    }
+    let first = q.gr.turn_first()
+    if q.read < p.len() {
+        let (end, _) = q.gr.turn_chunk(p, q.read)?
+        q.read = end
+        if end == p.len() { first = q.gr.turn_done(false)? }
+    }
+    let t1 = std.perf.now_ns()
+    q.prompt_ns += t1 - t0
+    if q.read < p.len() { return }
+    q.prompt_done = true
+    if g.sampler is .Some(_) {
+        let row = q.gr.logits_row()?
+        first = draw(mut g, mut row)?
+    }
+    q.decode_ns += std.perf.now_ns() - t1
+    let _ = q.accept(mut g, tok, first)
+}
+
+/// Makes one token, or several when guess-ahead was right.
+priv fn Q4Backend.step_reply(mut q: Q4Backend, mut g: Gen, tok: bcpp.Tokenizer) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    if q.gr.pos >= q.gr.ctx_len {
+        q.finish(mut g, Finish.Length)
+        return
+    }
+    let t0 = std.perf.now_ns()
+    let made: Vec<u32> = []
+    if g.sampler is .Some(_) {
+        let _ = q.gr.step(q.last)?
+        let row = q.gr.logits_row()?
+        made.push(draw(mut g, mut row)?)
+    } else {
+        let left = std.num.min(g.limit.to_u64() - g.reply.made, 1_000_000u64).to_u32()
+        let (got, _) = q.ctrl.step_round(mut q.gr, q.last, left, false)?
+        made = move got
+    }
+    q.decode_ns += std.perf.now_ns() - t0
+    for t in made { if q.accept(mut g, tok, t) { return } }
+}
+
+/// Runs one prompt chunk or one reply step. False when there is nothing to do.
+pub fn Q4Backend.step(mut q: Q4Backend, mut gens: Vec<Gen>, tok: bcpp.Tokenizer) -> bool needs { bcpp.GpuSys, std.sys.Fs } {
+    let found = q4_find(gens, q.active_id)
+    if found is .None { found = q.start_next(mut gens) }
+    let .Some(i) = found else { return false }
+    let res = try {
+        if q.prompt_done { q.step_reply(mut gens[i], tok)? } else { q.step_prompt(mut gens[i], tok)? }
+    }
+    if res is .Err(err) {
+        if gens[i].phase == Phase.Running { q.finish(mut gens[i], Finish.Error(err.message.clone())) }
+        // The graph may be half way through a step. The next request starts from nothing.
+        q.active_id = 0
+        q.gr.clear_checkpoint()
+        let _ = try q.gr.reset()
+    }
+    true
+}

@@ -419,3 +419,443 @@ test "ink fast moe multi-row timing" {
         assert report.len() > 0u64
     }
 }
+
+priv fn inkf_block_bytes(ggml_type: u32) -> u64 {
+    match ggml_type {
+        19 => 50u64
+        29 => 56u64
+        16 => 66u64
+        17 => 74u64
+        22 => 82u64
+        18 => 98u64
+        20 => 18u64
+        42 => 18u64
+        _ => 18u64
+    }
+}
+
+priv fn inkf_fill_quant_blocks(buf: Buf, n_bytes: u64, ggml_type: u32, seed: u32) needs { GpuSys } fails { GpuError } {
+    let bb = inkf_block_bytes(ggml_type)
+    let n_blks_chunk = (262144u64 / bb)
+    let chunk = n_blks_chunk * bb
+    let pat: Vec<u8> = Vec.with_capacity<u8>(chunk)
+    let st: u64 = seed.to_u64()
+    for blk in 0u64..n_blks_chunk {
+        for j in 0u64..bb {
+            st = (st * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+            let b = ((st >> 16u64) & 0xFFu64).to_u8()
+            if ggml_type == 29u32 && j >= 48u64 && (j % 2u64) == 1u64 {
+                // IQ1_M packs fp16 d in top nibble of 4 ushorts at bytes 48..55: keep exponent modest (0x2000..0x2FFF)
+                let nib = if j == 55u64 { 0x20u8 } else { b & 0x70u8 }
+                pat.push((b & 0x0Fu8) | nib)
+            } else if ggml_type != 29u32 && j == 1u64 {
+                // High byte of fp16 d: sign bit | exponent 6..11 (finite small scale, never NaN/Inf)
+                pat.push((b & 0x83u8) | 0x20u8)
+            } else {
+                pat.push(b)
+            }
+        }
+    }
+    let off: u64 = 0u64
+    while off < n_bytes {
+        let rem = n_bytes - off
+        let len = if rem < chunk { rem } else { chunk }
+        buf.write(off, pat[0u64..len])?
+        off += len
+    }
+}
+
+priv fn inkf_read_f32s(b: Buf, count: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.filled(count * 4u64, 0u8)
+    b.read(0, mut raw)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    for i in 0u64..count { out.push(f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64))) }
+    out
+}
+
+priv fn inkf_read_u32s(b: Buf, count: u64) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.filled(count * 4u64, 0u8)
+    b.read(0, mut raw)?
+    let out: Vec<u32> = Vec.with_capacity<u32>(count)
+    for i in 0u64..count { out.push(std.bytes.load_u32_le(raw, i * 4u64)) }
+    out
+}
+
+priv fn inkf_rel_l2(a: [f32], b: [f32]) -> f64 {
+    assert a.len() == b.len()
+    let d2: f64 = 0.0
+    let r2: f64 = 0.0
+    for i in 0u64..a.len() {
+        let av = a[i].to_f64()
+        let bv = b[i].to_f64()
+        assert std.f64.is_finite(av) && std.f64.is_finite(bv)
+        let d = av - bv
+        d2 += d * d
+        r2 += bv * bv
+    }
+    if r2 == 0.0 { std.f64.sqrt(d2) } else { std.f64.sqrt(d2 / r2) }
+}
+
+priv fn inkf_check_moe_sb_case(
+    g: Gpu, moe: InkMoe, mw: InkMoeWeights, sc_old: InkMoeScratch, sc_new: InkMoeScratch,
+    x_buf: Buf, y_old: Buf, y_new: Buf, n_rows: u32,
+) needs { GpuSys } fails { GpuError } {
+    let moe_old = moe
+    moe_old.small_rows = false
+    let moe_new = moe
+    moe_new.small_rows = true
+    let e = g.begin()?
+    moe_old.enc(e, mw, sc_old, At { buf: x_buf, off: 0 }, At { buf: y_old, off: 0 }, n_rows)?
+    e.barrier()?
+    moe_new.enc(e, mw, sc_new, At { buf: x_buf, off: 0 }, At { buf: y_new, off: 0 }, n_rows)?
+    e.barrier()?
+    e.submit()?
+    let _ = e.wait()?
+
+    let n_ent = n_rows.to_u64() * mw.n_used.to_u64()
+    let n_out = n_rows.to_u64() * mw.router.n_in.to_u64()
+    let ids_old = inkf_read_u32s(sc_old.ids, n_ent)?
+    let ids_new = inkf_read_u32s(sc_new.ids, n_ent)?
+    for i in 0u64..n_ent {
+        assert ids_new[i] == ids_old[i]
+    }
+    let w_old = inkf_read_f32s(sc_old.weights, n_ent)?
+    let w_new = inkf_read_f32s(sc_new.weights, n_ent)?
+    assert inkf_rel_l2(w_new, w_old) < 1e-6
+    let yo = inkf_read_f32s(y_old, n_out)?
+    let yn = inkf_read_f32s(y_new, n_out)?
+    assert inkf_rel_l2(yn, yo) < 1e-5
+}
+
+test "ink moe small-batch 2..8 matches old grouped path for all 8 type pairs and edge cases" {
+    provide { GpuSys, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let mm = InkMm.open(g)?
+        let moe = InkMoe.open(g, mm)?
+
+        let n_embd: u32 = 2304
+        let n_ff: u32 = 1152
+        let n_exp: u32 = 128
+        let n_used: u32 = 8
+        let max_rows: u32 = 8
+
+        let rt_buf = g.buffer(n_exp.to_u64() * n_embd.to_u64() * 4u64)?
+        let bi_buf = g.buffer(n_exp.to_u64() * 4u64)?
+        let x_buf = g.buffer(max_rows.to_u64() * n_embd.to_u64() * 4u64)?
+        let y_old = g.buffer(max_rows.to_u64() * n_embd.to_u64() * 4u64)?
+        let y_new = g.buffer(max_rows.to_u64() * n_embd.to_u64() * 4u64)?
+        let sc_old = InkMoeScratch.open(g, max_rows, n_exp, n_used, n_embd, n_ff)?
+        let sc_new = InkMoeScratch.open(g, max_rows, n_exp, n_used, n_embd, n_ff)?
+
+        // Random router, bias, and x inputs (partial sharing across rows)
+        let st: u64 = 0x1234_5678u64
+        let rt_v: Vec<f32> = Vec.with_capacity<f32>(n_exp.to_u64() * n_embd.to_u64())
+        for _ in 0u64..(n_exp.to_u64() * n_embd.to_u64()) {
+            st = (st * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+            rt_v.push(((st >> 16).to_f32() / 32768.0f32 - 1.0f32) * 0.05f32)
+        }
+        rt_buf.write(0, inkf_f32s_to_bytes(rt_v))?
+
+        let bi_v: Vec<f32> = Vec.with_capacity<f32>(n_exp.to_u64())
+        for i in 0u32..n_exp {
+            bi_v.push(((i % 13u32).to_f32() - 6.0f32) * 0.03f32)
+        }
+        bi_buf.write(0, inkf_f32s_to_bytes(bi_v))?
+
+        let xv: Vec<f32> = Vec.with_capacity<f32>(max_rows.to_u64() * n_embd.to_u64())
+        for i in 0u64..(max_rows.to_u64() * n_embd.to_u64()) {
+            st = (st * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+            xv.push(((st >> 16).to_f32() / 32768.0f32 - 1.0f32) * 0.25f32)
+        }
+        x_buf.write(0, inkf_f32s_to_bytes(xv))?
+
+        let pairs: [(u32, u32); 8] = [
+            (19u32, 42u32), // IQ1_S + Q2_0
+            (29u32, 42u32), // IQ1_M + Q2_0
+            (16u32, 20u32), // IQ2_XXS + IQ4_NL
+            (16u32, 42u32), // IQ2_XXS + Q2_0
+            (17u32, 20u32), // IQ2_XS + IQ4_NL
+            (22u32, 20u32), // IQ2_S + IQ4_NL
+            (22u32, 42u32), // IQ2_S + Q2_0
+            (18u32, 20u32), // IQ3_XXS + IQ4_NL
+        ]
+
+        // 1. All 8 real-shape pairs across r = 2..8
+        for pr in pairs {
+            let gu_rb = ink_row_bytes(pr.0, n_embd)?
+            let dn_rb = ink_row_bytes(pr.1, n_ff)?
+            let gu_bytes = n_exp.to_u64() * 2u64 * n_ff.to_u64() * gu_rb.to_u64()
+            let dn_bytes = n_exp.to_u64() * n_embd.to_u64() * dn_rb.to_u64()
+            let gu_buf = g.buffer(gu_bytes)?
+            let dn_buf = g.buffer(dn_bytes)?
+            inkf_fill_quant_blocks(gu_buf, gu_bytes, pr.0, pr.0 * 37u32 + 11u32)?
+            inkf_fill_quant_blocks(dn_buf, dn_bytes, pr.1, pr.1 * 41u32 + 13u32)?
+            let mw = InkMoeWeights {
+                router_buf: rt_buf,
+                router: TensorRef { off: 0, ggml_type: 0, n_in: n_embd, n_out: n_exp, row_bytes: n_embd * 4u32 },
+                bias: At { buf: bi_buf, off: 0 },
+                has_bias: true,
+                gate_up_buf: gu_buf,
+                gate_up: TensorRef { off: 0, ggml_type: pr.0, n_in: n_embd, n_out: 2u32 * n_ff, row_bytes: gu_rb },
+                down_buf: dn_buf,
+                down: TensorRef { off: 0, ggml_type: pr.1, n_in: n_ff, n_out: n_embd, row_bytes: dn_rb },
+                n_experts: n_exp,
+                n_used: n_used,
+                weight_scale: 8.0f32,
+                situ_beta: 4.0f32,
+                situ_linear_beta: 25.0f32,
+            }
+            for nr in 2u32..9u32 {
+                inkf_check_moe_sb_case(g, moe, mw, sc_old, sc_new, x_buf, y_old, y_new, nr)?
+            }
+            gu_buf.release()
+            dn_buf.release()
+        }
+
+        // 2. Routing edge cases on real shape (IQ3_XXS + Q2_0):
+        //    (a) Exact ties between experts (zero router + tied bias groups)
+        //    (b) All rows choosing the exact same 8 experts (nr = r for all 8 tiles)
+        //    (c) All rows choosing completely disjoint experts (nr = 1 for all 8*r tiles)
+        //    (d) No bias (has_bias = false)
+        let gu_rb = ink_row_bytes(18u32, n_embd)?
+        let dn_rb = ink_row_bytes(42u32, n_ff)?
+        let gu_buf = g.buffer(n_exp.to_u64() * 2u64 * n_ff.to_u64() * gu_rb.to_u64())?
+        let dn_buf = g.buffer(n_exp.to_u64() * n_embd.to_u64() * dn_rb.to_u64())?
+        inkf_fill_quant_blocks(gu_buf, n_exp.to_u64() * 2u64 * n_ff.to_u64() * gu_rb.to_u64(), 18u32, 99u32)?
+        inkf_fill_quant_blocks(dn_buf, n_exp.to_u64() * n_embd.to_u64() * dn_rb.to_u64(), 42u32, 101u32)?
+        let mw_e = InkMoeWeights {
+            router_buf: rt_buf,
+            router: TensorRef { off: 0, ggml_type: 0, n_in: n_embd, n_out: n_exp, row_bytes: n_embd * 4u32 },
+            bias: At { buf: bi_buf, off: 0 },
+            has_bias: true,
+            gate_up_buf: gu_buf,
+            gate_up: TensorRef { off: 0, ggml_type: 18u32, n_in: n_embd, n_out: 2u32 * n_ff, row_bytes: gu_rb },
+            down_buf: dn_buf,
+            down: TensorRef { off: 0, ggml_type: 42u32, n_in: n_ff, n_out: n_embd, row_bytes: dn_rb },
+            n_experts: n_exp,
+            n_used: n_used,
+            weight_scale: 8.0f32,
+            situ_beta: 4.0f32,
+            situ_linear_beta: 25.0f32,
+        }
+
+        // (a) Ties: zero router so all logits = 0, bias has ties across many experts
+        let z_rt: Vec<f32> = Vec.filled(n_exp.to_u64() * n_embd.to_u64(), 0.0f32)
+        rt_buf.write(0, inkf_f32s_to_bytes(z_rt))?
+        let tie_bi: Vec<f32> = Vec.filled(n_exp.to_u64(), 0.0f32)
+        for idx in [3u64, 19, 35, 51, 67, 83, 99, 115, 7, 23, 39, 55] { tie_bi[idx] = 1.0f32 }
+        bi_buf.write(0, inkf_f32s_to_bytes(tie_bi))?
+        for nr in [2u32, 5u32, 8u32] {
+            inkf_check_moe_sb_case(g, moe, mw_e, sc_old, sc_new, x_buf, y_old, y_new, nr)?
+        }
+
+        // (b) All rows choose the exact same 8 experts (also test has_bias = false with identical x rows)
+        let same_x: Vec<f32> = Vec.with_capacity<f32>(max_rows.to_u64() * n_embd.to_u64())
+        for _ in 0u32..max_rows {
+            for j in 0u64..n_embd.to_u64() { same_x.push(xv[j]) }
+        }
+        x_buf.write(0, inkf_f32s_to_bytes(same_x))?
+        rt_buf.write(0, inkf_f32s_to_bytes(rt_v))?
+        let mw_nb = mw_e
+        mw_nb.has_bias = false
+        for nr in 2u32..9u32 {
+            inkf_check_moe_sb_case(g, moe, mw_e, sc_old, sc_new, x_buf, y_old, y_new, nr)?
+            inkf_check_moe_sb_case(g, moe, mw_nb, sc_old, sc_new, x_buf, y_old, y_new, nr)?
+        }
+
+        // (c) All rows choose completely disjoint experts (row r picks experts 8*r .. 8*r+7)
+        let disj_x: Vec<f32> = Vec.filled(max_rows.to_u64() * n_embd.to_u64(), 0.0f32)
+        for r in 0u64..max_rows.to_u64() {
+            disj_x[r * n_embd.to_u64() + r] = 10.0f32
+            for j in 8u64..n_embd.to_u64() { disj_x[r * n_embd.to_u64() + j] = xv[r * n_embd.to_u64() + j] }
+        }
+        let disj_rt: Vec<f32> = Vec.filled(n_exp.to_u64() * n_embd.to_u64(), 0.0f32)
+        for r in 0u64..max_rows.to_u64() {
+            for s in 0u64..n_used.to_u64() {
+                let eid = r * n_used.to_u64() + s
+                disj_rt[eid * n_embd.to_u64() + r] = 1.0f32 + (s.to_f32() * 0.05f32)
+            }
+        }
+        x_buf.write(0, inkf_f32s_to_bytes(disj_x))?
+        rt_buf.write(0, inkf_f32s_to_bytes(disj_rt))?
+        for nr in 2u32..9u32 {
+            inkf_check_moe_sb_case(g, moe, mw_nb, sc_old, sc_new, x_buf, y_old, y_new, nr)?
+        }
+
+        gu_buf.release()
+        dn_buf.release()
+        sc_old.release()
+        sc_new.release()
+        rt_buf.release()
+        bi_buf.release()
+        x_buf.release()
+        y_old.release()
+        y_new.release()
+
+        // 3. Fallback path in ink_moe_topk_group_sb for n_experts > 256 (300 experts, tiny dims)
+        let te: u32 = 256
+        let tff: u32 = 64
+        let texp: u32 = 300
+        let tused: u32 = 4
+        let trt = g.buffer(texp.to_u64() * te.to_u64() * 4u64)?
+        let tbi = g.buffer(texp.to_u64() * 4u64)?
+        let tx = g.buffer(8u64 * te.to_u64() * 4u64)?
+        let tyo = g.buffer(8u64 * te.to_u64() * 4u64)?
+        let tyn = g.buffer(8u64 * te.to_u64() * 4u64)?
+        let tgu_rb = ink_row_bytes(19u32, te)?
+        let tdn_rb = ink_row_bytes(42u32, tff)?
+        let tgu = g.buffer(texp.to_u64() * 2u64 * tff.to_u64() * tgu_rb.to_u64())?
+        let tdn = g.buffer(texp.to_u64() * te.to_u64() * tdn_rb.to_u64())?
+        inkf_fill_quant_blocks(tgu, texp.to_u64() * 2u64 * tff.to_u64() * tgu_rb.to_u64(), 19u32, 5u32)?
+        inkf_fill_quant_blocks(tdn, texp.to_u64() * te.to_u64() * tdn_rb.to_u64(), 42u32, 9u32)?
+        let trt_v: Vec<f32> = Vec.with_capacity<f32>(texp.to_u64() * te.to_u64())
+        for i in 0u64..(texp.to_u64() * te.to_u64()) { trt_v.push(((i % 19u64).to_f32() - 9.0f32) * 0.04f32) }
+        trt.write(0, inkf_f32s_to_bytes(trt_v))?
+        let tbi_v: Vec<f32> = Vec.filled(texp.to_u64(), 0.0f32)
+        tbi.write(0, inkf_f32s_to_bytes(tbi_v))?
+        let tx_v: Vec<f32> = Vec.with_capacity<f32>(8u64 * te.to_u64())
+        for i in 0u64..(8u64 * te.to_u64()) { tx_v.push(((i % 23u64).to_f32() - 11.0f32) * 0.08f32) }
+        tx.write(0, inkf_f32s_to_bytes(tx_v))?
+        let tsco = InkMoeScratch.open(g, 8u32, texp, tused, te, tff)?
+        let tscn = InkMoeScratch.open(g, 8u32, texp, tused, te, tff)?
+        let tmw = InkMoeWeights {
+            router_buf: trt,
+            router: TensorRef { off: 0, ggml_type: 0, n_in: te, n_out: texp, row_bytes: te * 4u32 },
+            bias: At { buf: tbi, off: 0 },
+            has_bias: true,
+            gate_up_buf: tgu,
+            gate_up: TensorRef { off: 0, ggml_type: 19u32, n_in: te, n_out: 2u32 * tff, row_bytes: tgu_rb },
+            down_buf: tdn,
+            down: TensorRef { off: 0, ggml_type: 42u32, n_in: tff, n_out: te, row_bytes: tdn_rb },
+            n_experts: texp,
+            n_used: tused,
+            weight_scale: 4.0f32,
+            situ_beta: 4.0f32,
+            situ_linear_beta: 25.0f32,
+        }
+        for nr in [2u32, 5u32, 8u32] {
+            inkf_check_moe_sb_case(g, moe, tmw, tsco, tscn, tx, tyo, tyn, nr)?
+        }
+        tsco.release(); tscn.release(); trt.release(); tbi.release(); tx.release()
+        tyo.release(); tyn.release(); tgu.release(); tdn.release()
+    }
+}
+
+test "ink moe small-batch 2..8 speedup benchmark" {
+    provide { GpuSys, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let mm = InkMm.open(g)?
+        let moe_new = InkMoe.open(g, mm)?
+        let moe_old = moe_new
+        moe_old.small_rows = false
+
+        let n_embd: u32 = 2304
+        let n_ff: u32 = 1152
+        let n_exp: u32 = 128
+        let n_used: u32 = 8
+        let max_rows: u32 = 8
+
+        let rt_buf = g.buffer(n_exp.to_u64() * n_embd.to_u64() * 4u64)?
+        let bi_buf = g.buffer(n_exp.to_u64() * 4u64)?
+        let x_buf = g.buffer(max_rows.to_u64() * n_embd.to_u64() * 4u64)?
+        let y_buf = g.buffer(max_rows.to_u64() * n_embd.to_u64() * 4u64)?
+        let sc = InkMoeScratch.open(g, max_rows, n_exp, n_used, n_embd, n_ff)?
+
+        // Realistic ~40-50% expert sharing: row r shares half its experts with row 0 and half unique
+        let st: u64 = 0x55AA_1234u64
+        let rt_v: Vec<f32> = Vec.with_capacity<f32>(n_exp.to_u64() * n_embd.to_u64())
+        for _ in 0u64..(n_exp.to_u64() * n_embd.to_u64()) {
+            st = (st * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+            rt_v.push(((st >> 16).to_f32() / 32768.0f32 - 1.0f32) * 0.04f32)
+        }
+        rt_buf.write(0, inkf_f32s_to_bytes(rt_v))?
+        let bi_v: Vec<f32> = Vec.with_capacity<f32>(n_exp.to_u64())
+        for i in 0u32..n_exp {
+            bi_v.push(if i < 4u32 { 0.8f32 } else { ((i % 17u32).to_f32() - 8.0f32) * 0.02f32 })
+        }
+        bi_buf.write(0, inkf_f32s_to_bytes(bi_v))?
+        let xv: Vec<f32> = Vec.with_capacity<f32>(max_rows.to_u64() * n_embd.to_u64())
+        for _ in 0u64..(max_rows.to_u64() * n_embd.to_u64()) {
+            st = (st * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+            xv.push(((st >> 16).to_f32() / 32768.0f32 - 1.0f32) * 0.2f32)
+        }
+        x_buf.write(0, inkf_f32s_to_bytes(xv))?
+
+        let pairs: [(str, u32, u32); 3] = [
+            ("IQ1_S+Q2_0    ", 19u32, 42u32),
+            ("IQ2_S+IQ4_NL  ", 22u32, 20u32),
+            ("IQ3_XXS+IQ4_NL", 18u32, 20u32),
+        ]
+        let rep = std.bytes.Bytes.new()
+        rep.push_str("# MoE small-batch benchmark (M4, 128 exp, 8 used, 2304/1152, partial overlap, 8 iters/cb)\n")
+        let iters: u32 = 8u32
+        for pr in pairs {
+            let gu_rb = ink_row_bytes(pr.1, n_embd)?
+            let dn_rb = ink_row_bytes(pr.2, n_ff)?
+            let gu_bytes = n_exp.to_u64() * 2u64 * n_ff.to_u64() * gu_rb.to_u64()
+            let dn_bytes = n_exp.to_u64() * n_embd.to_u64() * dn_rb.to_u64()
+            let gu_buf = g.buffer(gu_bytes)?
+            let dn_buf = g.buffer(dn_bytes)?
+            inkf_fill_quant_blocks(gu_buf, gu_bytes, pr.1, pr.1 * 17u32 + 3u32)?
+            inkf_fill_quant_blocks(dn_buf, dn_bytes, pr.2, pr.2 * 29u32 + 7u32)?
+            let mw = InkMoeWeights {
+                router_buf: rt_buf,
+                router: TensorRef { off: 0, ggml_type: 0, n_in: n_embd, n_out: n_exp, row_bytes: n_embd * 4u32 },
+                bias: At { buf: bi_buf, off: 0 },
+                has_bias: true,
+                gate_up_buf: gu_buf,
+                gate_up: TensorRef { off: 0, ggml_type: pr.1, n_in: n_embd, n_out: 2u32 * n_ff, row_bytes: gu_rb },
+                down_buf: dn_buf,
+                down: TensorRef { off: 0, ggml_type: pr.2, n_in: n_ff, n_out: n_embd, row_bytes: dn_rb },
+                n_experts: n_exp,
+                n_used: n_used,
+                weight_scale: 8.0f32,
+                situ_beta: 4.0f32,
+                situ_linear_beta: 25.0f32,
+            }
+            // Warmup
+            let ew = g.begin()?
+            for _ in 0u32..4u32 {
+                moe_new.enc(ew, mw, sc, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, 5u32)?
+                ew.barrier()?
+            }
+            ew.submit()?
+            let _ = ew.wait()?
+
+            rep.push_str("${pr.0}:")
+            for nr in [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32] {
+                let ns_o: [u64; 3] = [0u64, 0u64, 0u64]
+                let ns_n: [u64; 3] = [0u64, 0u64, 0u64]
+                for tr in 0u64..3u64 {
+                    let eo = g.begin()?
+                    for _ in 0u32..iters {
+                        moe_old.enc(eo, mw, sc, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, nr)?
+                        eo.barrier()?
+                    }
+                    eo.submit()?
+                    let so = eo.wait()?
+                    ns_o[tr] = so.end_ns - so.start_ns
+
+                    let en = g.begin()?
+                    for _ in 0u32..iters {
+                        moe_new.enc(en, mw, sc, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, nr)?
+                        en.barrier()?
+                    }
+                    en.submit()?
+                    let sn = en.wait()?
+                    ns_n[tr] = sn.end_ns - sn.start_ns
+                }
+                let mo = inkf_median3(ns_o[0], ns_o[1], ns_o[2])
+                let mn = inkf_median3(ns_n[0], ns_n[1], ns_n[2])
+                let uo = inkf_fmt1(inkf_us10(mo, iters))
+                let un = inkf_fmt1(inkf_us10(mn, iters))
+                rep.push_str(" r${nr}=${uo}->${un}us")
+            }
+            rep.push_str("\n")
+            gu_buf.release()
+            dn_buf.release()
+        }
+        sc.release(); rt_buf.release(); bi_buf.release(); x_buf.release(); y_buf.release()
+        std.sys.Stdio.eprintln(rep.into_str_lossy())
+    }
+}

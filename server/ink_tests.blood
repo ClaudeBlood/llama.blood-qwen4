@@ -944,3 +944,416 @@ test "ink a real coding request becomes the same tokens as in llama.cpp" {
         assert "${a.sp.temperature} ${a.sp.top_k} ${a.sp.top_p} ${a.sp.min_p}" == "1.0 50 1.0 0.0"
     }
 }
+
+priv fn ink_set_chunk(mut en: Engine, chunk: u32) {
+    if std.mem.take(mut en.ink) is .Some(ink) {
+        ink.gr.max_chunk = chunk
+        en.ink = .Some(move ink)
+    }
+}
+
+priv fn ink_dbg_state(mut en: Engine) -> (u32, u32, bool, InkReqPhase) {
+    let st = (0u32, 0u32, false, InkReqPhase.Idle)
+    if std.mem.take(mut en.ink) is .Some(ink) {
+        st = (ink.gr.pos, ink.gr.snap_len, ink.gr.snap_valid, ink.phase)
+        en.ink = .Some(move ink)
+    }
+    st
+}
+
+priv fn ink_hist_from(mut en: Engine, from: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if std.mem.take(mut en.ink) is .Some(ink) {
+        if from <= ink.gr.history_tokens.len() {
+            out = ink.gr.history_tokens[from..ink.gr.history_tokens.len()].to_vec()
+        }
+        en.ink = .Some(move ink)
+    }
+    out
+}
+
+priv fn ink_greedy_ask(prompt: [u32], max_tokens: u32) -> Ask {
+    Ask {
+        prompt: prompt.to_vec(),
+        max_tokens: max_tokens,
+        sp: bcpp.SampleParams.greedy(),
+        stops: [], stream: false, usage: false, tools: ToolStyle.Off, names: [],
+    }
+}
+
+priv fn ink_run_one(mut en: Engine, id: u64, prompt: [u32], max_tokens: u32) -> (str, u64, Vec<u32>) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { Refused, std.json.Bad } {
+    en.add(id, Api.OpenAi, ink_greedy_ask(prompt, max_tokens), 200i64)?
+    let j = std.json.Value.parse(ink_drain_gen(mut en, id))?
+    let content = ink_jpath(j, ["choices", "0", "message", "content"])
+    let cached = std.num.parse_u64(ink_jpath(j, ["usage", "prompt_tokens_details", "cached_tokens"])) ?? 0u64
+    let tail = ink_hist_from(mut en, prompt.len())
+    (content, cached, tail)
+}
+
+priv fn ink_fresh_one(path: str, prompt: [u32], max_tokens: u32) -> (str, Vec<u32>) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError, Refused, std.json.Bad } {
+    let f = Engine.open(path, 8192, 1024, 1, "", false, "", 0, 0)?
+    defer f.release()
+    let (content, _, tail) = ink_run_one(mut f, 1u64, prompt, max_tokens)?
+    (content, tail)
+}
+
+test "ink dropped request never changes a later answer" {
+    provide { bcpp.GpuSys, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("inkdrop")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("tiny_ink_drop.gguf")?
+        std.sys.Fs.write(path, build_synth_ink_server_model())?
+
+        let p_a: Vec<u32> = [254u32, 254, 254, 254, 254, 254, 254, 254, 4, 254]
+        let p_b: Vec<u32> = Vec.filled(28u64, 210u32)
+        let p_a_long = p_a.clone()
+        for k in 0u32..22u32 { p_a_long.push(50u32 + (k * 7u32) % 60u32) }
+        let p_c: Vec<u32> = [210u32, 213, 216, 219, 222, 225, 228, 231, 234, 237]
+        let n_tok = 6u32
+
+        let (ref_a_txt, ref_a_ids) = ink_fresh_one(path, p_a, n_tok)?
+        let (ref_b_txt, ref_b_ids) = ink_fresh_one(path, p_b, n_tok)?
+        let (ref_c_txt, ref_c_ids) = ink_fresh_one(path, p_c, n_tok)?
+
+        let en = Engine.open(path, 8192, 1024, 1, "", false, "", 0, 0)?
+        defer en.release()
+        // Small chunk size so B (28 toks) and A+suffix (32 toks) take several chunks.
+        ink_set_chunk(mut en, 8u32)
+
+        // (e) Control: A then A still reports the full prompt as cached and matches fresh.
+        let (a0_txt, a0_c, a0_ids) = ink_run_one(mut en, 1u64, p_a, n_tok)?
+        assert a0_c == 0u64 && a0_txt == ref_a_txt && a0_ids == ref_a_ids
+        let (a1_txt, a1_c, a1_ids) = ink_run_one(mut en, 2u64, p_a, n_tok)?
+        assert a1_c == p_a.len() && a1_txt == ref_a_txt && a1_ids == ref_a_ids
+
+        // (a) A, then B dropped mid-prompt once pos >= snap_len(A), then A again.
+        let (_, snap_a, snap_ok, _) = ink_dbg_state(mut en)
+        assert snap_ok && snap_a == p_a.len().to_u32()
+        en.add(10u64, Api.OpenAi, ink_greedy_ask(p_b, n_tok), 201i64)?
+        let sink = std.bytes.Bytes.new()
+        let guard = 0u64
+        while guard < 16u64 {
+            guard += 1u64
+            let _ = en.pull(10u64, mut sink)
+            let (pos_now, _, _, ph_now) = ink_dbg_state(mut en)
+            if ph_now == InkReqPhase.Prefill && pos_now >= snap_a && pos_now < p_b.len().to_u32() { break }
+        }
+        let (drop_pos_a, _, _, drop_ph_a) = ink_dbg_state(mut en)
+        assert drop_ph_a == InkReqPhase.Prefill && drop_pos_a >= snap_a && drop_pos_a < p_b.len().to_u32()
+        en.drop(10u64)
+
+        let (aa_txt, aa_c, aa_ids) = ink_run_one(mut en, 11u64, p_a, n_tok)?
+        if aa_ids != ref_a_ids || aa_txt != ref_a_txt {
+            std.test.fail_msg("case (a) ink A after dropped B (drop_pos=$drop_pos_a cached=$aa_c): got ids=[${aa_ids[0]},${aa_ids[1]},${aa_ids[2]}] vs fresh=[${ref_a_ids[0]},${ref_a_ids[1]},${ref_a_ids[2]}]")
+        }
+
+        // (b) B dropped mid-prompt, then B again (must equal fresh).
+        en.add(20u64, Api.OpenAi, ink_greedy_ask(p_b, n_tok), 202i64)?
+        guard = 0u64
+        while guard < 16u64 {
+            guard += 1u64
+            let _ = en.pull(20u64, mut sink)
+            let (pos_now, _, _, ph_now) = ink_dbg_state(mut en)
+            if ph_now == InkReqPhase.Prefill && pos_now >= p_a.len().to_u32() && pos_now < p_b.len().to_u32() { break }
+        }
+        let (drop_pos_b, _, _, drop_ph_b) = ink_dbg_state(mut en)
+        assert drop_ph_b == InkReqPhase.Prefill && drop_pos_b >= p_a.len().to_u32() && drop_pos_b < p_b.len().to_u32()
+        en.drop(20u64)
+        let (bb_txt, _, bb_ids) = ink_run_one(mut en, 21u64, p_b, n_tok)?
+        if bb_ids != ref_b_ids || bb_txt != ref_b_txt {
+            std.test.fail_msg("case (b) ink B after dropped B: got txt=[$bb_txt] vs fresh txt=[$ref_b_txt]")
+        }
+
+        // (c) A, then A + long suffix dropped mid-suffix, then A again.
+        let (c0_txt, _, c0_ids) = ink_run_one(mut en, 30u64, p_a, n_tok)?
+        assert c0_txt == ref_a_txt && c0_ids == ref_a_ids
+        en.add(31u64, Api.OpenAi, ink_greedy_ask(p_a_long, n_tok), 203i64)?
+        guard = 0u64
+        while guard < 16u64 {
+            guard += 1u64
+            let _ = en.pull(31u64, mut sink)
+            let (pos_now, _, _, ph_now) = ink_dbg_state(mut en)
+            if ph_now == InkReqPhase.Prefill && pos_now > p_a.len().to_u32() && pos_now < p_a_long.len().to_u32() { break }
+        }
+        let (drop_pos_c, _, _, drop_ph_c) = ink_dbg_state(mut en)
+        assert drop_ph_c == InkReqPhase.Prefill && drop_pos_c > p_a.len().to_u32() && drop_pos_c < p_a_long.len().to_u32()
+        en.drop(31u64)
+        let (ca_txt, _, ca_ids) = ink_run_one(mut en, 32u64, p_a, n_tok)?
+        if ca_ids != ref_a_ids || ca_txt != ref_a_txt {
+            std.test.fail_msg("case (c) ink A after dropped A+suffix: got txt=[$ca_txt] vs fresh txt=[$ref_a_txt]")
+        }
+
+        // (d) A dropped in the middle of its answer, then A, then a different prompt C.
+        en.add(40u64, Api.OpenAi, ink_greedy_ask(p_a, 16u32), 204i64)?
+        guard = 0u64
+        while guard < 20u64 {
+            guard += 1u64
+            let _ = en.pull(40u64, mut sink)
+            let (pos_now, _, _, ph_now) = ink_dbg_state(mut en)
+            if ph_now == InkReqPhase.Decode && pos_now >= p_a.len().to_u32() + 3u32 { break }
+        }
+        let (drop_pos_d, _, _, drop_ph_d) = ink_dbg_state(mut en)
+        assert drop_ph_d == InkReqPhase.Decode && drop_pos_d >= p_a.len().to_u32() + 3u32
+        en.drop(40u64)
+        let (da_txt, _, da_ids) = ink_run_one(mut en, 41u64, p_a, n_tok)?
+        if da_ids != ref_a_ids || da_txt != ref_a_txt {
+            std.test.fail_msg("case (d) ink A after mid-answer drop: got txt=[$da_txt] vs fresh txt=[$ref_a_txt]")
+        }
+        let (dc_txt, _, dc_ids) = ink_run_one(mut en, 42u64, p_c, n_tok)?
+        if dc_ids != ref_c_ids || dc_txt != ref_c_txt {
+            std.test.fail_msg("case (d) ink C after A: got txt=[$dc_txt] vs fresh txt=[$ref_c_txt]")
+        }
+    }
+}
+
+/// Builds a tiny 8-layer `inkling2_loop` server model (full byte vocab + Inkling specials) whose
+/// F32 head strongly favors byte `'a'` (97) and `'b'` (98), so m = 6 copy-ahead guesses fire and
+/// accept heavily during server decode tests (testing stop-string mid-guess, max_tokens, cancel, etc.).
+priv fn build_synth_ink_repeat_server_model() -> Vec<u8> {
+    let g = InkTestGg.new(0x2468_ACE0_1357_9BDFu64)
+    g.text("general.architecture", "inkling2_loop")
+    g.u32("inkling2_loop.block_count", 8)
+    g.u32("inkling2_loop.context_length", 256)
+    g.u32("inkling2_loop.embedding_length", 256)
+    g.u32("inkling2_loop.attention.head_count", 4)
+    g.u32("inkling2_loop.attention.head_count_kv", 2)
+    g.u32("inkling2_loop.attention.key_length", 128)
+    g.u32("inkling2_loop.attention.value_length", 128)
+    g.f32("inkling2_loop.attention.layer_norm_rms_epsilon", 0.000001f32)
+    g.f32("inkling2_loop.attention.qk_clip", 22.627417f32)
+    g.u32("inkling2_loop.attn_res.block_size", 2)
+    g.u32("inkling2_loop.shortconv.l_cache", 4)
+    g.u32("inkling2_loop.attention.relative_length", 16)
+    g.u32("inkling2_loop.attention.relative_extent", 16)
+    g.f32("inkling2_loop.attention.relative_clip", 8.0f32)
+    g.u32("inkling2_loop.attention.log_scale_floor", 12)
+    g.f32("inkling2_loop.attention.log_scale_alpha", 0.1f32)
+    g.u32("inkling2_loop.vocab_size", 288)
+    g.u32("inkling2_loop.vocab_size_unpadded", 267)
+    g.u32("inkling2_loop.expert_count", 4)
+    g.u32("inkling2_loop.expert_used_count", 2)
+    g.u32("inkling2_loop.expert_feed_forward_length", 64)
+    g.f32("inkling2_loop.activation.situ_beta", 4.0f32)
+    g.f32("inkling2_loop.activation.situ_linear_beta", 25.0f32)
+    g.f32("inkling2_loop.expert_weights_scale", 2.0f32)
+    g.f32("inkling2_loop.final_logit_softcapping", 30.0f32)
+    g.u32("inkling2_loop.attention.sliding_window", 8)
+    let is_swa: [bool; 8] = [true, false, true, false, true, false, true, false]
+    g.bools("inkling2_loop.attention.sliding_window_pattern", is_swa)
+    g.u32("inkling2_loop.loop.start", 2)
+    g.u32("inkling2_loop.loop.end", 6)
+    g.u32("inkling2_loop.loop.count", 3)
+    g.u32("inkling2_loop.loop.gate_rank", 16)
+
+    let toks: Vec<str> = []
+    let types: Vec<i32> = []
+    for b in 0u32..256u32 { toks.push(inks_gpt2_tok(b)); types.push(1i32) }
+    for sp in [
+        "<|endoftext|>", "<|message_system|>", "<|message_user|>", "<|message_model|>",
+        "<|message_tool|>", "<|content_thinking|>", "<|content_text|>", "<|content_xml|>",
+        "<|content_invoke_tool_json|>", "<|end_message|>", "<|content_model_end_sampling|>",
+    ] {
+        toks.push(sp.clone()); types.push(3i32)
+    }
+    let no_merges: Vec<str> = []
+    g.text("tokenizer.ggml.pre", "inkling2")
+    g.flag("tokenizer.ggml.add_bos_token", false)
+    g.strs("tokenizer.ggml.tokens", toks)
+    g.i32s("tokenizer.ggml.token_type", types)
+    g.strs("tokenizer.ggml.merges", no_merges)
+    g.u32("tokenizer.ggml.eos_token_id", 266)
+    g.text("tokenizer.chat_template", "<|message_model|><|content_model_end_sampling|>")
+
+    g.add_f32("token_embd.weight", [256u64, 288u64], 0.5f32, 0.02f32)
+    g.add_f32("token_embd_norm.weight", [256u64], 1.0f32, 0.01f32)
+    g.push_meta("output.weight", 0u32, [256u64, 288u64])
+    for row in 0u32..288u32 {
+        // Row 97 ('a') dominates greedy; row 98 ('b') is close behind for sampling.
+        let v = if row == 97u32 { 0.8f32 } else if row == 98u32 { 0.72f32 } else { -0.2f32 }
+        for _ in 0u32..256u32 { g.data.push_u32_le(v.to_bits()) }
+    }
+    g.pad32()
+    g.add_f32("output_norm.weight", [256u64], 1.0f32, 0.01f32)
+    g.add_f32("output_res_query.weight", [256u64], 0.0f32, 0.05f32)
+
+    for l in 0u32..8u32 {
+        let p = "blk.$l."
+        let swa = is_swa[l.to_u64()]
+        let ext: u64 = if swa { 8u64 } else { 16u64 }
+        g.add_f32("${p}attn_q.weight", [256u64, 512u64], 0.0f32, 0.02f32)
+        g.add_f32("${p}attn_k.weight", [256u64, 256u64], 0.0f32, 0.02f32)
+        g.add_f32("${p}attn_v.weight", [256u64, 256u64], 0.0f32, 0.02f32)
+        g.add_f32("${p}attn_output.weight", [512u64, 256u64], 0.0f32, 0.02f32)
+        g.add_f32("${p}attn_gate.weight", [256u64, 512u64], 0.0f32, 0.02f32)
+        g.add_f32("${p}attn_q_clip.weight", [128u64, 4u64], 1.0f32, 0.05f32)
+        g.add_f32("${p}attn_sink_proj.weight", [256u64, 4u64], 0.0f32, 0.02f32)
+        g.add_f32("${p}attn_rel.weight", [256u64, 64u64], 0.0f32, 0.02f32)
+        g.add_f32("${p}attn_rel_bias.weight", [16u64, ext], 0.0f32, 0.02f32)
+        g.add_f32("${p}attn_rel_clip.weight", [16u64, 4u64], 1.0f32, 0.05f32)
+        g.add_f32("${p}attn_k_conv.weight", [4u64, 256u64], 0.0f32, 0.05f32)
+        g.add_f32("${p}attn_v_conv.weight", [4u64, 256u64], 0.0f32, 0.05f32)
+        g.add_f32("${p}attn_post_conv.weight", [4u64, 256u64], 0.0f32, 0.05f32)
+        g.add_f32("${p}ffn_post_conv.weight", [4u64, 256u64], 0.0f32, 0.05f32)
+        if swa {
+            g.add_f32("${p}attn_norm.weight", [256u64], 1.0f32, 0.01f32)
+        } else {
+            g.add_f32("${p}attn_q_inp_norm.weight", [256u64], 1.0f32, 0.01f32)
+            g.add_f32("${p}attn_k_inp_norm.weight", [256u64], 1.0f32, 0.01f32)
+            g.add_f32("${p}attn_v_inp_norm.weight", [256u64], 1.0f32, 0.01f32)
+            g.add_f32("${p}attn_k_conv_proj.weight", [256u64, 8u64], 0.0f32, 0.02f32)
+            g.add_f32("${p}attn_v_conv_proj.weight", [256u64, 8u64], 0.0f32, 0.02f32)
+        }
+        if l > 0u32 {
+            if swa { g.add_f32("${p}attn_res_query.weight", [256u64], 0.0f32, 0.05f32) }
+            else { g.add_f32("${p}attn_res_query.weight", [256u64, 3u64], 0.0f32, 0.05f32) }
+        }
+        g.add_f32("${p}ffn_res_query.weight", [256u64], 0.0f32, 0.05f32)
+        g.add_f32("${p}ffn_norm.weight", [256u64], 1.0f32, 0.01f32)
+        g.add_f32("${p}ffn_gate_inp.weight", [256u64, 4u64], 0.0f32, 0.05f32)
+        g.add_f32("${p}exp_probs_b.bias", [4u64], 0.0f32, 0.02f32)
+        g.add_iq3_xxs("${p}ffn_gate_up_exps.weight", [256u64, 128u64, 4u64])
+        g.add_q2_0("${p}ffn_down_exps.weight", [64u64, 256u64, 4u64])
+        if l >= 2u32 && l < 6u32 {
+            g.add_f32("${p}loop_msg_query.weight", [256u64, 4u64], 0.0f32, 0.05f32)
+            for ch in ["q", "k", "v", "ffn"] {
+                g.add_f32("${p}loop_${ch}_ctrl_down.weight", [512u64, 16u64], 0.0f32, 0.02f32)
+                g.add_f32("${p}loop_${ch}_ctrl_gain.weight", [16u64, 256u64], 0.0f32, 0.02f32)
+                g.add_f32("${p}loop_${ch}_ctrl_forget.weight", [16u64, 256u64], 0.0f32, 0.02f32)
+            }
+        }
+    }
+    g.build()
+}
+
+priv fn ink_copy_stats(mut en: Engine) -> bcpp.InkCopyStats {
+    let st = bcpp.InkCopyStats.zero()
+    if std.mem.take(mut en.ink) is .Some(ink) {
+        st = ink.copy_ctrl.stats
+        en.ink = .Some(move ink)
+    }
+    st
+}
+
+test "ink server copy-ahead: flag default OFF, greedy/sampled parity, stop string mid-guess, max_tokens, two turns with cancel" {
+    provide { bcpp.GpuSys, std.sys.Host } {
+        // 1. Server flag parsing: --copy-ahead defaults OFF and turns ON when passed.
+        let f_def = parse_flags(["m.gguf"])?
+        assert !f_def.copy_ahead
+        let f_on = parse_flags(["m.gguf", "--copy-ahead", "--port", "0"])?
+        assert f_on.copy_ahead
+
+        let tmp = std.test.TempDir.with_prefix("inkca")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let rep_path = tmp.join("tiny_rep.gguf")?
+        let rnd_path = tmp.join("tiny_rnd.gguf")?
+        std.sys.Fs.write(rep_path, build_synth_ink_repeat_server_model())?
+        std.sys.Fs.write(rnd_path, build_synth_ink_server_model())?
+
+        let en_off = Engine.open_ex(rep_path, 256, 1024, 1, "", false, "", 0, 0, false)?
+        defer en_off.release()
+        let en_on = Engine.open_ex(rep_path, 256, 1024, 1, "", false, "", 0, 0, true)?
+        defer en_on.release()
+
+        // Prompt ends with 16 'a's (token 97) -> copy-ahead proposes and accepts 'a's at m = 6!
+        let p_rep: Vec<u32> = Vec.filled(16u64, 97u32)
+
+        // 2. Greedy parity + real-token metrics (max_tokens = 20).
+        en_off.add(1u64, Api.OpenAi, ink_greedy_ask(p_rep, 20u32), 300i64)?
+        en_on.add(1u64, Api.OpenAi, ink_greedy_ask(p_rep, 20u32), 300i64)?
+        let j_off = std.json.Value.parse(ink_drain_gen(mut en_off, 1u64))?
+        let j_on = std.json.Value.parse(ink_drain_gen(mut en_on, 1u64))?
+        assert ink_jpath(j_off, ["choices", "0", "message", "content"]) == ink_jpath(j_on, ["choices", "0", "message", "content"])
+        assert ink_jpath(j_off, ["choices", "0", "finish_reason"]) == "length"
+        assert ink_jpath(j_on, ["choices", "0", "finish_reason"]) == "length"
+        assert ink_jpath(j_on, ["timings", "predicted_n"]) == "20"
+        assert ink_hist_from(mut en_off, 0u64) == ink_hist_from(mut en_on, 0u64)
+        let st_g = ink_copy_stats(mut en_on)
+        assert st_g.accepted >= 10u64 && st_g.tokens > st_g.passes * 2u64
+
+        // 3. Stop string in the middle of accepted guesses: stop on "aaaaa" (5 'a's) when max_tokens = 24!
+        //    First token 'a' is produced at prefill (1 'a'), next pass guesses [a, a] -> 2+1=3 more 'a's (4 'a's),
+        //    next pass guesses [a, a, a] -> stop string hits on row 0 (5th 'a'), keep_rows MUST roll back to exact used pos!
+        let ask_stop_off = Ask {
+            prompt: p_rep.clone(), max_tokens: 24u32, sp: bcpp.SampleParams.greedy(),
+            stops: ["aaaaa"], stream: false, usage: false, tools: ToolStyle.Off, names: [],
+        }
+        let ask_stop_on = Ask {
+            prompt: p_rep.clone(), max_tokens: 24u32, sp: bcpp.SampleParams.greedy(),
+            stops: ["aaaaa"], stream: false, usage: false, tools: ToolStyle.Off, names: [],
+        }
+        en_off.add(2u64, Api.OpenAi, move ask_stop_off, 301i64)?
+        en_on.add(2u64, Api.OpenAi, move ask_stop_on, 301i64)?
+        let js_off = std.json.Value.parse(ink_drain_gen(mut en_off, 2u64))?
+        let js_on = std.json.Value.parse(ink_drain_gen(mut en_on, 2u64))?
+        assert ink_jpath(js_off, ["choices", "0", "finish_reason"]) == "stop"
+        assert ink_jpath(js_on, ["choices", "0", "finish_reason"]) == "stop"
+        assert ink_jpath(js_off, ["choices", "0", "message", "content"]) == ink_jpath(js_on, ["choices", "0", "message", "content"])
+        assert ink_jpath(js_off, ["timings", "predicted_n"]) == ink_jpath(js_on, ["timings", "predicted_n"])
+        let h_stop_off = ink_hist_from(mut en_off, 0u64)
+        let h_stop_on = ink_hist_from(mut en_on, 0u64)
+        assert h_stop_off == h_stop_on
+
+        // Continue live right after the mid-guess stop string! Must match a fresh plain engine identically!
+        let p_after_stop = h_stop_on.clone()
+        p_after_stop.push(65u32)
+        p_after_stop.push(66u32)
+        en_on.add(3u64, Api.OpenAi, ink_greedy_ask(p_after_stop, 8u32), 302i64)?
+        let jc_on = std.json.Value.parse(ink_drain_gen(mut en_on, 3u64))?
+        assert ink_jpath(jc_on, ["usage", "prompt_tokens_details", "cached_tokens"]) == "${h_stop_on.len()}"
+        assert ink_jpath(jc_on, ["timings", "prompt_n"]) == "2"
+        let (fresh_after_txt, fresh_after_ids) = ink_fresh_one(rep_path, p_after_stop, 8u32)?
+        assert ink_jpath(jc_on, ["choices", "0", "message", "content"]) == fresh_after_txt
+        assert ink_hist_from(mut en_on, p_after_stop.len()) == fresh_after_ids
+
+        // 4. Sampled parity (multiple seeds, streaming & non-streaming).
+        for seed in [7u64, 42u64] {
+            let sp = bcpp.SampleParams {
+                temperature: 1.0f32, top_k: 4u32, top_p: 1.0f32, min_p: 0.0f32,
+                repeat_penalty: 1.05f32, repeat_last_n: 8u32, seed: seed,
+            }
+            let a_off = Ask { prompt: p_rep.clone(), max_tokens: 18u32, sp: sp, stops: [], stream: false, usage: false, tools: ToolStyle.Off, names: [] }
+            let a_on = Ask { prompt: p_rep.clone(), max_tokens: 18u32, sp: sp, stops: [], stream: false, usage: false, tools: ToolStyle.Off, names: [] }
+            en_off.add(10u64 + seed, Api.OpenAi, move a_off, 303i64)?
+            en_on.add(10u64 + seed, Api.OpenAi, move a_on, 303i64)?
+            let jr_off = std.json.Value.parse(ink_drain_gen(mut en_off, 10u64 + seed))?
+            let jr_on = std.json.Value.parse(ink_drain_gen(mut en_on, 10u64 + seed))?
+            assert ink_jpath(jr_off, ["choices", "0", "message", "content"]) == ink_jpath(jr_on, ["choices", "0", "message", "content"])
+            assert ink_jpath(jr_off, ["timings", "predicted_n"]) == ink_jpath(jr_on, ["timings", "predicted_n"])
+            assert ink_hist_from(mut en_off, 0u64) == ink_hist_from(mut en_on, 0u64)
+        }
+
+        // 5. Two turns with a cancel in between (both on repeat model and on random-weight server model)!
+        let en_c = Engine.open_ex(rnd_path, 256, 1024, 1, "", false, "", 0, 0, true)?
+        defer en_c.release()
+        let p_t1: Vec<u32> = [97u32, 97, 97, 97, 97, 97, 97, 97, 98, 99]
+        let p_cancel = p_t1.clone()
+        p_cancel.push(100u32); p_cancel.push(101u32)
+        let p_t2 = p_t1.clone()
+        p_t2.push(110u32); p_t2.push(111u32)
+
+        // Turn 1 completes cleanly.
+        let (t1_ref_txt, t1_ref_ids) = ink_fresh_one(rnd_path, p_t1, 10u32)?
+        let (t2_ref_txt, t2_ref_ids) = ink_fresh_one(rnd_path, p_t2, 10u32)?
+        let (t1_txt, _, t1_ids) = ink_run_one(mut en_c, 100u64, p_t1, 10u32)?
+        assert t1_txt == t1_ref_txt && t1_ids == t1_ref_ids
+
+        // Cancelled request runs prefill + several copy-ahead decode steps, then client disconnects!
+        let cancel_ask = Ask {
+            prompt: p_cancel, max_tokens: 30u32, sp: bcpp.SampleParams.greedy(),
+            stops: [], stream: true, usage: false, tools: ToolStyle.Off, names: [],
+        }
+        en_c.add(101u64, Api.OpenAi, move cancel_ask, 310i64)?
+        let sink = std.bytes.Bytes.new()
+        let pulls = 0u64
+        while pulls < 6u64 {
+            pulls += 1u64
+            let _ = en_c.pull(101u64, mut sink)
+        }
+        en_c.drop(101u64)
+        assert en_c.find(101u64) is .None
+
+        // Turn 2 (sharing p_t1 prefix!) runs after cancel and matches a fresh plain engine identically!
+        let (t2_txt, _, t2_ids) = ink_run_one(mut en_c, 102u64, p_t2, 10u32)?
+        assert t2_txt == t2_ref_txt && t2_ids == t2_ref_ids
+    }
+}

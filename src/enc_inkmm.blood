@@ -37,6 +37,7 @@ priv fn ink_is_q4_type(ggml_type: u32) -> bool {
 
 @derive(Copy)
 pub struct InkMm {
+    pub small_rows: bool
     pub q4: Q4Mm
     priv r1_f32: Pipe
     priv r1_iq4_nl: Pipe
@@ -50,10 +51,27 @@ pub struct InkMm {
     priv pre_iq4_xs: Pipe
     priv pre_q6_k: Pipe
     priv pre_iq3_xxs: Pipe
+    priv sb8_f32: Pipe
+    priv sb8_bf16: Pipe
+    priv sb8_q8_0: Pipe
+    priv sb8_iq4_nl: Pipe
+    priv sb8_q4_k: Pipe
+    priv sb8_q5_k: Pipe
+    priv sb8_q6_k: Pipe
+    priv sb8_iq4_xs: Pipe
+    priv sb8_iq3_xxs: Pipe
+    priv sb8_q2_0: Pipe
+    priv sb8_iq2_xxs: Pipe
+    priv sb8_iq2_xs: Pipe
+    priv sb8_iq2_s: Pipe
+    priv sb8_iq1_s: Pipe
+    priv sb8_iq1_m: Pipe
     priv embed_bf16_norm: Pipe
     priv head_r1_q5_k: Pipe
+    priv head_sb8_q5_k: Pipe
     priv head_pre_q5_k: Pipe
     priv head_greedy_r1_q5_k: Pipe
+    priv head_greedy_sb8_q5_k: Pipe
     priv softcap: Pipe
     priv argmax: Pipe
     priv argmax_pairs: Pipe
@@ -67,6 +85,7 @@ pub fn InkMm.open(g: Gpu) -> InkMm needs { GpuSys } fails { GpuError } {
 pub fn InkMm.open_with_q4(g: Gpu, q4: Q4Mm) -> InkMm needs { GpuSys } fails { GpuError } {
     let empty: [u32; 1] = [0u32]
     InkMm {
+        small_rows: true,
         q4: q4,
         r1_f32: g.pipeline("ink_mm_r1_f32", empty)?,
         r1_iq4_nl: g.pipeline("ink_mm_r1_iq4_nl", empty)?,
@@ -80,18 +99,57 @@ pub fn InkMm.open_with_q4(g: Gpu, q4: Q4Mm) -> InkMm needs { GpuSys } fails { Gp
         pre_iq4_xs: g.pipeline("ink_mm_pre_iq4_xs", empty)?,
         pre_q6_k: g.pipeline("ink_mm_pre_q6_K", empty)?,
         pre_iq3_xxs: g.pipeline("ink_mm_pre_iq3_xxs", empty)?,
+        sb8_f32: g.pipeline("ink_mm_sb8_f32", empty)?,
+        sb8_bf16: g.pipeline("ink_mm_sb8_bf16", empty)?,
+        sb8_q8_0: g.pipeline("ink_mm_sb8_q8_0", empty)?,
+        sb8_iq4_nl: g.pipeline("ink_mm_sb8_iq4_nl", empty)?,
+        sb8_q4_k: g.pipeline("ink_mm_sb8_q4_K", empty)?,
+        sb8_q5_k: g.pipeline("ink_mm_sb8_q5_K", empty)?,
+        sb8_q6_k: g.pipeline("ink_mm_sb8_q6_K", empty)?,
+        sb8_iq4_xs: g.pipeline("ink_mm_sb8_iq4_xs", empty)?,
+        sb8_iq3_xxs: g.pipeline("ink_mm_sb8_iq3_xxs", empty)?,
+        sb8_q2_0: g.pipeline("ink_mm_sb8_q2_0", empty)?,
+        sb8_iq2_xxs: g.pipeline("ink_mm_sb8_iq2_xxs", empty)?,
+        sb8_iq2_xs: g.pipeline("ink_mm_sb8_iq2_xs", empty)?,
+        sb8_iq2_s: g.pipeline("ink_mm_sb8_iq2_s", empty)?,
+        sb8_iq1_s: g.pipeline("ink_mm_sb8_iq1_s", empty)?,
+        sb8_iq1_m: g.pipeline("ink_mm_sb8_iq1_m", empty)?,
         embed_bf16_norm: g.pipeline("ink_embed_bf16_norm", empty)?,
         head_r1_q5_k: g.pipeline("ink_head_r1_q5_K", empty)?,
+        head_sb8_q5_k: g.pipeline("ink_head_sb8_q5_K", empty)?,
         head_pre_q5_k: g.pipeline("ink_head_pre_q5_K", empty)?,
         head_greedy_r1_q5_k: g.pipeline("ink_head_greedy_r1_q5_K", empty)?,
+        head_greedy_sb8_q5_k: g.pipeline("ink_head_greedy_sb8_q5_K", empty)?,
         softcap: g.pipeline("ink_softcap", empty)?,
         argmax: g.pipeline("ink_argmax", empty)?,
         argmax_pairs: g.pipeline("ink_argmax_pairs", empty)?,
     }
 }
 
+priv fn InkMm.pick_sb8(p: InkMm, ggml_type: u32) -> Pipe fails { GpuError } {
+    match ggml_type {
+        0 => p.sb8_f32
+        30 => p.sb8_bf16
+        8 => p.sb8_q8_0
+        20 => p.sb8_iq4_nl
+        12 => p.sb8_q4_k
+        13 => p.sb8_q5_k
+        14 => p.sb8_q6_k
+        23 => p.sb8_iq4_xs
+        18 => p.sb8_iq3_xxs
+        42 => p.sb8_q2_0
+        16 => p.sb8_iq2_xxs
+        17 => p.sb8_iq2_xs
+        22 => p.sb8_iq2_s
+        19 => p.sb8_iq1_s
+        29 => p.sb8_iq1_m
+        _ => fail GpuError { message: "InkMm: unsupported ggml_type $ggml_type for small-batch" }
+    }
+}
+
 /// Matrix product `y[n_rows][t.n_out] = x[n_rows][t.n_in] @ W^T` for 1..512 rows.
 /// Hands types Q4Mm already supports (with `n_in % 256 == 0` and `n_out % 4 == 0`) to `Q4Mm`,
+/// uses 2-SG split-K MMA-8 (`ink_mm_sb8_*`) for small-batch 2..8 rows when `small_rows` is true,
 /// and handles IQ4_XS (23), Q6_K (14), IQ3_XXS (18), Q2_0 (42), plus non-256-aligned F32/IQ4_NL (e.g. 64, 1152).
 pub fn InkMm.enc(p: InkMm, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
     if n_rows == 0 || n_rows > 512 { fail GpuError { message: "InkMm: n_rows must be 1..512, got $n_rows" } }
@@ -99,6 +157,24 @@ pub fn InkMm.enc(p: InkMm, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n_rows: u
     let expect_rb = ink_row_bytes(t.ggml_type, t.n_in)?
     if t.row_bytes != expect_rb {
         fail GpuError { message: "InkMm: row_bytes ${t.row_bytes} != expected $expect_rb for type ${t.ggml_type}" }
+    }
+    if p.small_rows && n_rows >= 2u32 && n_rows <= 8u32 {
+        let q4_has_sb = n_rows <= 5u32 && t.n_in % 256u32 == 0u32 && t.n_out % 4u32 == 0u32 &&
+            (t.ggml_type == 0 || t.ggml_type == 30 || t.ggml_type == 8 || t.ggml_type == 12 || t.ggml_type == 13)
+        if q4_has_sb {
+            p.q4.enc(e, w, t, x, y, n_rows)?
+            return
+        }
+        if t.n_in % 32 != 0 {
+            fail GpuError { message: "InkMm: multi-row n_in (${t.n_in}) must be a multiple of 32" }
+        }
+        e.pipe(p.pick_sb8(t.ggml_type)?)?
+        e.buf(0, w, t.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, y.buf, y.off)?
+        e.params(3, [t.n_in, t.n_out, n_rows, t.row_bytes])?
+        e.dispatch([(t.n_out + 7u32) / 8u32, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        return
     }
     if ink_is_q4_type(t.ggml_type) && t.n_in % 256 == 0 && t.n_out % 4 == 0 {
         p.q4.enc(e, w, t, x, y, n_rows)?
@@ -204,6 +280,13 @@ pub fn InkMm.enc_head(
             e.buf(2, logits.buf, logits.off)?
             e.params(3, [t.n_in, vocab, n_rows, t.row_bytes, softcap.to_bits()])?
             e.dispatch([(vocab + 3) / 4, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        } else if p.small_rows && n_rows <= 8u32 {
+            e.pipe(p.head_sb8_q5_k)?
+            e.buf(0, w, t.off)?
+            e.buf(1, x.buf, x.off)?
+            e.buf(2, logits.buf, logits.off)?
+            e.params(3, [t.n_in, vocab, n_rows, t.row_bytes, softcap.to_bits()])?
+            e.dispatch([(vocab + 7u32) / 8u32, 1u32, 1u32], [64u32, 1u32, 1u32])?
         } else {
             e.pipe(p.head_pre_q5_k)?
             e.buf(0, w, t.off)?
@@ -265,6 +348,34 @@ pub fn InkMm.enc_head_greedy_r1(
     e.buf(2, token_out.buf, token_out.off)?
     e.params(3, [n_parts, vocab])?
     e.dispatch([1u32, 1u32, 1u32], [1024u32, 1u32, 1u32])?
+}
+
+/// Fused multi-row (2..8 rows) Q5_K `output.weight` projection + GPU argmax over the first `vocab` rows,
+/// reading `output.weight` once across all `n_rows` rows without materializing `[n_rows, vocab]` logits.
+/// `part_vals` and `part_ids` each need `4 * n_rows * ink_head_greedy_parts(vocab)` bytes; `tokens_out` needs `4 * n_rows` bytes.
+pub fn InkMm.enc_head_greedy_sb(
+    p: InkMm, e: Enc, w: Buf, t: TensorRef, x: At, part_vals: At, part_ids: At, tokens_out: At, n_rows: u32, vocab: u32
+) needs { GpuSys } fails { GpuError } {
+    if n_rows < 2u32 || n_rows > 8u32 { fail GpuError { message: "InkMm.enc_head_greedy_sb: n_rows ($n_rows) must be 2..8" } }
+    if t.ggml_type != 13 { fail GpuError { message: "InkMm.enc_head_greedy_sb: expected Q5_K (13), got ${t.ggml_type}" } }
+    if vocab == 0 || vocab > t.n_out { fail GpuError { message: "InkMm.enc_head_greedy_sb: vocab $vocab out of range 1..${t.n_out}" } }
+    let expect_rb = ink_row_bytes(13, t.n_in)?
+    if t.row_bytes != expect_rb { fail GpuError { message: "InkMm.enc_head_greedy_sb: row_bytes ${t.row_bytes} != expected $expect_rb" } }
+    let n_parts = ink_head_greedy_parts(vocab)
+    e.pipe(p.head_greedy_sb8_q5_k)?
+    e.buf(0, w, t.off)?
+    e.buf(1, x.buf, x.off)?
+    e.buf(2, part_vals.buf, part_vals.off)?
+    e.buf(3, part_ids.buf, part_ids.off)?
+    e.params(4, [t.n_in, vocab, n_rows, t.row_bytes, 0u32])?
+    e.dispatch([n_parts, 1u32, 1u32], [128u32, 1u32, 1u32])?
+    e.barrier()?
+    e.pipe(p.argmax_pairs)?
+    e.buf(0, part_vals.buf, part_vals.off)?
+    e.buf(1, part_ids.buf, part_ids.off)?
+    e.buf(2, tokens_out.buf, tokens_out.off)?
+    e.params(3, [n_parts, vocab])?
+    e.dispatch([n_rows, 1u32, 1u32], [1024u32, 1u32, 1u32])?
 }
 
 /// Routed MoE weight descriptors for Inkling 2 (each tensor carries its own `Buf`/`At`
@@ -348,8 +459,10 @@ pub fn InkMoeScratch.release(s: InkMoeScratch) needs { GpuSys } {
 
 @derive(Copy)
 pub struct InkMoe {
+    pub small_rows: bool
     priv mm: InkMm
     priv topk: Pipe
+    priv topk_group_sb: Pipe
     priv group: Pipe
     priv situ_split: Pipe
     priv reduce: Pipe
@@ -361,6 +474,22 @@ pub struct InkMoe {
     priv gu_r1_iq3_xxs: Pipe
     priv dn_r1_q2_0: Pipe
     priv dn_r1_iq4_nl: Pipe
+    priv gu_sb1_iq1_s: Pipe
+    priv gu_sb1_iq1_m: Pipe
+    priv gu_sb1_iq2_xxs: Pipe
+    priv gu_sb1_iq2_xs: Pipe
+    priv gu_sb1_iq2_s: Pipe
+    priv gu_sb1_iq3_xxs: Pipe
+    priv dn_sb1_q2_0: Pipe
+    priv dn_sb1_iq4_nl: Pipe
+    priv gu_sb8_iq1_s: Pipe
+    priv gu_sb8_iq1_m: Pipe
+    priv gu_sb8_iq2_xxs: Pipe
+    priv gu_sb8_iq2_xs: Pipe
+    priv gu_sb8_iq2_s: Pipe
+    priv gu_sb8_iq3_xxs: Pipe
+    priv dn_sb8_q2_0: Pipe
+    priv dn_sb8_iq4_nl: Pipe
     priv grp_iq1_s: Pipe
     priv grp_iq1_m: Pipe
     priv grp_iq2_xxs: Pipe
@@ -374,8 +503,10 @@ pub struct InkMoe {
 pub fn InkMoe.open(g: Gpu, mm: InkMm) -> InkMoe needs { GpuSys } fails { GpuError } {
     let empty: [u32; 1] = [0u32]
     InkMoe {
+        small_rows: true,
         mm: mm,
         topk: g.pipeline("ink_moe_topk", empty)?,
+        topk_group_sb: g.pipeline("ink_moe_topk_group_sb", empty)?,
         group: g.pipeline("ink_moe_group", empty)?,
         situ_split: g.pipeline("ink_moe_situ_split", empty)?,
         reduce: g.pipeline("ink_moe_reduce", empty)?,
@@ -387,6 +518,22 @@ pub fn InkMoe.open(g: Gpu, mm: InkMm) -> InkMoe needs { GpuSys } fails { GpuErro
         gu_r1_iq3_xxs: g.pipeline("ink_moe_gate_up_r1_iq3_xxs", empty)?,
         dn_r1_q2_0: g.pipeline("ink_moe_down_r1_q2_0", empty)?,
         dn_r1_iq4_nl: g.pipeline("ink_moe_down_r1_iq4_nl", empty)?,
+        gu_sb1_iq1_s: g.pipeline("ink_moe_gu_sb1_iq1_s", empty)?,
+        gu_sb1_iq1_m: g.pipeline("ink_moe_gu_sb1_iq1_m", empty)?,
+        gu_sb1_iq2_xxs: g.pipeline("ink_moe_gu_sb1_iq2_xxs", empty)?,
+        gu_sb1_iq2_xs: g.pipeline("ink_moe_gu_sb1_iq2_xs", empty)?,
+        gu_sb1_iq2_s: g.pipeline("ink_moe_gu_sb1_iq2_s", empty)?,
+        gu_sb1_iq3_xxs: g.pipeline("ink_moe_gu_sb1_iq3_xxs", empty)?,
+        dn_sb1_q2_0: g.pipeline("ink_moe_down_sb1_q2_0", empty)?,
+        dn_sb1_iq4_nl: g.pipeline("ink_moe_down_sb1_iq4_nl", empty)?,
+        gu_sb8_iq1_s: g.pipeline("ink_moe_gu_sb8_iq1_s", empty)?,
+        gu_sb8_iq1_m: g.pipeline("ink_moe_gu_sb8_iq1_m", empty)?,
+        gu_sb8_iq2_xxs: g.pipeline("ink_moe_gu_sb8_iq2_xxs", empty)?,
+        gu_sb8_iq2_xs: g.pipeline("ink_moe_gu_sb8_iq2_xs", empty)?,
+        gu_sb8_iq2_s: g.pipeline("ink_moe_gu_sb8_iq2_s", empty)?,
+        gu_sb8_iq3_xxs: g.pipeline("ink_moe_gu_sb8_iq3_xxs", empty)?,
+        dn_sb8_q2_0: g.pipeline("ink_moe_down_sb8_q2_0", empty)?,
+        dn_sb8_iq4_nl: g.pipeline("ink_moe_down_sb8_iq4_nl", empty)?,
         grp_iq1_s: g.pipeline("ink_moe_grp_iq1_s", empty)?,
         grp_iq1_m: g.pipeline("ink_moe_grp_iq1_m", empty)?,
         grp_iq2_xxs: g.pipeline("ink_moe_grp_iq2_xxs", empty)?,
@@ -395,6 +542,46 @@ pub fn InkMoe.open(g: Gpu, mm: InkMm) -> InkMoe needs { GpuSys } fails { GpuErro
         grp_iq3_xxs: g.pipeline("ink_moe_grp_iq3_xxs", empty)?,
         grp_q2_0: g.pipeline("ink_moe_grp_q2_0", empty)?,
         grp_iq4_nl: g.pipeline("ink_moe_grp_iq4_nl", empty)?,
+    }
+}
+
+priv fn InkMoe.pick_gu_sb1(p: InkMoe, ggml_type: u32) -> Pipe fails { GpuError } {
+    match ggml_type {
+        19 => p.gu_sb1_iq1_s
+        29 => p.gu_sb1_iq1_m
+        16 => p.gu_sb1_iq2_xxs
+        17 => p.gu_sb1_iq2_xs
+        22 => p.gu_sb1_iq2_s
+        18 => p.gu_sb1_iq3_xxs
+        _ => fail GpuError { message: "InkMoe: unsupported gate_up ggml_type $ggml_type" }
+    }
+}
+
+priv fn InkMoe.pick_dn_sb1(p: InkMoe, ggml_type: u32) -> Pipe fails { GpuError } {
+    match ggml_type {
+        42 => p.dn_sb1_q2_0
+        20 => p.dn_sb1_iq4_nl
+        _ => fail GpuError { message: "InkMoe: unsupported down ggml_type $ggml_type" }
+    }
+}
+
+priv fn InkMoe.pick_gu_sb8(p: InkMoe, ggml_type: u32) -> Pipe fails { GpuError } {
+    match ggml_type {
+        19 => p.gu_sb8_iq1_s
+        29 => p.gu_sb8_iq1_m
+        16 => p.gu_sb8_iq2_xxs
+        17 => p.gu_sb8_iq2_xs
+        22 => p.gu_sb8_iq2_s
+        18 => p.gu_sb8_iq3_xxs
+        _ => fail GpuError { message: "InkMoe: unsupported gate_up ggml_type $ggml_type" }
+    }
+}
+
+priv fn InkMoe.pick_dn_sb8(p: InkMoe, ggml_type: u32) -> Pipe fails { GpuError } {
+    match ggml_type {
+        42 => p.dn_sb8_q2_0
+        20 => p.dn_sb8_iq4_nl
+        _ => fail GpuError { message: "InkMoe: unsupported down ggml_type $ggml_type" }
     }
 }
 
@@ -536,8 +723,83 @@ pub fn InkMoe.enc(p: InkMoe, e: Enc, mw: InkMoeWeights, sc: InkMoeScratch, x: At
     }
 
     // 1. Router logits: [n_rows, n_experts] = x @ router^T
-    p.mm.enc(e, mw.router_buf, mw.router, x, At { buf: sc.logits, off: 0 }, n_rows)?
+    let rmm = p.mm
+    rmm.small_rows = p.small_rows
+    rmm.enc(e, mw.router_buf, mw.router, x, At { buf: sc.logits, off: 0 }, n_rows)?
     e.barrier()?
+
+    if p.small_rows && n_rows <= 8u32 {
+        // 2a. Small-batch (2..8 rows): fused top-k + unique-expert grouping -> sc.ids, sc.weights, sc.tiles, sc.entries
+        let has_bias_u: u32 = if mw.has_bias { 1u32 } else { 0u32 }
+        let bias_at = if mw.has_bias { mw.bias } else { At { buf: sc.logits, off: 0 } }
+        e.pipe(p.topk_group_sb)?
+        e.buf(0, sc.logits, 0)?
+        e.buf(1, bias_at.buf, bias_at.off)?
+        e.buf(2, sc.ids, 0)?
+        e.buf(3, sc.weights, 0)?
+        e.buf(4, sc.tiles, 0)?
+        e.buf(5, sc.entries, 0)?
+        e.params(6, [n_rows, mw.n_experts, mw.n_used, has_bias_u, mw.weight_scale.to_bits()])?
+        e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        let total_ent = n_rows * mw.n_used
+        let max_n1 = if mw.n_experts < total_ent { mw.n_experts } else { total_ent }
+        let half_ent = total_ent / 2u32
+        let max_n2 = if mw.n_experts < half_ent { mw.n_experts } else { half_ent }
+
+        // 3a. Fused gate_up + SiTU: Bucket 0 (nr == 1, LUT GEMV) + Bucket 1 (nr = 2..8, MMA-8) concurrently
+        let gu_params = [n_embd, n_ff, mw.gate_up.row_bytes, mw.n_experts, mw.n_used, mw.situ_beta.to_bits(), mw.situ_linear_beta.to_bits()]
+        let gu_gx = (n_ff + 31u32) / 32u32
+        e.pipe(p.pick_gu_sb1(mw.gate_up.ggml_type)?)?
+        e.buf(0, mw.gate_up_buf, mw.gate_up.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, sc.tiles, 0)?
+        e.buf(3, sc.entries, 0)?
+        e.buf(4, sc.mid, 0)?
+        e.params(5, gu_params)?
+        e.dispatch([gu_gx, max_n1, 1u32], [128u32, 1u32, 1u32])?
+        e.pipe(p.pick_gu_sb8(mw.gate_up.ggml_type)?)?
+        e.buf(0, mw.gate_up_buf, mw.gate_up.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, sc.tiles, 0)?
+        e.buf(3, sc.entries, 0)?
+        e.buf(4, sc.mid, 0)?
+        e.params(5, gu_params)?
+        e.dispatch([gu_gx, max_n2, 1u32], [128u32, 1u32, 1u32])?
+        e.barrier()?
+
+        // 4a. Down projection: Bucket 0 (nr == 1, GEMV) + Bucket 1 (nr = 2..8, MMA-8) concurrently
+        let dt = mw.down.ggml_type
+        let dn_params = [n_ff, n_embd, mw.down.row_bytes, mw.n_experts, mw.n_used]
+        let dn_nt1 = if dt == 42u32 { 32u32 } else { 64u32 }
+        e.pipe(p.pick_dn_sb1(dt)?)?
+        e.buf(0, mw.down_buf, mw.down.off)?
+        e.buf(1, sc.mid, 0)?
+        e.buf(2, sc.tiles, 0)?
+        e.buf(3, sc.entries, 0)?
+        e.buf(4, sc.gu_down, 0)?
+        e.params(5, dn_params)?
+        e.dispatch([(n_embd + 15u32) / 16u32, max_n1, 1u32], [dn_nt1, 1u32, 1u32])?
+        e.pipe(p.pick_dn_sb8(dt)?)?
+        e.buf(0, mw.down_buf, mw.down.off)?
+        e.buf(1, sc.mid, 0)?
+        e.buf(2, sc.tiles, 0)?
+        e.buf(3, sc.entries, 0)?
+        e.buf(4, sc.gu_down, 0)?
+        e.params(5, dn_params)?
+        e.dispatch([(n_embd + 63u32) / 64u32, max_n2, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        // 5a. Weighted sum across chosen experts -> y
+        e.pipe(p.reduce)?
+        e.buf(0, sc.gu_down, 0)?
+        e.buf(1, sc.weights, 0)?
+        e.buf(2, y.buf, y.off)?
+        e.params(3, [n_rows, n_embd, mw.n_used])?
+        e.dispatch([(n_embd / 4u32 + 255u32) / 256u32, n_rows, 1u32], [256u32, 1u32, 1u32])?
+        return
+    }
 
     // 2. Sigmoid + bias + top-k + renorm * weight_scale -> sc.ids, sc.weights
     let has_bias_u: u32 = if mw.has_bias { 1u32 } else { 0u32 }

@@ -1209,3 +1209,190 @@ test "ink benchmark 1-row decode (windowed 1024, full 1k/8k/32k, in-loop vs tabl
         }
     }
 }
+
+priv fn ink_attn_rand_buf(g: Gpu, count: u64, seed: u32, scale: f32) -> Buf needs { GpuSys } fails { GpuError } {
+    let st: u64 = (seed.to_u64() ^ 0x2468u64) & 0xFFFFFFFFu64
+    let v: Vec<f32> = Vec.with_capacity<f32>(count)
+    for _ in 0u64..count {
+        st = (st * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+        v.push(((st >> 16).to_f32() / 32768.0f32 - 1.0f32) * scale)
+    }
+    ink_upload_f32(g, v)?
+}
+
+test "ink attn small-batch 2..8 matches prefill path (windowed ring wrap, full, tau > 1, pos0=0)" {
+    provide { GpuSys, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let cfg = InkAttnConfig.inkling2_mini()
+        let p_new = InkAttnPipes.open(g, cfg)?
+        let p_old = p_new
+        p_old.small_rows = false
+        let sc = InkAttnScratch.alloc(g, cfg, 16u32)?
+
+        let max_rows: u32 = 8u32
+        let h = cfg.heads.to_u64()
+        let kv = cfg.kv_heads.to_u64()
+        let d = cfg.head_dim.to_u64()
+        let rd = cfg.rel_dim.to_u64()
+
+        let q_b = ink_attn_rand_buf(g, max_rows.to_u64() * h * d, 11u32, 0.25f32)?
+        let k_b = ink_attn_rand_buf(g, max_rows.to_u64() * kv * d, 22u32, 0.25f32)?
+        let v_b = ink_attn_rand_buf(g, max_rows.to_u64() * kv * d, 33u32, 0.25f32)?
+        let r_b = ink_attn_rand_buf(g, max_rows.to_u64() * h * rd, 44u32, 0.25f32)?
+        let sink_b = ink_attn_rand_buf(g, max_rows.to_u64() * h, 55u32, 0.5f32)?
+        let gate_b = ink_attn_rand_buf(g, max_rows.to_u64() * h * d, 66u32, 0.5f32)?
+        let qc_b = ink_attn_rand_buf(g, h * d, 77u32, 1.0f32)?
+        let rc_b = ink_attn_rand_buf(g, h * rd, 88u32, 1.0f32)?
+        let rb_b = ink_attn_rand_buf(g, cfg.rel_extent.to_u64() * rd, 99u32, 0.15f32)?
+        let out_old = g.buffer(max_rows.to_u64() * h * d * 4u64)?
+        let out_new = g.buffer(max_rows.to_u64() * h * d * 4u64)?
+
+        let inp = InkAttnInputs {
+            q: At { buf: q_b, off: 0 }, k: At { buf: k_b, off: 0 }, v: At { buf: v_b, off: 0 },
+            r: At { buf: r_b, off: 0 }, sink: At { buf: sink_b, off: 0 }, gate: At { buf: gate_b, off: 0 },
+        }
+        let w = InkAttnWeights {
+            q_clip: At { buf: qc_b, off: 0 }, rel_clip: At { buf: rc_b, off: 0 }, rel_bias: At { buf: rb_b, off: 0 },
+        }
+
+        // Prefill KV data once to populate caches up to 1600 tokens
+        let pre_k = ink_attn_rand_buf(g, 512u64 * kv * d, 111u32, 0.25f32)?
+        let pre_v = ink_attn_rand_buf(g, 512u64 * kv * d, 222u32, 0.25f32)?
+
+        // 1. Windowed cache: pos0 = 0, pos0 = 512, pos0 = 1532 (crosses ring wrap at cap = 1536!)
+        let wc_old = InkAttnCache.alloc_windowed(g, cfg, 512u32)?
+        let wc_new = InkAttnCache.alloc_windowed(g, cfg, 512u32)?
+        for pos_target in [0u32, 512u32, 1532u32] {
+            while wc_old.len < pos_target {
+                let step = if pos_target - wc_old.len < 512u32 { pos_target - wc_old.len } else { 512u32 }
+                let ef = g.begin()?
+                p_old.enc_fill_kv(ef, cfg, mut wc_old, At { buf: pre_k, off: 0 }, At { buf: pre_v, off: 0 }, step)?
+                p_new.enc_fill_kv(ef, cfg, mut wc_new, At { buf: pre_k, off: 0 }, At { buf: pre_v, off: 0 }, step)?
+                ef.submit()?
+                let _ = ef.wait()?
+            }
+            for nr in 2u32..9u32 {
+                let c_o = wc_old
+                let c_n = wc_new
+                let e = g.begin()?
+                p_old.enc_forward(e, cfg, mut c_o, sc, inp, w, At { buf: out_old, off: 0 }, nr)?
+                e.barrier()?
+                p_new.enc_forward(e, cfg, mut c_n, sc, inp, w, At { buf: out_new, off: 0 }, nr)?
+                e.submit()?
+                let _ = e.wait()?
+                assert c_n.len == c_o.len && c_n.oldest_valid == c_o.oldest_valid
+                let n_el = nr.to_u64() * h * d
+                let err = ink_rel_err_l2(ink_download_f32(out_new, n_el)?, ink_download_f32(out_old, n_el)?)
+                assert err < 1e-4
+            }
+        }
+        wc_old.release(); wc_new.release()
+
+        // 2. Full cache with log_scale_floor = 1000 (tests pos0 = 0, pos0 = 1200 with far+near AND tau > 1!)
+        let cfg_f = cfg
+        cfg_f.log_scale_floor = 1000u32
+        cfg_f.log_scale_alpha = 0.15f32
+        let fc_old = InkAttnCache.alloc(g, cfg_f, true, 1600u32)?
+        let fc_new = InkAttnCache.alloc(g, cfg_f, true, 1600u32)?
+        for pos_target in [0u32, 1200u32] {
+            while fc_old.len < pos_target {
+                let step = if pos_target - fc_old.len < 512u32 { pos_target - fc_old.len } else { 512u32 }
+                let ef = g.begin()?
+                p_old.enc_fill_kv(ef, cfg_f, mut fc_old, At { buf: pre_k, off: 0 }, At { buf: pre_v, off: 0 }, step)?
+                p_new.enc_fill_kv(ef, cfg_f, mut fc_new, At { buf: pre_k, off: 0 }, At { buf: pre_v, off: 0 }, step)?
+                ef.submit()?
+                let _ = ef.wait()?
+            }
+            for nr in 2u32..9u32 {
+                let c_o = fc_old
+                let c_n = fc_new
+                let e = g.begin()?
+                p_old.enc_forward(e, cfg_f, mut c_o, sc, inp, w, At { buf: out_old, off: 0 }, nr)?
+                e.barrier()?
+                p_new.enc_forward(e, cfg_f, mut c_n, sc, inp, w, At { buf: out_new, off: 0 }, nr)?
+                e.submit()?
+                let _ = e.wait()?
+                assert c_n.len == c_o.len
+                let n_el = nr.to_u64() * h * d
+                let err = ink_rel_err_l2(ink_download_f32(out_new, n_el)?, ink_download_f32(out_old, n_el)?)
+                assert err < 1e-4
+            }
+        }
+        fc_old.release(); fc_new.release()
+        pre_k.release(); pre_v.release(); out_old.release(); out_new.release()
+        q_b.release(); k_b.release(); v_b.release(); r_b.release(); sink_b.release(); gate_b.release()
+        qc_b.release(); rc_b.release(); rb_b.release(); sc.release()
+    }
+}
+
+test "ink attn small-batch 2..8 speedup benchmark" {
+    provide { GpuSys, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let cfg = InkAttnConfig.inkling2_mini()
+        let p_new = InkAttnPipes.open(g, cfg)?
+        let p_old = p_new
+        p_old.small_rows = false
+        let sc = InkAttnScratch.alloc(g, cfg, 16u32)?
+
+        let h = cfg.heads.to_u64()
+        let kv = cfg.kv_heads.to_u64()
+        let d = cfg.head_dim.to_u64()
+        let rd = cfg.rel_dim.to_u64()
+        let q_b = g.buffer(8u64 * h * d * 4u64)?
+        let k_b = g.buffer(8u64 * kv * d * 4u64)?
+        let v_b = g.buffer(8u64 * kv * d * 4u64)?
+        let r_b = g.buffer(8u64 * h * rd * 4u64)?
+        let sink_b = g.buffer(8u64 * h * 4u64)?
+        let gate_b = g.buffer(8u64 * h * d * 4u64)?
+        let qc_b = g.buffer(h * d * 4u64)?
+        let rc_b = g.buffer(h * rd * 4u64)?
+        let rb_b = g.buffer(cfg.rel_extent.to_u64() * rd * 4u64)?
+        let out_b = g.buffer(8u64 * h * d * 4u64)?
+        let inp = InkAttnInputs {
+            q: At { buf: q_b, off: 0 }, k: At { buf: k_b, off: 0 }, v: At { buf: v_b, off: 0 },
+            r: At { buf: r_b, off: 0 }, sink: At { buf: sink_b, off: 0 }, gate: At { buf: gate_b, off: 0 },
+        }
+        let w = InkAttnWeights {
+            q_clip: At { buf: qc_b, off: 0 }, rel_clip: At { buf: rc_b, off: 0 }, rel_bias: At { buf: rb_b, off: 0 },
+        }
+
+        let win_c = InkAttnCache.alloc_windowed(g, cfg, 512u32)?
+        let full_c = InkAttnCache.alloc(g, cfg, true, 8256u32)?
+        let rep = std.bytes.Bytes.new()
+        rep.push_str("# Attention small-batch benchmark (M4, 24h/8kv/d=128)\n")
+
+        for scase in [(false, 1024u32, 16u32, "Win  1024"), (true, 1024u32, 16u32, "Full 1024"), (true, 8192u32, 8u32, "Full 8192")] {
+            rep.push_str("${scase.3}:")
+            for nr in [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32] {
+                let iters = scase.2
+                let eo = g.begin()?
+                for _ in 0u32..iters {
+                    let c = if scase.0 { full_c } else { win_c }
+                    c.len = scase.1
+                    p_old.enc_forward(eo, cfg, mut c, sc, inp, w, At { buf: out_b, off: 0 }, nr)?
+                    eo.barrier()?
+                }
+                eo.submit()?
+                let so = eo.wait()?
+                let uo = (so.end_ns - so.start_ns) / (iters.to_u64() * 1000u64)
+
+                let en = g.begin()?
+                for _ in 0u32..iters {
+                    let c = if scase.0 { full_c } else { win_c }
+                    c.len = scase.1
+                    p_new.enc_forward(en, cfg, mut c, sc, inp, w, At { buf: out_b, off: 0 }, nr)?
+                    en.barrier()?
+                }
+                en.submit()?
+                let sn = en.wait()?
+                let un = (sn.end_ns - sn.start_ns) / (iters.to_u64() * 1000u64)
+                rep.push_str(" r${nr}=${uo}->${un}us")
+            }
+            rep.push_str("\n")
+        }
+        win_c.release(); full_c.release()
+        q_b.release(); k_b.release(); v_b.release(); r_b.release(); sink_b.release(); gate_b.release()
+        qc_b.release(); rc_b.release(); rb_b.release(); out_b.release(); sc.release()
+        std.sys.Stdio.eprintln(rep.into_str_lossy())
+    }
+}

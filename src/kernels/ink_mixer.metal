@@ -461,6 +461,11 @@ struct InkConvKvParams {
     uint vx_stride, vy_stride, vtaps_stride;
 };
 
+struct InkConvRestoreParams {
+    uint n_slots, kv_dim, n_embd, keep;
+};
+
+template<bool LOG_UNDO>
 static inline void ink_conv_run(
     device const float *x,
     device const float *w,
@@ -468,6 +473,7 @@ static inline void ink_conv_run(
     device float *state,
     device const float *res,
     device float *y,
+    device float *undo_log,
     uint n_rows, uint channels, uint n_heads,
     uint x_stride, uint y_stride, uint res_stride, uint taps_stride,
     bool add_res, uint c4)
@@ -487,6 +493,13 @@ static inline void ink_conv_run(
     float4 x1 = cs4[1 * c4_n + c4];
     float4 x2 = cs4[2 * c4_n + c4];
 
+    if (LOG_UNDO) {
+        device float4 *lg4 = (device float4 *)undo_log;
+        lg4[0 * ulong(c4_n) + c4] = x0;
+        lg4[1 * ulong(c4_n) + c4] = x1;
+        lg4[2 * ulong(c4_n) + c4] = x2;
+    }
+
     device const float4 *x4 = (device const float4 *)x;
     device const float4 *res4 = (device const float4 *)res;
     device const float4 *taps4 = (device const float4 *)taps;
@@ -502,6 +515,9 @@ static inline void ink_conv_run(
 
     for (uint t = 0; t < n_rows; t++) {
         const float4 x3 = x4[ulong(t) * xs4 + c4];
+        if (LOG_UNDO && t < 7u) {
+            ((device float4 *)undo_log)[ulong(3u + t) * ulong(c4_n) + c4] = x3;
+        }
         float4 out = fma(x0, wt0, fma(x1, wt1, fma(x2, wt2, x3 * wt3)));
         if (has_dyn) {
             const float4 dt = taps4[ulong(t) * ts4 + head];
@@ -531,10 +547,28 @@ kernel void ink_conv(
     constant InkConvParams &p [[buffer(6)]],
     uint gid [[thread_position_in_grid]])
 {
-    ink_conv_run(x, w, taps, state, res, y,
-                 p.n_rows, p.channels, p.n_heads,
-                 p.x_stride, p.y_stride, p.res_stride, p.taps_stride,
-                 p.add_res != 0, gid);
+    ink_conv_run<false>(x, w, taps, state, res, y, state,
+                        p.n_rows, p.channels, p.n_heads,
+                        p.x_stride, p.y_stride, p.res_stride, p.taps_stride,
+                        p.add_res != 0, gid);
+}
+
+// Causal 4-tap short convolution that also logs [old_state(3), x(0..min(n_rows,7)-1)] for undo.
+kernel void ink_conv_log(
+    device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device const float *taps [[buffer(2)]],
+    device float *state [[buffer(3)]],
+    device const float *res [[buffer(4)]],
+    device float *y [[buffer(5)]],
+    device float *undo_log [[buffer(6)]],
+    constant InkConvParams &p [[buffer(7)]],
+    uint gid [[thread_position_in_grid]])
+{
+    ink_conv_run<true>(x, w, taps, state, res, y, undo_log,
+                       p.n_rows, p.channels, p.n_heads,
+                       p.x_stride, p.y_stride, p.res_stride, p.taps_stride,
+                       p.add_res != 0, gid);
 }
 
 // Fused K and V short convolutions in a single dispatch (SWA without taps or Full with taps).
@@ -554,16 +588,86 @@ kernel void ink_conv_kv(
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.y == 0) {
-        ink_conv_run(kx, kw, ktaps, kstate, kx, ky,
-                     p.n_rows, p.channels, p.n_heads,
-                     p.kx_stride, p.ky_stride, p.kx_stride, p.ktaps_stride,
-                     false, gid.x);
+        ink_conv_run<false>(kx, kw, ktaps, kstate, kx, ky, kstate,
+                            p.n_rows, p.channels, p.n_heads,
+                            p.kx_stride, p.ky_stride, p.kx_stride, p.ktaps_stride,
+                            false, gid.x);
     } else {
-        ink_conv_run(vx, vw, vtaps, vstate, vx, vy,
-                     p.n_rows, p.channels, p.n_heads,
-                     p.vx_stride, p.vy_stride, p.vx_stride, p.vtaps_stride,
-                     false, gid.x);
+        ink_conv_run<false>(vx, vw, vtaps, vstate, vx, vy, vstate,
+                            p.n_rows, p.channels, p.n_heads,
+                            p.vx_stride, p.vy_stride, p.vx_stride, p.vtaps_stride,
+                            false, gid.x);
     }
+}
+
+// Fused K and V short convolutions with undo logging of [old_state(3), x(0..min(n_rows,7)-1)].
+kernel void ink_conv_kv_log(
+    device const float *kx [[buffer(0)]],
+    device const float *kw [[buffer(1)]],
+    device const float *ktaps [[buffer(2)]],
+    device float *kstate [[buffer(3)]],
+    device float *ky [[buffer(4)]],
+    device const float *vx [[buffer(5)]],
+    device const float *vw [[buffer(6)]],
+    device const float *vtaps [[buffer(7)]],
+    device float *vstate [[buffer(8)]],
+    device float *vy [[buffer(9)]],
+    device float *kundo [[buffer(10)]],
+    device float *vundo [[buffer(11)]],
+    constant InkConvKvParams &p [[buffer(12)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.y == 0) {
+        ink_conv_run<true>(kx, kw, ktaps, kstate, kx, ky, kundo,
+                           p.n_rows, p.channels, p.n_heads,
+                           p.kx_stride, p.ky_stride, p.kx_stride, p.ktaps_stride,
+                           false, gid.x);
+    } else {
+        ink_conv_run<true>(vx, vw, vtaps, vstate, vx, vy, vundo,
+                           p.n_rows, p.channels, p.n_heads,
+                           p.vx_stride, p.vy_stride, p.vx_stride, p.vtaps_stride,
+                           false, gid.x);
+    }
+}
+
+// Rebuilds all 4 shortconv states of all slots from the undo log at offset `keep` (0..7).
+// Grid: [((2*kv_dim/4 + 2*n_embd/4) + 255)/256, n_slots, 1], threads: [256, 1, 1].
+kernel void ink_conv_restore(
+    device const float *undo_buf [[buffer(0)]],
+    device float *state_buf [[buffer(1)]],
+    constant InkConvRestoreParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint slot = gid.y;
+    if (slot >= p.n_slots) return;
+    const uint kv4 = p.kv_dim / 4;
+    const uint d4 = p.n_embd / 4;
+    const uint total4 = 2 * kv4 + 2 * d4;
+    const uint x = gid.x;
+    if (x >= total4) return;
+    const uint keep = p.keep;
+    const ulong dst_slot = ulong(slot) * (3 * ulong(total4));
+    const ulong src_slot = ulong(slot) * (10 * ulong(total4));
+    uint c4_n, c4;
+    ulong dst_conv, src_conv;
+    if (x < kv4) {
+        c4_n = kv4; c4 = x;
+        dst_conv = 0; src_conv = 0;
+    } else if (x < 2 * kv4) {
+        c4_n = kv4; c4 = x - kv4;
+        dst_conv = 3 * ulong(kv4); src_conv = 10 * ulong(kv4);
+    } else if (x < 2 * kv4 + d4) {
+        c4_n = d4; c4 = x - 2 * kv4;
+        dst_conv = 6 * ulong(kv4); src_conv = 20 * ulong(kv4);
+    } else {
+        c4_n = d4; c4 = x - 2 * kv4 - d4;
+        dst_conv = 6 * ulong(kv4) + 3 * ulong(d4); src_conv = 20 * ulong(kv4) + 10 * ulong(d4);
+    }
+    device const float4 *src4 = (device const float4 *)undo_buf + src_slot + src_conv;
+    device float4 *dst4 = (device float4 *)state_buf + dst_slot + dst_conv;
+    dst4[0 * ulong(c4_n) + c4] = src4[ulong(keep + 0) * ulong(c4_n) + c4];
+    dst4[1 * ulong(c4_n) + c4] = src4[ulong(keep + 1) * ulong(c4_n) + c4];
+    dst4[2 * ulong(c4_n) + c4] = src4[ulong(keep + 2) * ulong(c4_n) + c4];
 }
 
 // ============================================================================
@@ -1819,3 +1923,407 @@ template [[host_name("ink_ctrl_apply_qkv_mm_f16")]] kernel void ink_ctrl_apply_q
     device const half *, device const half *, device const half *,
     device const half *, device const half *, device const half *,
     device float *, constant InkCtrlQkvParams &, uint3, uint3);
+
+// ============================================================================
+// Small-batch (n_rows = 2..8) loop control: split-K MMA-8 (O=8, R=8, K=32)
+// Zero inner threadgroup barriers (simdgroup_barrier only); 100% active SGs.
+// ============================================================================
+
+// Small-batch (2..8 rows) single-controller down projection: 4-SG split-K MMA-8 (128 threads/TG, 9 KB smem).
+// Grid: [(rank + 7)/8, 1, 1], threads: [128, 1, 1].
+template<typename W>
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ink_ctrl_down_sb8_t(
+    device const float *x [[buffer(0)]],
+    device const float *msg [[buffer(1)]],
+    device const float2 *scales [[buffer(2)]],
+    device const W *down [[buffer(3)]],
+    device float *g_out [[buffer(4)]],
+    constant InkCtrlParams &p [[buffer(5)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup union {
+        struct {
+            float xs[8 * 36];
+            float ws[8 * 36];
+        } k[4];
+        float out[4][8 * 8];
+    } smem;
+
+    threadgroup float *xs = smem.k[sg].xs;
+    threadgroup float *ws = smem.k[sg].ws;
+
+    const uint o0 = tg * 8u;
+    const uint xr0 = lane >> 3;         // 0..3
+    const uint xc  = (lane & 7u) * 4u;  // 0, 4, .., 28
+    const bool r0_ok = xr0 < p.n_rows;
+    const bool r1_ok = (xr0 + 4u) < p.n_rows;
+    const bool w0_ok = (o0 + xr0) < p.rank;
+    const bool w1_ok = (o0 + xr0 + 4u) < p.rank;
+    const ulong row_el = ulong(p.n_embd) * 2UL;
+
+    const float2 sc0 = r0_ok ? scales[xr0] : float2(0.0f);
+    const float2 sc1 = r1_ok ? scales[xr0 + 4u] : float2(0.0f);
+
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint half_idx = 0u; half_idx < 2u; half_idx++) {
+        device const float *src = (half_idx == 0u) ? x : msg;
+        const float s0 = (half_idx == 0u) ? sc0.x : sc0.y;
+        const float s1 = (half_idx == 0u) ? sc1.x : sc1.y;
+        const uint w_col_off = (half_idx == 0u) ? 0u : p.n_embd;
+
+        for (uint k = sg * 32u; k < p.n_embd; k += 128u) {
+            const bool k_ok = (k + xc) < p.n_embd;
+            *(threadgroup float4 *)(xs + xr0 * 36u + xc) = (r0_ok && k_ok)
+                ? ((*(device const float4 *)(src + ulong(xr0) * p.n_embd + k + xc)) * s0) : float4(0.0f);
+            *(threadgroup float4 *)(xs + (xr0 + 4u) * 36u + xc) = (r1_ok && k_ok)
+                ? ((*(device const float4 *)(src + ulong(xr0 + 4u) * p.n_embd + k + xc)) * s1) : float4(0.0f);
+            *(threadgroup float4 *)(ws + xr0 * 36u + xc) = (w0_ok && k_ok)
+                ? float4(*(device const vec<W, 4> *)(down + ulong(o0 + xr0) * row_el + w_col_off + k + xc)) : float4(0.0f);
+            *(threadgroup float4 *)(ws + (xr0 + 4u) * 36u + xc) = (w1_ok && k_ok)
+                ? float4(*(device const vec<W, 4> *)(down + ulong(o0 + xr0 + 4u) * row_el + w_col_off + k + xc)) : float4(0.0f);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_float8x8 xa, wb;
+                simdgroup_load(xa, xs + kk, 36u);
+                simdgroup_load(wb, ws + kk, 36u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc, xa, wb, acc);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_store(acc, smem.out[sg], 8u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 64u) {
+        const uint r = tid >> 3, c = tid & 7u;
+        if (r < p.n_rows && o0 + c < p.rank) {
+            g_out[ulong(r) * p.rank + o0 + c] =
+                (smem.out[0][tid] + smem.out[1][tid]) + (smem.out[2][tid] + smem.out[3][tid]);
+        }
+    }
+}
+
+template [[host_name("ink_ctrl_down_sb8_f32")]] kernel void ink_ctrl_down_sb8_t<float>(
+    device const float *, device const float *, device const float2 *,
+    device const float *, device float *, constant InkCtrlParams &, uint, uint, uint, uint);
+template [[host_name("ink_ctrl_down_sb8_f16")]] kernel void ink_ctrl_down_sb8_t<half>(
+    device const float *, device const float *, device const float2 *,
+    device const half *, device float *, constant InkCtrlParams &, uint, uint, uint, uint);
+
+// Small-batch (2..8 rows) single-controller fused gain + forget + tanh + update: 2-SG split-K MMA-8 (64 threads/TG).
+// Grid: [(n_embd + 7)/8, 1, 1], threads: [64, 1, 1].
+template<typename W>
+[[max_total_threads_per_threadgroup(64)]]
+kernel void ink_ctrl_apply_sb8_t(
+    device const float *x [[buffer(0)]],
+    device const float *msg [[buffer(1)]],
+    device const float *g [[buffer(2)]],
+    device const W *gain [[buffer(3)]],
+    device const W *forget [[buffer(4)]],
+    device float *y [[buffer(5)]],
+    constant InkCtrlParams &p [[buffer(6)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup union {
+        struct {
+            float xs[8 * 36];
+            float ws_g[8 * 36];
+            float ws_f[8 * 36];
+        } k[2];
+        struct {
+            float g[2][8 * 8];
+            float f[2][8 * 8];
+        } out;
+    } smem;
+
+    threadgroup float *xs = smem.k[sg].xs;
+    threadgroup float *ws_g = smem.k[sg].ws_g;
+    threadgroup float *ws_f = smem.k[sg].ws_f;
+
+    const uint o0 = tg * 8u;
+    const uint xr0 = lane >> 3;
+    const uint xc  = (lane & 7u) * 4u;
+    const bool r0_ok = xr0 < p.n_rows;
+    const bool r1_ok = (xr0 + 4u) < p.n_rows;
+    const bool w0_ok = (o0 + xr0) < p.n_embd;
+    const bool w1_ok = (o0 + xr0 + 4u) < p.n_embd;
+
+    simdgroup_float8x8 acc_g = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc_f = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k = sg * 32u; k < p.rank; k += 64u) {
+        const bool k_ok = (k + xc) < p.rank;
+        *(threadgroup float4 *)(xs + xr0 * 36u + xc) = (r0_ok && k_ok)
+            ? (*(device const float4 *)(g + ulong(xr0) * p.rank + k + xc)) : float4(0.0f);
+        *(threadgroup float4 *)(xs + (xr0 + 4u) * 36u + xc) = (r1_ok && k_ok)
+            ? (*(device const float4 *)(g + ulong(xr0 + 4u) * p.rank + k + xc)) : float4(0.0f);
+        *(threadgroup float4 *)(ws_g + xr0 * 36u + xc) = (w0_ok && k_ok)
+            ? float4(*(device const vec<W, 4> *)(gain + ulong(o0 + xr0) * p.rank + k + xc)) : float4(0.0f);
+        *(threadgroup float4 *)(ws_g + (xr0 + 4u) * 36u + xc) = (w1_ok && k_ok)
+            ? float4(*(device const vec<W, 4> *)(gain + ulong(o0 + xr0 + 4u) * p.rank + k + xc)) : float4(0.0f);
+        *(threadgroup float4 *)(ws_f + xr0 * 36u + xc) = (w0_ok && k_ok)
+            ? float4(*(device const vec<W, 4> *)(forget + ulong(o0 + xr0) * p.rank + k + xc)) : float4(0.0f);
+        *(threadgroup float4 *)(ws_f + (xr0 + 4u) * 36u + xc) = (w1_ok && k_ok)
+            ? float4(*(device const vec<W, 4> *)(forget + ulong(o0 + xr0 + 4u) * p.rank + k + xc)) : float4(0.0f);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_float8x8 xa, wg, wf;
+            simdgroup_load(xa, xs + kk, 36u);
+            simdgroup_load(wg, ws_g + kk, 36u, ulong2(0, 0), true);
+            simdgroup_load(wf, ws_f + kk, 36u, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc_g, xa, wg, acc_g);
+            simdgroup_multiply_accumulate(acc_f, xa, wf, acc_f);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_store(acc_g, smem.out.g[sg], 8u);
+    simdgroup_store(acc_f, smem.out.f[sg], 8u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint r = tid >> 3, c = tid & 7u;
+    if (r < p.n_rows && o0 + c < p.n_embd) {
+        const ulong off = ulong(r) * p.n_embd + o0 + c;
+        const float xv = x[off], mv = msg[off];
+        const float gv = smem.out.g[0][tid] + smem.out.g[1][tid];
+        const float fv = smem.out.f[0][tid] + smem.out.f[1][tid];
+        y[off] = xv - ink_tanh(fv) * xv + ink_tanh(gv) * mv;
+    }
+}
+
+template [[host_name("ink_ctrl_apply_sb8_f32")]] kernel void ink_ctrl_apply_sb8_t<float>(
+    device const float *, device const float *, device const float *,
+    device const float *, device const float *, device float *,
+    constant InkCtrlParams &, uint, uint, uint, uint);
+template [[host_name("ink_ctrl_apply_sb8_f16")]] kernel void ink_ctrl_apply_sb8_t<half>(
+    device const float *, device const float *, device const float *,
+    device const half *, device const half *, device float *,
+    constant InkCtrlParams &, uint, uint, uint, uint);
+
+// Small-batch (2..8 rows) 3-controller (Q, K, V) down projection: 4-SG split-K MMA-8 (128 threads/TG).
+// Grid: [(rank + 7)/8, 3, 1], threads: [128, 1, 1].
+template<typename W>
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ink_ctrl_down_qkv_sb8_t(
+    device const float *c [[buffer(0)]],
+    device const float *msgs [[buffer(1)]],
+    device const float2 *scales_all [[buffer(2)]],
+    device const W *down0 [[buffer(3)]],
+    device const W *down1 [[buffer(4)]],
+    device const W *down2 [[buffer(5)]],
+    device float *g_all [[buffer(6)]],
+    constant InkCtrlQkvParams &p [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup union {
+        struct {
+            float xs[8 * 36];
+            float ws[8 * 36];
+        } k[4];
+        float out[4][8 * 8];
+    } smem;
+
+    threadgroup float *xs = smem.k[sg].xs;
+    threadgroup float *ws = smem.k[sg].ws;
+
+    const uint o0 = tg.x * 8u;
+    const uint ci = tg.y;
+    const ulong stream_el = ulong(p.n_rows) * p.n_embd;
+    device const float *x = c + (p.x_shared != 0u ? 0UL : ulong(ci) * stream_el);
+    device const float *msg = msgs + ulong(ci) * stream_el;
+    device const float2 *scales = scales_all + ulong(ci) * p.n_rows;
+    device const W *down = (ci == 0u) ? down0 : ((ci == 1u) ? down1 : down2);
+    device float *g_out = g_all + ulong(ci) * p.n_rows * p.rank;
+
+    const uint xr0 = lane >> 3;
+    const uint xc  = (lane & 7u) * 4u;
+    const bool r0_ok = xr0 < p.n_rows;
+    const bool r1_ok = (xr0 + 4u) < p.n_rows;
+    const bool w0_ok = (o0 + xr0) < p.rank;
+    const bool w1_ok = (o0 + xr0 + 4u) < p.rank;
+    const ulong row_el = ulong(p.n_embd) * 2UL;
+
+    const float2 sc0 = r0_ok ? scales[xr0] : float2(0.0f);
+    const float2 sc1 = r1_ok ? scales[xr0 + 4u] : float2(0.0f);
+
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint half_idx = 0u; half_idx < 2u; half_idx++) {
+        device const float *src = (half_idx == 0u) ? x : msg;
+        const float s0 = (half_idx == 0u) ? sc0.x : sc0.y;
+        const float s1 = (half_idx == 0u) ? sc1.x : sc1.y;
+        const uint w_col_off = (half_idx == 0u) ? 0u : p.n_embd;
+
+        for (uint k = sg * 32u; k < p.n_embd; k += 128u) {
+            const bool k_ok = (k + xc) < p.n_embd;
+            *(threadgroup float4 *)(xs + xr0 * 36u + xc) = (r0_ok && k_ok)
+                ? ((*(device const float4 *)(src + ulong(xr0) * p.n_embd + k + xc)) * s0) : float4(0.0f);
+            *(threadgroup float4 *)(xs + (xr0 + 4u) * 36u + xc) = (r1_ok && k_ok)
+                ? ((*(device const float4 *)(src + ulong(xr0 + 4u) * p.n_embd + k + xc)) * s1) : float4(0.0f);
+            *(threadgroup float4 *)(ws + xr0 * 36u + xc) = (w0_ok && k_ok)
+                ? float4(*(device const vec<W, 4> *)(down + ulong(o0 + xr0) * row_el + w_col_off + k + xc)) : float4(0.0f);
+            *(threadgroup float4 *)(ws + (xr0 + 4u) * 36u + xc) = (w1_ok && k_ok)
+                ? float4(*(device const vec<W, 4> *)(down + ulong(o0 + xr0 + 4u) * row_el + w_col_off + k + xc)) : float4(0.0f);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_float8x8 xa, wb;
+                simdgroup_load(xa, xs + kk, 36u);
+                simdgroup_load(wb, ws + kk, 36u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc, xa, wb, acc);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_store(acc, smem.out[sg], 8u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 64u) {
+        const uint r = tid >> 3, ch = tid & 7u;
+        if (r < p.n_rows && o0 + ch < p.rank) {
+            g_out[ulong(r) * p.rank + o0 + ch] =
+                (smem.out[0][tid] + smem.out[1][tid]) + (smem.out[2][tid] + smem.out[3][tid]);
+        }
+    }
+}
+
+template [[host_name("ink_ctrl_down_qkv_sb8_f32")]] kernel void ink_ctrl_down_qkv_sb8_t<float>(
+    device const float *, device const float *, device const float2 *,
+    device const float *, device const float *, device const float *,
+    device float *, constant InkCtrlQkvParams &, uint2, uint, uint, uint);
+template [[host_name("ink_ctrl_down_qkv_sb8_f16")]] kernel void ink_ctrl_down_qkv_sb8_t<half>(
+    device const float *, device const float *, device const float2 *,
+    device const half *, device const half *, device const half *,
+    device float *, constant InkCtrlQkvParams &, uint2, uint, uint, uint);
+
+// Small-batch (2..8 rows) 3-controller (Q, K, V) fused gain + forget + tanh + update: 2-SG split-K MMA-8 (64 threads/TG).
+// Grid: [(n_embd + 7)/8, 3, 1], threads: [64, 1, 1].
+template<typename W>
+[[max_total_threads_per_threadgroup(64)]]
+kernel void ink_ctrl_apply_qkv_sb8_t(
+    device const float *c [[buffer(0)]],
+    device const float *msgs [[buffer(1)]],
+    device const float *g_all [[buffer(2)]],
+    device const W *gain0 [[buffer(3)]],
+    device const W *forget0 [[buffer(4)]],
+    device const W *gain1 [[buffer(5)]],
+    device const W *forget1 [[buffer(6)]],
+    device const W *gain2 [[buffer(7)]],
+    device const W *forget2 [[buffer(8)]],
+    device float *y_all [[buffer(9)]],
+    constant InkCtrlQkvParams &p [[buffer(10)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup union {
+        struct {
+            float xs[8 * 36];
+            float ws_g[8 * 36];
+            float ws_f[8 * 36];
+        } k[2];
+        struct {
+            float g[2][8 * 8];
+            float f[2][8 * 8];
+        } out;
+    } smem;
+
+    threadgroup float *xs = smem.k[sg].xs;
+    threadgroup float *ws_g = smem.k[sg].ws_g;
+    threadgroup float *ws_f = smem.k[sg].ws_f;
+
+    const uint o0 = tg.x * 8u;
+    const uint ci = tg.y;
+    const ulong stream_el = ulong(p.n_rows) * p.n_embd;
+    device const float *x = c + (p.x_shared != 0u ? 0UL : ulong(ci) * stream_el);
+    device const float *msg = msgs + ulong(ci) * stream_el;
+    device const float *g = g_all + ulong(ci) * p.n_rows * p.rank;
+    device const W *gain = (ci == 0u) ? gain0 : ((ci == 1u) ? gain1 : gain2);
+    device const W *forget = (ci == 0u) ? forget0 : ((ci == 1u) ? forget1 : forget2);
+    device float *y = y_all + ulong(ci) * stream_el;
+
+    const uint xr0 = lane >> 3;
+    const uint xc  = (lane & 7u) * 4u;
+    const bool r0_ok = xr0 < p.n_rows;
+    const bool r1_ok = (xr0 + 4u) < p.n_rows;
+    const bool w0_ok = (o0 + xr0) < p.n_embd;
+    const bool w1_ok = (o0 + xr0 + 4u) < p.n_embd;
+
+    simdgroup_float8x8 acc_g = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc_f = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k = sg * 32u; k < p.rank; k += 64u) {
+        const bool k_ok = (k + xc) < p.rank;
+        *(threadgroup float4 *)(xs + xr0 * 36u + xc) = (r0_ok && k_ok)
+            ? (*(device const float4 *)(g + ulong(xr0) * p.rank + k + xc)) : float4(0.0f);
+        *(threadgroup float4 *)(xs + (xr0 + 4u) * 36u + xc) = (r1_ok && k_ok)
+            ? (*(device const float4 *)(g + ulong(xr0 + 4u) * p.rank + k + xc)) : float4(0.0f);
+        *(threadgroup float4 *)(ws_g + xr0 * 36u + xc) = (w0_ok && k_ok)
+            ? float4(*(device const vec<W, 4> *)(gain + ulong(o0 + xr0) * p.rank + k + xc)) : float4(0.0f);
+        *(threadgroup float4 *)(ws_g + (xr0 + 4u) * 36u + xc) = (w1_ok && k_ok)
+            ? float4(*(device const vec<W, 4> *)(gain + ulong(o0 + xr0 + 4u) * p.rank + k + xc)) : float4(0.0f);
+        *(threadgroup float4 *)(ws_f + xr0 * 36u + xc) = (w0_ok && k_ok)
+            ? float4(*(device const vec<W, 4> *)(forget + ulong(o0 + xr0) * p.rank + k + xc)) : float4(0.0f);
+        *(threadgroup float4 *)(ws_f + (xr0 + 4u) * 36u + xc) = (w1_ok && k_ok)
+            ? float4(*(device const vec<W, 4> *)(forget + ulong(o0 + xr0 + 4u) * p.rank + k + xc)) : float4(0.0f);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_float8x8 xa, wg, wf;
+            simdgroup_load(xa, xs + kk, 36u);
+            simdgroup_load(wg, ws_g + kk, 36u, ulong2(0, 0), true);
+            simdgroup_load(wf, ws_f + kk, 36u, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc_g, xa, wg, acc_g);
+            simdgroup_multiply_accumulate(acc_f, xa, wf, acc_f);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_store(acc_g, smem.out.g[sg], 8u);
+    simdgroup_store(acc_f, smem.out.f[sg], 8u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint r = tid >> 3, ch = tid & 7u;
+    if (r < p.n_rows && o0 + ch < p.n_embd) {
+        const ulong off = ulong(r) * p.n_embd + o0 + ch;
+        const float xv = x[off], mv = msg[off];
+        const float gv = smem.out.g[0][tid] + smem.out.g[1][tid];
+        const float fv = smem.out.f[0][tid] + smem.out.f[1][tid];
+        y[off] = xv - ink_tanh(fv) * xv + ink_tanh(gv) * mv;
+    }
+}
+
+template [[host_name("ink_ctrl_apply_qkv_sb8_f32")]] kernel void ink_ctrl_apply_qkv_sb8_t<float>(
+    device const float *, device const float *, device const float *,
+    device const float *, device const float *, device const float *,
+    device const float *, device const float *, device const float *,
+    device float *, constant InkCtrlQkvParams &, uint2, uint, uint, uint);
+template [[host_name("ink_ctrl_apply_qkv_sb8_f16")]] kernel void ink_ctrl_apply_qkv_sb8_t<half>(
+    device const float *, device const float *, device const float *,
+    device const half *, device const half *, device const half *,
+    device const half *, device const half *, device const half *,
+    device float *, constant InkCtrlQkvParams &, uint2, uint, uint, uint);

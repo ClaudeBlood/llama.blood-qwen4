@@ -1036,3 +1036,191 @@ test "ink_bench real sizes (1 row and 512 rows)" {
         }
     }
 }
+
+priv fn ink_rand_f32_buf(g: Gpu, count: u64, seed: u32, scale: f32) -> Buf needs { GpuSys } fails { GpuError } {
+    let st: u64 = (seed.to_u64() ^ 0x1357u64) & 0xFFFFFFFFu64
+    let v: Vec<f32> = Vec.with_capacity<f32>(count)
+    for _ in 0u64..count {
+        st = (st * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+        v.push(((st >> 16).to_f32() / 32768.0f32 - 1.0f32) * scale)
+    }
+    ink_upload(g, ink_f32_to_bytes(v))?
+}
+
+test "ink mixer loop control small-batch 2..8 matches old path (f32/f16, single/qkv, swa/full)" {
+    provide { GpuSys, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let p_new = InkMixerPipes.open(g)?
+        let p_old = p_new
+        p_old.small_rows = false
+        let eps: f32 = 1e-6f32
+
+        // Test both real Inkling shape (d=2304, rank=64) and non-32-aligned edge shape (d=100, rank=8)
+        for cfg in [(2304u32, 64u32), (100u32, 8u32)] {
+            let d = cfg.0
+            let rank = cfg.1
+            let max_rows: u32 = 8u32
+            let d64 = d.to_u64()
+            let r64 = rank.to_u64()
+
+            let b_blks = ink_rand_f32_buf(g, 3u64 * max_rows.to_u64() * d64, 11u32 + d, 0.4f32)?
+            let b_cur = ink_rand_f32_buf(g, max_rows.to_u64() * d64, 22u32 + d, 0.4f32)?
+            let b_msgs = ink_rand_f32_buf(g, 3u64 * max_rows.to_u64() * d64, 33u32 + d, 0.4f32)?
+            let b_q = ink_rand_f32_buf(g, 3u64 * d64, 44u32 + d, 0.3f32)?
+            let b_gq = ink_rand_f32_buf(g, d64, 55u32 + d, 1.0f32)?
+            let b_gk = ink_rand_f32_buf(g, d64, 66u32 + d, 1.0f32)?
+            let b_gv = ink_rand_f32_buf(g, d64, 77u32 + d, 1.0f32)?
+
+            let b_dq = ink_rand_f32_buf(g, r64 * 2u64 * d64, 101u32 + d, 0.08f32)?
+            let b_gq_w = ink_rand_f32_buf(g, d64 * r64, 102u32 + d, 0.08f32)?
+            let b_fq_w = ink_rand_f32_buf(g, d64 * r64, 103u32 + d, 0.08f32)?
+            let b_dk = ink_rand_f32_buf(g, r64 * 2u64 * d64, 104u32 + d, 0.08f32)?
+            let b_gk_w = ink_rand_f32_buf(g, d64 * r64, 105u32 + d, 0.08f32)?
+            let b_fk_w = ink_rand_f32_buf(g, d64 * r64, 106u32 + d, 0.08f32)?
+            let b_dv = ink_rand_f32_buf(g, r64 * 2u64 * d64, 107u32 + d, 0.08f32)?
+            let b_gv_w = ink_rand_f32_buf(g, d64 * r64, 108u32 + d, 0.08f32)?
+            let b_fv_w = ink_rand_f32_buf(g, d64 * r64, 109u32 + d, 0.08f32)?
+
+            let wq32 = InkCtrlWeights { down: At { buf: b_dq, off: 0 }, gain: At { buf: b_gq_w, off: 0 }, forget: At { buf: b_fq_w, off: 0 }, is_f16: false }
+            let wk32 = InkCtrlWeights { down: At { buf: b_dk, off: 0 }, gain: At { buf: b_gk_w, off: 0 }, forget: At { buf: b_fk_w, off: 0 }, is_f16: false }
+            let wv32 = InkCtrlWeights { down: At { buf: b_dv, off: 0 }, gain: At { buf: b_gv_w, off: 0 }, forget: At { buf: b_fv_w, off: 0 }, is_f16: false }
+
+            let cbytes = ink_ctrl_f16_bytes(d, rank)
+            let b_w16 = g.buffer(3u64 * cbytes)?
+            let ec = g.begin()?
+            let wq16 = p_new.enc_ctrl_to_f16(ec, wq32, b_w16, 0u64 * cbytes, d, rank)?
+            let wk16 = p_new.enc_ctrl_to_f16(ec, wk32, b_w16, 1u64 * cbytes, d, rank)?
+            let wv16 = p_new.enc_ctrl_to_f16(ec, wv32, b_w16, 2u64 * cbytes, d, rank)?
+            ec.submit()?
+            let _ = ec.wait()?
+
+            let b_scr = g.buffer(ink_mix_ctrl_qkv_scratch_bytes(max_rows, d, rank, false))?
+            let b_yo = g.buffer(3u64 * max_rows.to_u64() * d64 * 4u64)?
+            let b_yn = g.buffer(3u64 * max_rows.to_u64() * d64 * 4u64)?
+
+            for nr in 2u32..9u32 {
+                let blks = InkMixBlocks.block_major(At { buf: b_blks, off: 0 }, 3u32, nr, d)?
+                let n1 = nr.to_u64() * d64
+                let n3 = 3u64 * n1
+
+                for use_f16 in [false, true] {
+                    let wq = if use_f16 { wq16 } else { wq32 }
+                    let wk = if use_f16 { wk16 } else { wk32 }
+                    let wv = if use_f16 { wv16 } else { wv32 }
+
+                    // 1. Standalone enc_control
+                    let e1 = g.begin()?
+                    p_old.enc_control(e1, At { buf: b_cur, off: 0 }, At { buf: b_msgs, off: 0 }, wq, At { buf: b_scr, off: 0 }, At { buf: b_yo, off: 0 }, nr, d, rank)?
+                    e1.barrier()?
+                    p_new.enc_control(e1, At { buf: b_cur, off: 0 }, At { buf: b_msgs, off: 0 }, wq, At { buf: b_scr, off: 0 }, At { buf: b_yn, off: 0 }, nr, d, rank)?
+                    e1.submit()?
+                    let _ = e1.wait()?
+                    let r1 = ink_rel_err_mixer(ink_read_f32_mixer(b_yn, n1)?, ink_read_f32_mixer(b_yo, n1)?)
+                    assert r1.0 < 1e-5f64
+
+                    // 2. Fused FFN mix_ctrl_norm_ffn
+                    let e2 = g.begin()?
+                    p_old.enc_mix_ctrl_norm_ffn(e2, blks, At { buf: b_cur, off: 0 }, true, At { buf: b_q, off: 0 }, At { buf: b_msgs, off: 0 }, wq, At { buf: b_gq, off: 0 }, At { buf: b_scr, off: 0 }, At { buf: b_yo, off: 0 }, nr, d, rank, eps)?
+                    e2.barrier()?
+                    p_new.enc_mix_ctrl_norm_ffn(e2, blks, At { buf: b_cur, off: 0 }, true, At { buf: b_q, off: 0 }, At { buf: b_msgs, off: 0 }, wq, At { buf: b_gq, off: 0 }, At { buf: b_scr, off: 0 }, At { buf: b_yn, off: 0 }, nr, d, rank, eps)?
+                    e2.submit()?
+                    let _ = e2.wait()?
+                    let r2 = ink_rel_err_mixer(ink_read_f32_mixer(b_yn, n1)?, ink_read_f32_mixer(b_yo, n1)?)
+                    assert r2.0 < 1e-5f64
+
+                    // 3. Fused QKV SWA + Full
+                    for is_swa in [true, false] {
+                        let e3 = g.begin()?
+                        p_old.enc_mix_ctrl_norm_qkv(e3, blks, At { buf: b_cur, off: 0 }, true, is_swa, At { buf: b_q, off: 0 }, At { buf: b_msgs, off: 0 }, wq, wk, wv, At { buf: b_gq, off: 0 }, At { buf: b_gk, off: 0 }, At { buf: b_gv, off: 0 }, At { buf: b_scr, off: 0 }, At { buf: b_yo, off: 0 }, nr, d, rank, eps)?
+                        e3.barrier()?
+                        p_new.enc_mix_ctrl_norm_qkv(e3, blks, At { buf: b_cur, off: 0 }, true, is_swa, At { buf: b_q, off: 0 }, At { buf: b_msgs, off: 0 }, wq, wk, wv, At { buf: b_gq, off: 0 }, At { buf: b_gk, off: 0 }, At { buf: b_gv, off: 0 }, At { buf: b_scr, off: 0 }, At { buf: b_yn, off: 0 }, nr, d, rank, eps)?
+                        e3.submit()?
+                        let _ = e3.wait()?
+                        let r3 = ink_rel_err_mixer(ink_read_f32_mixer(b_yn, n3)?, ink_read_f32_mixer(b_yo, n3)?)
+                        assert r3.0 < 1e-5f64
+                    }
+                }
+            }
+
+            b_blks.release(); b_cur.release(); b_msgs.release(); b_q.release()
+            b_gq.release(); b_gk.release(); b_gv.release()
+            b_dq.release(); b_gq_w.release(); b_fq_w.release()
+            b_dk.release(); b_gk_w.release(); b_fk_w.release()
+            b_dv.release(); b_gv_w.release(); b_fv_w.release()
+            b_w16.release(); b_scr.release(); b_yo.release(); b_yn.release()
+        }
+    }
+}
+
+test "ink mixer loop control small-batch 2..8 speedup benchmark" {
+    provide { GpuSys, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let p_new = InkMixerPipes.open(g)?
+        let p_old = p_new
+        p_old.small_rows = false
+        let d: u32 = 2304u32
+        let rank: u32 = 64u32
+        let eps: f32 = 1e-6f32
+        let cbytes = ink_ctrl_f16_bytes(d, rank)
+        let n_inst: u32 = 16u32
+        let b_w16 = g.buffer(n_inst.to_u64() * 3u64 * cbytes)?
+        let b_blks = g.buffer(4u64 * 8u64 * d.to_u64() * 4u64)?
+        let b_cur = g.buffer(8u64 * d.to_u64() * 4u64)?
+        let b_msgs = g.buffer(3u64 * 8u64 * d.to_u64() * 4u64)?
+        let b_q = g.buffer(3u64 * d.to_u64() * 4u64)?
+        let b_g = g.buffer(d.to_u64() * 4u64)?
+        let b_scr = g.buffer(ink_mix_ctrl_qkv_scratch_bytes(8u32, d, rank, false))?
+        let b_out = g.buffer(3u64 * 8u64 * d.to_u64() * 4u64)?
+
+        let rep = std.bytes.Bytes.new()
+        rep.push_str("# Loop control small-batch benchmark (M4, d=2304, rank=64, f16, DRAM-cold 16 inst)\n")
+        for kind in [0u32, 1u32] {
+            let label = if kind == 0u32 { "FFN ctrl (1x) " } else { "QKV ctrl (3x) " }
+            rep.push_str("${label}:")
+            for nr in [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32] {
+                let blks = InkMixBlocks.block_major(At { buf: b_blks, off: 0 }, 4u32, nr, d)?
+                let eo = g.begin()?
+                for i in 0u32..n_inst {
+                    let base = i.to_u64() * 3u64 * cbytes
+                    let n_down = 2u64 * d.to_u64() * rank.to_u64() * 2u64
+                    let n_gf = d.to_u64() * rank.to_u64() * 2u64
+                    let w0 = InkCtrlWeights { down: At { buf: b_w16, off: base }, gain: At { buf: b_w16, off: base + n_down }, forget: At { buf: b_w16, off: base + n_down + n_gf }, is_f16: true }
+                    let w1 = InkCtrlWeights { down: At { buf: b_w16, off: base + cbytes }, gain: At { buf: b_w16, off: base + cbytes + n_down }, forget: At { buf: b_w16, off: base + cbytes + n_down + n_gf }, is_f16: true }
+                    let w2 = InkCtrlWeights { down: At { buf: b_w16, off: base + 2u64 * cbytes }, gain: At { buf: b_w16, off: base + 2u64 * cbytes + n_down }, forget: At { buf: b_w16, off: base + 2u64 * cbytes + n_down + n_gf }, is_f16: true }
+                    if kind == 0u32 {
+                        p_old.enc_mix_ctrl_norm_ffn(eo, blks, At { buf: b_cur, off: 0 }, true, At { buf: b_q, off: 0 }, At { buf: b_msgs, off: 0 }, w0, At { buf: b_g, off: 0 }, At { buf: b_scr, off: 0 }, At { buf: b_out, off: 0 }, nr, d, rank, eps)?
+                    } else {
+                        p_old.enc_mix_ctrl_norm_qkv(eo, blks, At { buf: b_cur, off: 0 }, true, true, At { buf: b_q, off: 0 }, At { buf: b_msgs, off: 0 }, w0, w1, w2, At { buf: b_g, off: 0 }, At { buf: b_g, off: 0 }, At { buf: b_g, off: 0 }, At { buf: b_scr, off: 0 }, At { buf: b_out, off: 0 }, nr, d, rank, eps)?
+                    }
+                    eo.barrier()?
+                }
+                eo.submit()?
+                let so = eo.wait()?
+                let uo = (so.end_ns - so.start_ns) / (n_inst.to_u64() * 1000u64)
+
+                let en = g.begin()?
+                for i in 0u32..n_inst {
+                    let base = i.to_u64() * 3u64 * cbytes
+                    let n_down = 2u64 * d.to_u64() * rank.to_u64() * 2u64
+                    let n_gf = d.to_u64() * rank.to_u64() * 2u64
+                    let w0 = InkCtrlWeights { down: At { buf: b_w16, off: base }, gain: At { buf: b_w16, off: base + n_down }, forget: At { buf: b_w16, off: base + n_down + n_gf }, is_f16: true }
+                    let w1 = InkCtrlWeights { down: At { buf: b_w16, off: base + cbytes }, gain: At { buf: b_w16, off: base + cbytes + n_down }, forget: At { buf: b_w16, off: base + cbytes + n_down + n_gf }, is_f16: true }
+                    let w2 = InkCtrlWeights { down: At { buf: b_w16, off: base + 2u64 * cbytes }, gain: At { buf: b_w16, off: base + 2u64 * cbytes + n_down }, forget: At { buf: b_w16, off: base + 2u64 * cbytes + n_down + n_gf }, is_f16: true }
+                    if kind == 0u32 {
+                        p_new.enc_mix_ctrl_norm_ffn(en, blks, At { buf: b_cur, off: 0 }, true, At { buf: b_q, off: 0 }, At { buf: b_msgs, off: 0 }, w0, At { buf: b_g, off: 0 }, At { buf: b_scr, off: 0 }, At { buf: b_out, off: 0 }, nr, d, rank, eps)?
+                    } else {
+                        p_new.enc_mix_ctrl_norm_qkv(en, blks, At { buf: b_cur, off: 0 }, true, true, At { buf: b_q, off: 0 }, At { buf: b_msgs, off: 0 }, w0, w1, w2, At { buf: b_g, off: 0 }, At { buf: b_g, off: 0 }, At { buf: b_g, off: 0 }, At { buf: b_scr, off: 0 }, At { buf: b_out, off: 0 }, nr, d, rank, eps)?
+                    }
+                    en.barrier()?
+                }
+                en.submit()?
+                let sn = en.wait()?
+                let un = (sn.end_ns - sn.start_ns) / (n_inst.to_u64() * 1000u64)
+                rep.push_str(" r${nr}=${uo}->${un}us")
+            }
+            rep.push_str("\n")
+        }
+        b_w16.release(); b_blks.release(); b_cur.release(); b_msgs.release(); b_q.release(); b_g.release(); b_scr.release(); b_out.release()
+        std.sys.Stdio.eprintln(rep.into_str_lossy())
+    }
+}

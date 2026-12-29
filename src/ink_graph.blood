@@ -117,6 +117,7 @@ pub struct InkGraph {
     pub history_tokens: Vec<u32>
     pub snap_len: u32
     pub snap_valid: bool
+    pub small_rows: bool
     priv g: Gpu
     priv model_path: str
     priv token_embd: InkTensorRef
@@ -145,6 +146,18 @@ pub struct InkGraph {
     priv conv_slot_bytes: u64
     priv conv_kv_bytes: u64
     priv conv_d_bytes: u64
+    /// Per-slot shortconv undo log `[n_slots]` packed as `[10, C]` per conv (`[old(3), x(0..6)]`) for `r = 2..8` passes.
+    priv conv_undo_buf: Buf
+    priv conv_undo_off: u64
+    priv conv_undo_owned: bool
+    priv conv_undo_slot_bytes: u64
+    priv conv_undo_kv_bytes: u64
+    priv conv_undo_d_bytes: u64
+    /// Active undoable `forward_rows` / `forward_rows_logits` pass (`undo_rows == 0` when none active).
+    priv undo_rows: u32
+    priv undo_pos_before: u32
+    priv undo_has_logits: bool
+    priv undo_argmax: [u32; 8]
     /// Prompt-end rollback snapshot of conv states + last logits.
     priv snap_conv_state: Buf
     priv snap_logits: Buf
@@ -480,9 +493,25 @@ pub fn InkGraph.open(g: Gpu, m: InkModel, ctx_len: u32) -> InkGraph needs { GpuS
     let attn_work_owned = moe_gu_down_bytes < need_attn_work
     let attn_work_buf = if attn_work_owned { g.buffer(need_attn_work)? } else { moe_scratch.gu_down }
 
+    // Conv undo log for `r = 2..8` passes: `[10, C]` per conv (`[old_state(3), x(0..6)]`).
+    // Alias the unused upper tail of `moe_scratch.gu_down` when it fits (keeps Inkling 2 Mini under 700 MB).
+    let conv_undo_kv_bytes = 10u64 * kv_dim * 4u64
+    let conv_undo_d_bytes = 10u64 * e * 4u64
+    let conv_undo_slot_bytes = conv_undo_kv_bytes * 2u64 + conv_undo_d_bytes * 2u64
+    let conv_undo_bytes = n_slots.to_u64() * conv_undo_slot_bytes
+    let sb_n: u64 = if mc < 8u64 { mc } else { 8u64 }
+    let sb_moe_gu = sb_n * c.n_expert_used.to_u64() * wide * 4u64
+    let sb_attn_w = ink_need_attn_work_bytes(sb_n, c)
+    let sb_ffn_sc = ink_mix_ctrl_ffn_scratch_bytes(sb_n.to_u32(), c.n_embd, c.gate_rank)
+    let conv_undo_base = ink_align16(ink_max_u64(sb_moe_gu, ink_max_u64(sb_attn_w, sb_ffn_sc)))
+    let conv_undo_owned = moe_gu_down_bytes < conv_undo_base + conv_undo_bytes
+    let conv_undo_off = if conv_undo_owned { 0u64 } else { conv_undo_base }
+    let conv_undo_buf = if conv_undo_owned { g.buffer(conv_undo_bytes)? } else { moe_scratch.gu_down }
+
     let vocab_bytes = c.n_vocab_unpadded.to_u64() * 4u64
+    let logits_buf_bytes = 8u64 * vocab_bytes
     let head_parts = ink_head_greedy_parts(c.n_vocab_unpadded).to_u64()
-    let head_part_bytes = ink_max_u64(64u64, head_parts * 4u64)
+    let head_part_bytes = ink_max_u64(64u64, 8u64 * head_parts * 4u64)
     let argmax_bytes = 64u64
     let dummy_bytes = 64u64
 
@@ -490,7 +519,7 @@ pub fn InkGraph.open(g: Gpu, m: InkModel, ctx_len: u32) -> InkGraph needs { GpuS
     let prelude_buf = g.buffer(prelude_bytes)?
     let blocks_pool_buf = g.buffer(blocks_pool_bytes)?
     let ffn_in_buf = g.buffer(ffn_in_bytes)?
-    let logits_buf = g.buffer(vocab_bytes)?
+    let logits_buf = g.buffer(logits_buf_bytes)?
     let snap_logits_buf = g.buffer(vocab_bytes)?
     let head_part_vals_buf = g.buffer(head_part_bytes)?
     let head_part_ids_buf = g.buffer(head_part_bytes)?
@@ -500,7 +529,8 @@ pub fn InkGraph.open(g: Gpu, m: InkModel, ctx_len: u32) -> InkGraph needs { GpuS
     let graph_scratch_bytes = cur_bytes + prelude_bytes + blocks_pool_bytes + ffn_in_bytes
         + (if msgs_owned { need_msgs } else { 0u64 })
         + (if attn_work_owned { need_attn_work } else { 0u64 })
-        + vocab_bytes * 2u64 + head_part_bytes * 2u64 + argmax_bytes + dummy_bytes
+        + (if conv_undo_owned { conv_undo_bytes } else { 0u64 })
+        + logits_buf_bytes + vocab_bytes + head_part_bytes * 2u64 + argmax_bytes + dummy_bytes
     let total_bytes = kv_win_bytes + kv_full_bytes + ctrl_f16_bytes
         + conv_state_bytes * 2u64 + attn_scratch_bytes + moe_scratch_bytes + graph_scratch_bytes
 
@@ -517,6 +547,7 @@ pub fn InkGraph.open(g: Gpu, m: InkModel, ctx_len: u32) -> InkGraph needs { GpuS
     res_bufs.push(ffn_in_buf)
     if msgs_owned { res_bufs.push(msgs_buf) }
     if attn_work_owned { res_bufs.push(attn_work_buf) }
+    if conv_undo_owned { res_bufs.push(conv_undo_buf) }
     res_bufs.push(logits_buf)
     res_bufs.push(head_part_vals_buf)
     res_bufs.push(head_part_ids_buf)
@@ -563,6 +594,7 @@ pub fn InkGraph.open(g: Gpu, m: InkModel, ctx_len: u32) -> InkGraph needs { GpuS
         history_tokens: [],
         snap_len: 0u32,
         snap_valid: false,
+        small_rows: true,
         g: g,
         model_path: m.path.clone(),
         token_embd: m.weights.token_embd,
@@ -588,6 +620,16 @@ pub fn InkGraph.open(g: Gpu, m: InkModel, ctx_len: u32) -> InkGraph needs { GpuS
         conv_slot_bytes: conv_slot_bytes,
         conv_kv_bytes: conv_kv_bytes,
         conv_d_bytes: conv_d_bytes,
+        conv_undo_buf: conv_undo_buf,
+        conv_undo_off: conv_undo_off,
+        conv_undo_owned: conv_undo_owned,
+        conv_undo_slot_bytes: conv_undo_slot_bytes,
+        conv_undo_kv_bytes: conv_undo_kv_bytes,
+        conv_undo_d_bytes: conv_undo_d_bytes,
+        undo_rows: 0u32,
+        undo_pos_before: 0u32,
+        undo_has_logits: false,
+        undo_argmax: [0u32; 8],
         snap_conv_state: snap_conv_state,
         snap_logits: snap_logits_buf,
         snap_tokens: [],
@@ -637,6 +679,7 @@ pub fn InkGraph.release(mut gr: InkGraph) needs { GpuSys } {
     gr.ffn_in.release()
     if gr.msgs_owned { gr.msgs_buf.release() }
     if gr.attn_work_owned { gr.attn_work_buf.release() }
+    if gr.conv_undo_owned { gr.conv_undo_buf.release() }
     gr.logits.release()
     gr.head_part_vals.release()
     gr.head_part_ids.release()
@@ -659,8 +702,11 @@ pub fn InkGraph.is_eog(gr: InkGraph, id: u32) -> bool {
     gr.eog.contains(id)
 }
 
-/// Resets live sequence state to position 0 (zeros all 48 shortconv states, clears all 48 KV caches).
+/// Resets live sequence state to position 0 (zeros all 48 shortconv states, clears all 48 KV caches,
+/// and invalidates any saved prompt checkpoint).
 pub fn InkGraph.reset(mut gr: InkGraph) needs { GpuSys } fails { GpuError } {
+    gr.clear_undo()
+    gr.clear_checkpoint()
     gr.pos = 0u32
     gr.history_tokens.clear()
     for i in 0u64..gr.attn_caches.len() {
@@ -669,10 +715,18 @@ pub fn InkGraph.reset(mut gr: InkGraph) needs { GpuSys } fails { GpuError } {
     ink_zero_buf(gr.conv_state, gr.conv_state_bytes, gr.zeros)?
 }
 
+priv fn InkGraph.clear_undo(mut gr: InkGraph) {
+    gr.undo_rows = 0u32
+    gr.undo_pos_before = 0u32
+    gr.undo_has_logits = false
+    gr.undo_argmax = [0u32; 8]
+}
+
 pub fn InkGraph.clear_checkpoint(mut gr: InkGraph) {
     gr.snap_valid = false
     gr.snap_len = 0u32
     gr.snap_tokens.clear()
+    gr.snap_argmax = 0u32
     gr.snap_has_logits = false
 }
 
@@ -689,9 +743,13 @@ pub fn InkGraph.save_checkpoint(mut gr: InkGraph, has_logits: bool, last_argmax:
     gr.snap_valid = true
 }
 
-/// Returns true if the saved prompt checkpoint is valid and every KV cache slot can still roll back to `snap_len`.
+/// Returns true if the saved prompt checkpoint is valid, live history starts with `snap_tokens`,
+/// and every KV cache slot can still roll back to `snap_len`.
 pub fn InkGraph.can_rollback_to_checkpoint(gr: InkGraph) -> bool {
-    if !gr.snap_valid || gr.pos < gr.snap_len { return false }
+    if !gr.snap_valid || gr.snap_len == 0u32 || gr.pos < gr.snap_len { return false }
+    if gr.snap_tokens.len() != gr.snap_len.to_u64() || !ink_prefix_matches(gr.history_tokens, gr.snap_tokens) {
+        return false
+    }
     let new_len = gr.snap_len
     for ac in gr.attn_caches {
         if new_len > ac.len { return false }
@@ -716,8 +774,9 @@ pub fn InkGraph.rollback_to_checkpoint(mut gr: InkGraph) needs { GpuSys } fails 
         fail GpuError { message: "ink_graph: cannot roll back forward from pos ${gr.pos} to ${gr.snap_len}" }
     }
     if !gr.can_rollback_to_checkpoint() {
-        fail GpuError { message: "ink_graph: cannot roll back from pos ${gr.pos} to ${gr.snap_len} (windowed KV cells overwritten)" }
+        fail GpuError { message: "ink_graph: cannot roll back from pos ${gr.pos} to ${gr.snap_len} (history mismatch or windowed KV cells overwritten)" }
     }
+    gr.clear_undo()
     for i in 0u64..gr.attn_caches.len() {
         gr.attn_caches[i].truncate(gr.snap_len)?
     }
@@ -736,11 +795,15 @@ pub fn InkGraph.rollback_to_checkpoint(mut gr: InkGraph) needs { GpuSys } fails 
     gr.pos = gr.snap_len
 }
 
-/// Reads the current `[n_vocab_unpadded]` logits row from the GPU.
-pub fn InkGraph.logits_row(gr: InkGraph) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+/// Reads row `row` (`0..8`) of `[n_vocab_unpadded]` logits from `gr.logits`.
+pub fn InkGraph.logits_row_at(gr: InkGraph, row: u32) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    if row >= 8u32 {
+        fail GpuError { message: "ink_graph: logits_row_at($row) out of range 0..8" }
+    }
     let nv = gr.config.n_vocab_unpadded.to_u64()
-    let raw: Vec<u8> = Vec.filled(nv * 4u64, 0u8)
-    gr.logits.read(0, mut raw)?
+    let row_b = nv * 4u64
+    let raw: Vec<u8> = Vec.filled(row_b, 0u8)
+    gr.logits.read(row.to_u64() * row_b, mut raw)?
     let out: Vec<f32> = Vec.with_capacity<f32>(nv)
     for i in 0u64..nv {
         out.push(f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64)))
@@ -748,11 +811,26 @@ pub fn InkGraph.logits_row(gr: InkGraph) -> Vec<f32> needs { GpuSys } fails { Gp
     out
 }
 
+/// Reads the current `[n_vocab_unpadded]` logits row (row 0) from the GPU.
+pub fn InkGraph.logits_row(gr: InkGraph) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    gr.logits_row_at(0u32)?
+}
+
 /// Reads the GPU argmax token ID computed for the last logits row.
 pub fn InkGraph.read_argmax(gr: InkGraph) -> u32 needs { GpuSys } fails { GpuError } {
     let raw: [u8; 4] = [0u8; 4]
     gr.argmax_buf.read(0, mut raw)?
     std.bytes.load_u32_le(raw, 0)
+}
+
+priv fn InkGraph.read_argmax_n(gr: InkGraph, n: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.filled(n.to_u64() * 4u64, 0u8)
+    gr.argmax_buf.read(0, mut raw)?
+    let out: Vec<u32> = Vec.with_capacity<u32>(n.to_u64())
+    for i in 0u64..n.to_u64() {
+        out.push(std.bytes.load_u32_le(raw, i * 4u64))
+    }
+    out
 }
 
 priv fn ink_read_embed_rows_fd(fd: std.os.Fd, te: InkTensorRef, nv: u64, tokens: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
@@ -823,7 +901,9 @@ priv fn InkGraph.mat(gr: InkGraph, e: Enc, r: InkTensorRef, x: At, y: At, n: u32
     if r.win == INK_WIN_CPU || r.win.to_u64() >= gr.windows.len() {
         fail GpuError { message: "ink_graph: tensor not mapped in GPU window (win=${r.win})" }
     }
-    gr.mm.enc(e, gr.windows[r.win.to_u64()].buf, ink_to_tref(r), x, y, n)?
+    let mm = gr.mm
+    mm.small_rows = gr.small_rows
+    mm.enc(e, gr.windows[r.win.to_u64()].buf, ink_to_tref(r), x, y, n)?
 }
 
 priv fn InkGraph.enc_rms_norm_w(
@@ -886,7 +966,7 @@ priv fn InkGraph.enc_pass_transition(gr: InkGraph, e: Enc, n: u32) needs { GpuSy
 /// When `msgs_ready` is true, Stage 0 (`enc_mix` for 4 messages) was already overlapped with the prior visit's Stage 8.
 /// Overlaps `enc_conv_kv` with `q/r/sink/gate` projections and overlaps Stage 8 with the next visit's Stage 0 (or bank copy).
 priv fn InkGraph.enc_visit(
-    mut gr: InkGraph, e: Enc, pass: u32, p: u32, n: u32, mut n_blocks: u32, msgs_ready: bool,
+    mut gr: InkGraph, e: Enc, pass: u32, p: u32, n: u32, mut n_blocks: u32, msgs_ready: bool, log_undo: bool,
 ) -> bool needs { GpuSys } fails { GpuError } {
     let c = gr.config
     let slot = ink_slot_for(c, pass, p)?
@@ -927,6 +1007,11 @@ priv fn InkGraph.enc_visit(
     let v_st = ink_at(gr.conv_state, cbase + gr.conv_kv_bytes)
     let ap_st = ink_at(gr.conv_state, cbase + gr.conv_kv_bytes * 2u64)
     let fp_st = ink_at(gr.conv_state, cbase + gr.conv_kv_bytes * 2u64 + gr.conv_d_bytes)
+    let ubase = gr.conv_undo_off + slot.to_u64() * gr.conv_undo_slot_bytes
+    let k_un = ink_at(gr.conv_undo_buf, ubase)
+    let v_un = ink_at(gr.conv_undo_buf, ubase + gr.conv_undo_kv_bytes)
+    let ap_un = ink_at(gr.conv_undo_buf, ubase + gr.conv_undo_kv_bytes * 2u64)
+    let fp_un = ink_at(gr.conv_undo_buf, ubase + gr.conv_undo_kv_bytes * 2u64 + gr.conv_undo_d_bytes)
 
     // Stage 0 (loop passes 1..): compute 4 messages if not already overlapped with previous Stage 8.
     if has_msg && !msgs_ready {
@@ -987,7 +1072,9 @@ priv fn InkGraph.enc_visit(
         let gq = if is_swa { ly.attn_norm.at(gr.windows)? } else { ly.attn_q_inp_norm.at(gr.windows)? }
         let gk = if is_swa { gq } else { ly.attn_k_inp_norm.at(gr.windows)? }
         let gv = if is_swa { gq } else { ly.attn_v_inp_norm.at(gr.windows)? }
-        gr.mixer.enc_mix_ctrl_norm_qkv(
+        let mix = gr.mixer
+        mix.small_rows = gr.small_rows
+        mix.enc_mix_ctrl_norm_qkv(
             e, cur_blks, cur_in, true, is_swa, ly.attn_res_query.at(gr.windows)?,
             ink_at(gr.msgs_buf, 0),
             gr.ctrl_f16[cb], gr.ctrl_f16[cb + 1u64], gr.ctrl_f16[cb + 2u64],
@@ -1015,12 +1102,21 @@ priv fn InkGraph.enc_visit(
     }
     e.barrier()?
 
-    gr.mixer.enc_conv_kv(
-        e,
-        k_at, ly.attn_k_conv.at(gr.windows)?, ktaps_at, k_st, k_at,
-        v_at, ly.attn_v_conv.at(gr.windows)?, vtaps_at, v_st, v_at,
-        n, kv_dim, if is_swa { 0u32 } else { c.kv_heads },
-    )?
+    if log_undo {
+        gr.mixer.enc_conv_kv_log(
+            e,
+            k_at, ly.attn_k_conv.at(gr.windows)?, ktaps_at, k_st, k_at, k_un,
+            v_at, ly.attn_v_conv.at(gr.windows)?, vtaps_at, v_st, v_at, v_un,
+            n, kv_dim, if is_swa { 0u32 } else { c.kv_heads },
+        )?
+    } else {
+        gr.mixer.enc_conv_kv(
+            e,
+            k_at, ly.attn_k_conv.at(gr.windows)?, ktaps_at, k_st, k_at,
+            v_at, ly.attn_v_conv.at(gr.windows)?, vtaps_at, v_st, v_at,
+            n, kv_dim, if is_swa { 0u32 } else { c.kv_heads },
+        )?
+    }
     gr.mat(e, ly.attn_q, q_in, q_at, n)?
     gr.mat(e, ly.attn_rel, q_in, r_at, n)?
     gr.mat(e, ly.attn_sink_proj, q_in, sink_at, n)?
@@ -1037,7 +1133,9 @@ priv fn InkGraph.enc_visit(
     }
     let attn_out_at = ink_at(gr.attn_work_buf, 0)
     let cache = gr.attn_caches[slot.to_u64()]
-    gr.attn_pipes.enc_forward(e, acfg, mut cache, gr.attn_scratch, ainp, aw, attn_out_at, n)?
+    let ap = gr.attn_pipes
+    ap.small_rows = gr.small_rows
+    ap.enc_forward(e, acfg, mut cache, gr.attn_scratch, ainp, aw, attn_out_at, n)?
     gr.attn_caches[slot.to_u64()] = cache
     e.barrier()?
 
@@ -1046,10 +1144,18 @@ priv fn InkGraph.enc_visit(
     gr.mat(e, ly.attn_output, attn_out_at, tmp_d_at, n)?
     e.barrier()?
     if push_block {
-        gr.mixer.enc_conv(e, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, dummy, ap_st, ink_at(gr.cur, 0), n, ne, 0u32)?
+        if log_undo {
+            gr.mixer.enc_conv_log(e, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, dummy, ap_st, ink_at(gr.cur, 0), ap_un, n, ne, 0u32)?
+        } else {
+            gr.mixer.enc_conv(e, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, dummy, ap_st, ink_at(gr.cur, 0), n, ne, 0u32)?
+        }
         n_blocks += 1u32
     } else {
-        gr.mixer.enc_conv_add(e, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, ap_st, cur_in, ink_at(gr.cur, 0), n, ne)?
+        if log_undo {
+            gr.mixer.enc_conv_add_log(e, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, ap_st, cur_in, ink_at(gr.cur, 0), ap_un, n, ne)?
+        } else {
+            gr.mixer.enc_conv_add(e, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, ap_st, cur_in, ink_at(gr.cur, 0), n, ne)?
+        }
     }
     e.barrier()?
 
@@ -1063,7 +1169,9 @@ priv fn InkGraph.enc_visit(
     } else {
         let cb = (p - c.core_start).to_u64() * 4u64
         let msg_ffn = ink_at(gr.msgs_buf, 3u64 * stream_bytes)
-        gr.mixer.enc_mix_ctrl_norm_ffn(
+        let mix = gr.mixer
+        mix.small_rows = gr.small_rows
+        mix.enc_mix_ctrl_norm_ffn(
             e, ffn_blks, ink_at(gr.cur, 0), true, ly.ffn_res_query.at(gr.windows)?,
             msg_ffn, gr.ctrl_f16[cb + 3u64], ly.ffn_norm.at(gr.windows)?,
             ink_at(gr.attn_work_buf, 0), ink_at(gr.ffn_in, 0), n, ne, c.gate_rank, eps,
@@ -1089,12 +1197,18 @@ priv fn InkGraph.enc_visit(
         situ_beta: c.situ_beta,
         situ_linear_beta: c.situ_linear_beta,
     }
-    gr.moe.enc(e, mw, gr.moe_scratch, ink_at(gr.ffn_in, 0), ink_at(gr.ffn_in, 0), n)?
+    let moe = gr.moe
+    moe.small_rows = gr.small_rows
+    moe.enc(e, mw, gr.moe_scratch, ink_at(gr.ffn_in, 0), ink_at(gr.ffn_in, 0), n)?
     e.barrier()?
 
     // Stage 8: FFN post-conv + residual add (overlapped with next visit's loop msg mix or pass-end bank copy).
     let dst_cur = if pass == 0u32 && p + 1u32 == c.core_start { ink_at(gr.prelude, 0) } else { ink_at(gr.cur, 0) }
-    gr.mixer.enc_conv_add(e, ink_at(gr.ffn_in, 0), ly.ffn_post_conv.at(gr.windows)?, fp_st, ink_at(gr.cur, 0), dst_cur, n, ne)?
+    if log_undo {
+        gr.mixer.enc_conv_add_log(e, ink_at(gr.ffn_in, 0), ly.ffn_post_conv.at(gr.windows)?, fp_st, ink_at(gr.cur, 0), dst_cur, fp_un, n, ne)?
+    } else {
+        gr.mixer.enc_conv_add(e, ink_at(gr.ffn_in, 0), ly.ffn_post_conv.at(gr.windows)?, fp_st, ink_at(gr.cur, 0), dst_cur, n, ne)?
+    }
 
     let next_msgs_ready = false
     if has_msg && p + 1u32 < c.core_end {
@@ -1135,14 +1249,21 @@ priv fn InkGraph.enc_head_rows(
     let out_buf = gr.windows[ow.win.to_u64()].buf
     let out_tref = ink_to_tref(ow)
     let vocab = c.n_vocab_unpadded
+    let mm = gr.mm
+    mm.small_rows = gr.small_rows
     if out_rows == 1u32 && !need_logits && ow.ggml_type == 13u32 {
-        gr.mm.enc_head_greedy_r1(
+        mm.enc_head_greedy_r1(
             e, out_buf, out_tref, ink_at(gr.ffn_in, 0),
             ink_at(gr.head_part_vals, 0), ink_at(gr.head_part_ids, 0), ink_at(gr.argmax_buf, 0), vocab,
         )?
+    } else if out_rows >= 2u32 && out_rows <= 8u32 && !need_logits && ow.ggml_type == 13u32 && gr.small_rows {
+        mm.enc_head_greedy_sb(
+            e, out_buf, out_tref, ink_at(gr.ffn_in, 0),
+            ink_at(gr.head_part_vals, 0), ink_at(gr.head_part_ids, 0), ink_at(gr.argmax_buf, 0), out_rows, vocab,
+        )?
     } else {
         let cap = if need_logits { c.final_logit_softcapping } else { 0.0f32 }
-        gr.mm.enc_head_argmax(
+        mm.enc_head_argmax(
             e, out_buf, out_tref, ink_at(gr.ffn_in, 0), logits_dst, ink_at(gr.argmax_buf, 0), out_rows, vocab, cap,
         )?
     }
@@ -1150,7 +1271,7 @@ priv fn InkGraph.enc_head_rows(
 
 /// Encodes visits `from..to` (plus initial `token_embd_norm` when `from == 0`, and optional head when `to == visits.len()`).
 priv fn InkGraph.enc_forward_range(
-    mut gr: InkGraph, e: Enc, n: u32, from: u64, to: u64, mut n_blocks: u32, need_head: bool, need_logits: bool,
+    mut gr: InkGraph, e: Enc, n: u32, from: u64, to: u64, mut n_blocks: u32, need_head: bool, need_logits: bool, log_undo: bool,
 ) needs { GpuSys } fails { GpuError } {
     let c = gr.config
     if from == 0u64 {
@@ -1167,7 +1288,7 @@ priv fn InkGraph.enc_forward_range(
             n_blocks = gr.pre_blocks
             msgs_ready = false
         }
-        msgs_ready = gr.enc_visit(e, pass, p, n, mut n_blocks, msgs_ready)?
+        msgs_ready = gr.enc_visit(e, pass, p, n, mut n_blocks, msgs_ready, log_undo)?
     }
     if to == gr.visits.len() && need_head {
         gr.enc_head_rows(e, n, n_blocks, 1u32, need_logits, ink_at(gr.logits, 0))?
@@ -1179,7 +1300,7 @@ priv fn InkGraph.enc_forward_all(
     mut gr: InkGraph, e: Enc, n: u32, need_head: bool, need_logits: bool,
 ) needs { GpuSys } fails { GpuError } {
     let n_blocks: u32 = 0u32
-    gr.enc_forward_range(e, n, 0u64, gr.visits.len(), mut n_blocks, need_head, need_logits)?
+    gr.enc_forward_range(e, n, 0u64, gr.visits.len(), mut n_blocks, need_head, need_logits, false)?
 }
 
 /// Computes softcapped logits for the already-normalized final hidden row in `gr.ffn_in[0]` and returns best non-EOG.
@@ -1220,6 +1341,7 @@ pub fn InkGraph.forward_chunked(
         fail GpuError { message: "ink_graph: forward_chunked requires at least 1 token" }
     }
     gr.check_tokens(tokens)?
+    gr.clear_undo()
     let cs = if chunk_size == 0u32 || chunk_size > gr.max_chunk { gr.max_chunk } else { chunk_size }
     let t_start = std.perf.now_ns()
     let total = tokens.len()
@@ -1245,13 +1367,13 @@ pub fn InkGraph.forward_chunked(
             let split = gr.config.core_start.to_u64()
             let n_blocks: u32 = 0u32
             let e0 = gr.g.begin()?
-            gr.enc_forward_range(e0, 1u32, 0u64, split, mut n_blocks, false, false)?
+            gr.enc_forward_range(e0, 1u32, 0u64, split, mut n_blocks, false, false, false)?
             e0.submit()?
 
             let e1_opt: Option<Enc> = .None
             let mid_res = try {
                 let e1 = gr.g.begin()?
-                gr.enc_forward_range(e1, 1u32, split, gr.visits.len(), mut n_blocks, need_head, need_logits)?
+                gr.enc_forward_range(e1, 1u32, split, gr.visits.len(), mut n_blocks, need_head, need_logits, false)?
                 e1.submit()?
                 e1_opt = .Some(e1)
             }
@@ -1348,7 +1470,8 @@ pub fn InkGraph.prefill_prompt(
     let _ = gr.forward_chunked(tokens[reused.to_u64()..tokens.len()], gr.max_chunk, true, need_logits)?
     let am = gr.read_argmax()?
     let have_logits = need_logits || gr.weights.output.ggml_type != 13u32
-    gr.save_checkpoint(have_logits, am)?
+    // Only a run that asked for logits has them soft-capped, so only those may serve a later sampled turn.
+    gr.save_checkpoint(need_logits, am)?
     let out_tok = if ignore_eos && gr.eog.contains(am) { gr.best_non_eog_from_final(have_logits)? } else { am }
     (reused, rem.to_u32(), out_tok)
 }
@@ -1367,6 +1490,7 @@ pub fn InkGraph.step_greedy(mut gr: InkGraph, token: u32, ignore_eos: bool) -> u
 /// Single-token greedy decode step in a single command buffer (for A/B comparison with split-CB `step_greedy`).
 pub fn InkGraph.step_greedy_single_cb(mut gr: InkGraph, token: u32, ignore_eos: bool) -> u32 needs { GpuSys, std.sys.Fs } fails { GpuError } {
     gr.check_tokens([token])?
+    gr.clear_undo()
     let t0 = std.perf.now_ns()
     let emb = gr.read_embed([token])?
     let t1 = std.perf.now_ns()
@@ -1398,6 +1522,250 @@ pub fn InkGraph.step_greedy_single_cb(mut gr: InkGraph, token: u32, ignore_eos: 
 pub fn InkGraph.step_logits(mut gr: InkGraph, token: u32) -> u32 needs { GpuSys, std.sys.Fs } fails { GpuError } {
     let _ = gr.forward_chunked([token], 1u32, true, true)?
     gr.read_argmax()?
+}
+
+/// Computes logits for row `row` (`0..r`) of the normalized final hidden states still in `gr.ffn_in`
+/// (immediately after `forward_rows`) and returns the best non-EOG token ID.
+pub fn InkGraph.best_non_eog_row(gr: InkGraph, row: u32) -> u32 needs { GpuSys } fails { GpuError } {
+    if row >= 8u32 || (gr.undo_rows > 0u32 && row >= gr.undo_rows) {
+        fail GpuError { message: "ink_graph: best_non_eog_row($row) out of range" }
+    }
+    let c = gr.config
+    let ow = gr.weights.output
+    let row_off = row.to_u64() * c.n_embd.to_u64() * 4u64
+    let e = gr.g.begin()?
+    gr.mm.enc_head(
+        e, gr.windows[ow.win.to_u64()].buf, ink_to_tref(ow),
+        ink_at(gr.ffn_in, row_off), ink_at(gr.logits, 0), 1u32, c.n_vocab_unpadded, 0.0f32,
+    )?
+    e.submit()?
+    let _ = e.wait()?
+    let logits = gr.logits_row()?
+    let best: u32 = 0u32
+    let best_v = f32.from_bits(0xFF80_0000u32)
+    for t in 0u64..logits.len() {
+        let id = t.to_u32()
+        if !gr.eog.contains(id) && logits[t] > best_v {
+            best = id
+            best_v = logits[t]
+        }
+    }
+    best
+}
+
+/// Shared GPU runner for `forward_rows` (`need_logits = false`) and `forward_rows_logits` (`need_logits = true`)
+/// over `2..=8` tokens. Never allocates per-pass GPU buffers (`gr.logits` is pre-allocated for 8 rows in `open`).
+priv fn InkGraph.run_rows_gpu(
+    mut gr: InkGraph, tokens: [u32], need_logits: bool,
+) -> Vec<u32> needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let n = tokens.len().to_u32()
+    let pos_before = gr.pos
+    gr.clear_undo()
+
+    let t_start = std.perf.now_ns()
+    let te0 = std.perf.now_ns()
+    let emb = gr.read_embed(tokens)?
+    let te1 = std.perf.now_ns()
+    let embed_ns = te1 - te0
+    gr.upload_cur(emb)?
+
+    let prev_caches: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(gr.attn_caches.len())
+    for ac in gr.attn_caches { prev_caches.push((ac.len, ac.oldest_valid)) }
+    let submitted = false
+    let gpu_ns: u64 = 0u64
+    let run_res = try {
+        let e = gr.g.begin()?
+        let n_blocks: u32 = 0u32
+        gr.enc_forward_range(e, n, 0u64, gr.visits.len(), mut n_blocks, false, false, true)?
+        gr.enc_head_rows(e, n, n_blocks, n, need_logits, ink_at(gr.logits, 0))?
+        e.submit()?
+        submitted = true
+        let sp = e.wait()?
+        gpu_ns = sp.end_ns - sp.start_ns
+    }
+    if run_res is .Err(err) {
+        gr.clear_undo()
+        if !submitted {
+            for i in 0u64..prev_caches.len() {
+                let (plen, pov) = prev_caches[i]
+                gr.attn_caches[i].len = plen
+                gr.attn_caches[i].oldest_valid = pov
+            }
+        } else {
+            gr.clear_checkpoint()
+        }
+        fail err
+    }
+
+    let ams = gr.read_argmax_n(n)?
+    gr.pos += n
+    for t in tokens { gr.history_tokens.push(t) }
+    gr.undo_rows = n
+    gr.undo_pos_before = pos_before
+    gr.undo_has_logits = need_logits
+    for i in 0u64..n.to_u64() { gr.undo_argmax[i] = ams[i] }
+
+    let t_end = std.perf.now_ns()
+    let tot_ns = t_end - t_start
+    gr.last_stats = InkStepStats {
+        gpu_ns: gpu_ns,
+        embed_ns: embed_ns,
+        cpu_ns: if tot_ns > gpu_ns { tot_ns - gpu_ns } else { 0u64 },
+        total_ns: tot_ns,
+    }
+    ams
+}
+
+/// Runs `1..=8` tokens in one pass and returns the greedy next-token choice after every row (`len == tokens.len()`).
+/// Advances `gr.pos` and `gr.history_tokens` by `tokens.len()` and updates `gr.last_stats`.
+/// For `2..=8` tokens, logs shortconv undo state on GPU so `keep_rows(k)` (`1 <= k <= r`) can roll back without re-running the model.
+/// For Q5_K `output.weight` with `small_rows == true`, uses the fused multi-row greedy head without materializing logits.
+pub fn InkGraph.forward_rows(
+    mut gr: InkGraph, tokens: [u32],
+) -> Vec<u32> needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if tokens.is_empty() || tokens.len() > 8u64 {
+        fail GpuError { message: "ink_graph: forward_rows requires 1..8 tokens, got ${tokens.len()}" }
+    }
+    let n = tokens.len().to_u32()
+    if n > gr.max_chunk {
+        fail GpuError { message: "ink_graph: forward_rows count ($n) exceeds max_chunk (${gr.max_chunk})" }
+    }
+    gr.check_tokens(tokens)?
+    let pos_before = gr.pos
+    if n == 1u32 {
+        let _ = gr.forward_chunked(tokens, 1u32, true, false)?
+        let am = gr.read_argmax()?
+        gr.undo_rows = 1u32
+        gr.undo_pos_before = pos_before
+        gr.undo_has_logits = false
+        gr.undo_argmax[0] = am
+        return [am]
+    }
+    gr.run_rows_gpu(tokens, false)?
+}
+
+/// Runs `1..=8` tokens in one pass, computing softcapped `[n_vocab_unpadded]` logits for every row
+/// into the pre-allocated 8-row `gr.logits` buffer (same softcap as `step_logits`), and returns all `r` rows.
+/// After a subsequent `keep_rows(k)` (`1 <= k <= r`), `gr.logits` (row 0) and `gr.read_argmax()` hold those of row `k`.
+pub fn InkGraph.forward_rows_logits(
+    mut gr: InkGraph, tokens: [u32],
+) -> Vec<Vec<f32>> needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if tokens.is_empty() || tokens.len() > 8u64 {
+        fail GpuError { message: "ink_graph: forward_rows_logits requires 1..8 tokens, got ${tokens.len()}" }
+    }
+    let n = tokens.len().to_u32()
+    if n > gr.max_chunk {
+        fail GpuError { message: "ink_graph: forward_rows_logits count ($n) exceeds max_chunk (${gr.max_chunk})" }
+    }
+    gr.check_tokens(tokens)?
+    let pos_before = gr.pos
+    if n == 1u32 {
+        let _ = gr.forward_chunked(tokens, 1u32, true, true)?
+        let am = gr.read_argmax()?
+        gr.undo_rows = 1u32
+        gr.undo_pos_before = pos_before
+        gr.undo_has_logits = true
+        gr.undo_argmax[0] = am
+        return [gr.logits_row()?]
+    }
+    let _ = gr.run_rows_gpu(tokens, true)?
+    let nv = gr.config.n_vocab_unpadded.to_u64()
+    let total_f32 = n.to_u64() * nv
+    let raw: Vec<u8> = Vec.filled(total_f32 * 4u64, 0u8)
+    gr.logits.read(0, mut raw)?
+    let rows: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n.to_u64())
+    for r in 0u64..n.to_u64() {
+        let row_v: Vec<f32> = Vec.with_capacity<f32>(nv)
+        let base = r * nv
+        for i in 0u64..nv {
+            row_v.push(f32.from_bits(std.bytes.load_u32_le(raw, (base + i) * 4u64)))
+        }
+        rows.push(move row_v)
+    }
+    rows
+}
+
+/// Keeps only the first `k` rows (`1 <= k <= r`) from the immediately preceding `forward_rows` / `forward_rows_logits`
+/// pass of `r` rows, truncating all KV caches, rebuilding all shortconv states on GPU without re-running the model,
+/// and updating `pos`, `history_tokens`, `gr.argmax_buf` (and `gr.logits` if computed) to match row `k`.
+pub fn InkGraph.keep_rows(mut gr: InkGraph, k: u32) needs { GpuSys } fails { GpuError } {
+    if gr.undo_rows == 0u32 {
+        fail GpuError { message: "ink_graph: keep_rows($k) called with no active forward_rows pass" }
+    }
+    if k == 0u32 || k > gr.undo_rows {
+        fail GpuError { message: "ink_graph: keep_rows($k) out of range 1..=${gr.undo_rows}" }
+    }
+    let r = gr.undo_rows
+    let pos_before = gr.undo_pos_before
+    if gr.pos != pos_before + r || gr.history_tokens.len() != gr.pos.to_u64() {
+        gr.clear_undo()
+        fail GpuError { message: "ink_graph: graph state diverged before keep_rows($k)" }
+    }
+    let new_pos = pos_before + k
+
+    if k < r {
+        for ac in gr.attn_caches {
+            if new_pos > ac.len {
+                gr.clear_undo()
+                fail GpuError { message: "ink_graph: keep_rows($k) target $new_pos exceeds KV cache len ${ac.len}" }
+            }
+            if new_pos > 0u32 && !ac.full {
+                let need_oldest = if new_pos.to_u64() + 1u64 > ac.window.to_u64() {
+                    (new_pos.to_u64() + 1u64 - ac.window.to_u64()).to_u32()
+                } else {
+                    0u32
+                }
+                if need_oldest < ac.oldest_valid {
+                    gr.clear_undo()
+                    fail GpuError { message: "ink_graph: keep_rows($k) needs overwritten KV cell $need_oldest (oldest_valid ${ac.oldest_valid})" }
+                }
+            }
+        }
+    }
+
+    let kv_dim = gr.config.kv_heads * gr.config.key_dim
+    let gpu_res = try {
+        if k < r {
+            let e = gr.g.begin()?
+            gr.mixer.enc_conv_restore(
+                e,
+                ink_at(gr.conv_undo_buf, gr.conv_undo_off),
+                ink_at(gr.conv_state, 0),
+                gr.config.n_slots, kv_dim, gr.config.n_embd, k,
+            )?
+            e.submit()?
+            let _ = e.wait()?
+        }
+        if gr.undo_has_logits && k > 1u32 {
+            let row_b = gr.config.n_vocab_unpadded.to_u64() * 4u64
+            gr.logits.copy_from(0, gr.logits, (k - 1u32).to_u64() * row_b, row_b)?
+        }
+        let am = gr.undo_argmax[(k - 1u32).to_u64()]
+        let ab: [u8; 4] = [
+            (am & 0xFFu32).to_u8(),
+            ((am >> 8) & 0xFFu32).to_u8(),
+            ((am >> 16) & 0xFFu32).to_u8(),
+            ((am >> 24) & 0xFFu32).to_u8(),
+        ]
+        gr.argmax_buf.write(0, ab)?
+    }
+    if gpu_res is .Err(err) {
+        gr.clear_undo()
+        gr.clear_checkpoint()
+        fail err
+    }
+
+    if k < r {
+        for i in 0u64..gr.attn_caches.len() {
+            gr.attn_caches[i].truncate(new_pos)?
+        }
+        gr.pos = new_pos
+        gr.history_tokens.truncate(new_pos.to_u64())
+        if gr.snap_valid && new_pos < gr.snap_len {
+            gr.clear_checkpoint()
+        }
+    }
+    gr.clear_undo()
 }
 
 priv fn ink_read_f32_slice(b: Buf, off: u64, count: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
@@ -1545,7 +1913,9 @@ pub fn InkGraph.forward_dump(
             let gq = if is_swa { ly.attn_norm.at(gr.windows)? } else { ly.attn_q_inp_norm.at(gr.windows)? }
             let gk = if is_swa { gq } else { ly.attn_k_inp_norm.at(gr.windows)? }
             let gv = if is_swa { gq } else { ly.attn_v_inp_norm.at(gr.windows)? }
-            gr.mixer.enc_mix_ctrl_norm_qkv(ea, cur_blks, cur_in, true, is_swa, ly.attn_res_query.at(gr.windows)?, ink_at(gr.msgs_buf, 0), gr.ctrl_f16[cb], gr.ctrl_f16[cb + 1u64], gr.ctrl_f16[cb + 2u64], gq, gk, gv, mix_sc_at, qkv_in_at, n, ne, c.gate_rank, eps)?
+            let mix = gr.mixer
+            mix.small_rows = gr.small_rows
+            mix.enc_mix_ctrl_norm_qkv(ea, cur_blks, cur_in, true, is_swa, ly.attn_res_query.at(gr.windows)?, ink_at(gr.msgs_buf, 0), gr.ctrl_f16[cb], gr.ctrl_f16[cb + 1u64], gr.ctrl_f16[cb + 2u64], gq, gk, gv, mix_sc_at, qkv_in_at, n, ne, c.gate_rank, eps)?
             k_in = ink_at(gr.attn_work_buf, stream_bytes)
             v_in = ink_at(gr.attn_work_buf, stream_bytes * 2u64)
         }
@@ -1587,7 +1957,9 @@ pub fn InkGraph.forward_dump(
         let aw = InkAttnWeights { q_clip: ly.attn_q_clip.at(gr.windows)?, rel_clip: ly.attn_rel_clip.at(gr.windows)?, rel_bias: ly.attn_rel_bias.at(gr.windows)? }
         let attn_out_at = ink_at(gr.attn_work_buf, 0)
         let cache = gr.attn_caches[slot.to_u64()]
-        gr.attn_pipes.enc_forward(ea, acfg, mut cache, gr.attn_scratch, ainp, aw, attn_out_at, n)?
+        let ap = gr.attn_pipes
+        ap.small_rows = gr.small_rows
+        ap.enc_forward(ea, acfg, mut cache, gr.attn_scratch, ainp, aw, attn_out_at, n)?
         gr.attn_caches[slot.to_u64()] = cache
         ea.barrier()?
 
@@ -1619,7 +1991,9 @@ pub fn InkGraph.forward_dump(
         } else {
             let cb = (p - c.core_start).to_u64() * 4u64
             let msg_ffn = ink_at(gr.msgs_buf, 3u64 * stream_bytes)
-            gr.mixer.enc_mix_ctrl_norm_ffn(eb, ffn_blks, ink_at(gr.cur, 0), true, ly.ffn_res_query.at(gr.windows)?, msg_ffn, gr.ctrl_f16[cb + 3u64], ly.ffn_norm.at(gr.windows)?, ink_at(gr.attn_work_buf, 0), ink_at(gr.ffn_in, 0), n, ne, c.gate_rank, eps)?
+            let mix = gr.mixer
+            mix.small_rows = gr.small_rows
+            mix.enc_mix_ctrl_norm_ffn(eb, ffn_blks, ink_at(gr.cur, 0), true, ly.ffn_res_query.at(gr.windows)?, msg_ffn, gr.ctrl_f16[cb + 3u64], ly.ffn_norm.at(gr.windows)?, ink_at(gr.attn_work_buf, 0), ink_at(gr.ffn_in, 0), n, ne, c.gate_rank, eps)?
         }
         eb.barrier()?
 
@@ -1640,7 +2014,9 @@ pub fn InkGraph.forward_dump(
             situ_beta: c.situ_beta,
             situ_linear_beta: c.situ_linear_beta,
         }
-        gr.moe.enc(eb, mw, gr.moe_scratch, ink_at(gr.ffn_in, 0), ink_at(gr.ffn_in, 0), n)?
+        let moe = gr.moe
+        moe.small_rows = gr.small_rows
+        moe.enc(eb, mw, gr.moe_scratch, ink_at(gr.ffn_in, 0), ink_at(gr.ffn_in, 0), n)?
         eb.barrier()?
         let dst_cur = if pass == 0u32 && p + 1u32 == c.core_start { ink_at(gr.prelude, 0) } else { ink_at(gr.cur, 0) }
         gr.mixer.enc_conv_add(eb, ink_at(gr.ffn_in, 0), ly.ffn_post_conv.at(gr.windows)?, fp_st, ink_at(gr.cur, 0), dst_cur, n, ne)?
@@ -1688,9 +2064,23 @@ priv fn ink_submit_ns(e: Enc) -> u64 needs { GpuSys } fails { GpuError } {
 /// Runs a single decode step (`n = 1`) with per-stage command buffers to measure GPU time per kernel category,
 /// plus CPU embedding and host overhead. Advances graph state identically to `InkGraph.step_greedy`.
 pub fn InkGraph.profile_step(mut gr: InkGraph, token: u32) -> (u32, InkProfileBreakdown) needs { GpuSys, std.sys.Fs } fails { GpuError } {
-    gr.check_tokens([token])?
+    gr.profile_rows([token])?
+}
+
+/// Runs `tokens` (`1..=8` rows) with per-stage command buffers to measure GPU time per kernel category,
+/// using the exact kernels and stages active for that row count.
+/// Advances graph state identically to `forward_chunked(tokens, tokens.len(), true, false)` and returns
+/// `(last_row_argmax, breakdown)`.
+pub fn InkGraph.profile_rows(mut gr: InkGraph, tokens: [u32]) -> (u32, InkProfileBreakdown) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if tokens.is_empty() || tokens.len() > 8u64 {
+        fail GpuError { message: "ink_graph: profile_rows requires 1..=8 tokens, got ${tokens.len()}" }
+    }
+    gr.check_tokens(tokens)?
+    gr.clear_undo()
+    let n = tokens.len().to_u32()
+    let n64 = n.to_u64()
     let t0 = std.perf.now_ns()
-    let emb = gr.read_embed([token])?
+    let emb = gr.read_embed(tokens)?
     let t1 = std.perf.now_ns()
     gr.upload_cur(emb)?
     let t2 = std.perf.now_ns()
@@ -1703,19 +2093,19 @@ pub fn InkGraph.profile_step(mut gr: InkGraph, token: u32) -> (u32, InkProfileBr
     let c = gr.config
     let ne = c.n_embd
     let eps = c.norm_eps
-    let stream_bytes = ne.to_u64() * 4u64
+    let stream_bytes = n64 * ne.to_u64() * 4u64
     let q_dim = c.heads * c.key_dim
     let kv_dim = c.kv_heads * c.key_dim
     let r_dim = c.heads * c.n_relative
     let taps_dim = c.kv_heads * 4u32
     let qkv_end = ink_align16(3u64 * stream_bytes)
-    let attn_out_b = ink_align16(q_dim.to_u64() * 4u64)
+    let attn_out_b = ink_align16(n64 * q_dim.to_u64() * 4u64)
     let proj_base = ink_max_u64(qkv_end, attn_out_b)
     let dummy = ink_at(gr.dummy_buf, 0)
 
     let en0 = gr.g.begin()?
     let tn = gr.weights.token_embd_norm.at(gr.windows)?
-    gr.enc_rms_norm_w(en0, ink_at(gr.cur, 0), tn, tn, tn, ink_at(gr.cur, 0), 1u32, 1u32, eps)?
+    gr.enc_rms_norm_w(en0, ink_at(gr.cur, 0), tn, tn, tn, ink_at(gr.cur, 0), n, 1u32, eps)?
     pb.emb_norm_ns += ink_submit_ns(en0)?
 
     let n_blocks: u32 = 0u32
@@ -1726,6 +2116,7 @@ pub fn InkGraph.profile_step(mut gr: InkGraph, token: u32) -> (u32, InkProfileBr
         let is_swa = ly.is_swa
         let has_msg = pass > 0u32
         let push_block = (p % c.attn_res_block_size) == 0u32
+        let need_norm_store = push_block && !(has_msg && p == c.core_start)
         let cur_in = if p == c.core_start { ink_at(gr.prelude, 0) } else { ink_at(gr.cur, 0) }
         let cbase = slot.to_u64() * gr.conv_slot_bytes
         let k_st = ink_at(gr.conv_state, cbase)
@@ -1736,23 +2127,23 @@ pub fn InkGraph.profile_step(mut gr: InkGraph, token: u32) -> (u32, InkProfileBr
         // Mix + Control + Norm (attn)
         let emix = gr.g.begin()?
         if has_msg && p == c.core_start {
-            gr.enc_pass_transition(emix, 1u32)?
+            gr.enc_pass_transition(emix, n)?
             n_blocks = gr.pre_blocks
         }
         if has_msg {
             let bank_off = gr.bank_slot_start.to_u64() * stream_bytes
-            let bank_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, bank_off), gr.core_blocks, 1u32, ne)?
-            gr.mixer.enc_mix(emix, bank_blks, dummy, false, ly.loop_msg_query.at(gr.windows)?, ink_at(gr.msgs_buf, 0), 1u32, ne, 4u32)?
-            if push_block {
-                gr.mixer.enc_norm_store(emix, cur_in, ink_at(gr.blocks_pool, n_blocks.to_u64() * stream_bytes), 1u32, ne, INK_MIX_EPS)?
+            let bank_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, bank_off), gr.core_blocks, n, ne)?
+            gr.mixer.enc_mix(emix, bank_blks, dummy, false, ly.loop_msg_query.at(gr.windows)?, ink_at(gr.msgs_buf, 0), n, ne, 4u32)?
+            if need_norm_store {
+                gr.mixer.enc_norm_store(emix, cur_in, ink_at(gr.blocks_pool, n_blocks.to_u64() * stream_bytes), n, ne, INK_MIX_EPS)?
             }
             emix.barrier()?
-        } else if push_block {
-            gr.mixer.enc_norm_store(emix, cur_in, ink_at(gr.blocks_pool, n_blocks.to_u64() * stream_bytes), 1u32, ne, INK_MIX_EPS)?
+        } else if need_norm_store {
+            gr.mixer.enc_norm_store(emix, cur_in, ink_at(gr.blocks_pool, n_blocks.to_u64() * stream_bytes), n, ne, INK_MIX_EPS)?
         }
 
         let cur_blks = if n_blocks > 0u32 {
-            InkMixBlocks.block_major(ink_at(gr.blocks_pool, 0), n_blocks, 1u32, ne)?
+            InkMixBlocks.block_major(ink_at(gr.blocks_pool, 0), n_blocks, n, ne)?
         } else {
             InkMixBlocks.empty(dummy)
         }
@@ -1764,22 +2155,22 @@ pub fn InkGraph.profile_step(mut gr: InkGraph, token: u32) -> (u32, InkProfileBr
         if p == 0u32 {
             if is_swa {
                 let g0 = ly.attn_norm.at(gr.windows)?
-                gr.enc_rms_norm_w(emix, cur_in, g0, g0, g0, qkv_in_at, 1u32, 1u32, eps)?
+                gr.enc_rms_norm_w(emix, cur_in, g0, g0, g0, qkv_in_at, n, 1u32, eps)?
             } else {
                 let gq = ly.attn_q_inp_norm.at(gr.windows)?
                 let gk = ly.attn_k_inp_norm.at(gr.windows)?
                 let gv = ly.attn_v_inp_norm.at(gr.windows)?
                 k_in = ink_at(gr.attn_work_buf, stream_bytes)
                 v_in = ink_at(gr.attn_work_buf, stream_bytes * 2u64)
-                gr.enc_rms_norm_w(emix, cur_in, gq, gq, gq, q_in, 1u32, 1u32, eps)?
-                gr.enc_rms_norm_w(emix, cur_in, gk, gk, gk, k_in, 1u32, 1u32, eps)?
-                gr.enc_rms_norm_w(emix, cur_in, gv, gv, gv, v_in, 1u32, 1u32, eps)?
+                gr.enc_rms_norm_w(emix, cur_in, gq, gq, gq, q_in, n, 1u32, eps)?
+                gr.enc_rms_norm_w(emix, cur_in, gk, gk, gk, k_in, n, 1u32, eps)?
+                gr.enc_rms_norm_w(emix, cur_in, gv, gv, gv, v_in, n, 1u32, eps)?
             }
         } else if !has_msg {
             if is_swa {
-                gr.mixer.enc_mix_norm(emix, cur_blks, cur_in, true, ly.attn_res_query.at(gr.windows)?, ly.attn_norm.at(gr.windows)?, 1u32, qkv_in_at, 1u32, ne, 1u32, eps)?
+                gr.mixer.enc_mix_norm(emix, cur_blks, cur_in, true, ly.attn_res_query.at(gr.windows)?, ly.attn_norm.at(gr.windows)?, 1u32, qkv_in_at, n, ne, 1u32, eps)?
             } else {
-                gr.mixer.enc_mix_norm_qkv(emix, cur_blks, cur_in, true, ly.attn_res_query.at(gr.windows)?, ly.attn_q_inp_norm.at(gr.windows)?, ly.attn_k_inp_norm.at(gr.windows)?, ly.attn_v_inp_norm.at(gr.windows)?, qkv_in_at, 1u32, ne, eps)?
+                gr.mixer.enc_mix_norm_qkv(emix, cur_blks, cur_in, true, ly.attn_res_query.at(gr.windows)?, ly.attn_q_inp_norm.at(gr.windows)?, ly.attn_k_inp_norm.at(gr.windows)?, ly.attn_v_inp_norm.at(gr.windows)?, qkv_in_at, n, ne, eps)?
                 k_in = ink_at(gr.attn_work_buf, stream_bytes)
                 v_in = ink_at(gr.attn_work_buf, stream_bytes * 2u64)
             }
@@ -1788,7 +2179,9 @@ pub fn InkGraph.profile_step(mut gr: InkGraph, token: u32) -> (u32, InkProfileBr
             let gq = if is_swa { ly.attn_norm.at(gr.windows)? } else { ly.attn_q_inp_norm.at(gr.windows)? }
             let gk = if is_swa { gq } else { ly.attn_k_inp_norm.at(gr.windows)? }
             let gv = if is_swa { gq } else { ly.attn_v_inp_norm.at(gr.windows)? }
-            gr.mixer.enc_mix_ctrl_norm_qkv(emix, cur_blks, cur_in, true, is_swa, ly.attn_res_query.at(gr.windows)?, ink_at(gr.msgs_buf, 0), gr.ctrl_f16[cb], gr.ctrl_f16[cb + 1u64], gr.ctrl_f16[cb + 2u64], gq, gk, gv, mix_sc_at, qkv_in_at, 1u32, ne, c.gate_rank, eps)?
+            let mix = gr.mixer
+            mix.small_rows = gr.small_rows
+            mix.enc_mix_ctrl_norm_qkv(emix, cur_blks, cur_in, true, is_swa, ly.attn_res_query.at(gr.windows)?, ink_at(gr.msgs_buf, 0), gr.ctrl_f16[cb], gr.ctrl_f16[cb + 1u64], gr.ctrl_f16[cb + 2u64], gq, gk, gv, mix_sc_at, qkv_in_at, n, ne, c.gate_rank, eps)?
             k_in = ink_at(gr.attn_work_buf, stream_bytes)
             v_in = ink_at(gr.attn_work_buf, stream_bytes * 2u64)
         }
@@ -1797,12 +2190,12 @@ pub fn InkGraph.profile_step(mut gr: InkGraph, token: u32) -> (u32, InkProfileBr
         // Attention projections
         let q_off = proj_base
         let k_off = q_off + attn_out_b
-        let v_off = k_off + ink_align16(kv_dim.to_u64() * 4u64)
-        let r_off = v_off + ink_align16(kv_dim.to_u64() * 4u64)
-        let sink_off = r_off + ink_align16(r_dim.to_u64() * 4u64)
-        let gate_off = sink_off + ink_align16(c.heads.to_u64() * 4u64)
+        let v_off = k_off + ink_align16(n64 * kv_dim.to_u64() * 4u64)
+        let r_off = v_off + ink_align16(n64 * kv_dim.to_u64() * 4u64)
+        let sink_off = r_off + ink_align16(n64 * r_dim.to_u64() * 4u64)
+        let gate_off = sink_off + ink_align16(n64 * c.heads.to_u64() * 4u64)
         let ktaps_off = gate_off + attn_out_b
-        let vtaps_off = ktaps_off + ink_align16(taps_dim.to_u64() * 4u64)
+        let vtaps_off = ktaps_off + ink_align16(n64 * taps_dim.to_u64() * 4u64)
         let q_at = ink_at(gr.attn_work_buf, q_off)
         let k_at = ink_at(gr.attn_work_buf, k_off)
         let v_at = ink_at(gr.attn_work_buf, v_off)
@@ -1813,21 +2206,21 @@ pub fn InkGraph.profile_step(mut gr: InkGraph, token: u32) -> (u32, InkProfileBr
         let vtaps_at = ink_at(gr.attn_work_buf, vtaps_off)
 
         let emm = gr.g.begin()?
-        gr.mat(emm, ly.attn_q, q_in, q_at, 1u32)?
-        gr.mat(emm, ly.attn_k, k_in, k_at, 1u32)?
-        gr.mat(emm, ly.attn_v, v_in, v_at, 1u32)?
-        gr.mat(emm, ly.attn_rel, q_in, r_at, 1u32)?
-        gr.mat(emm, ly.attn_sink_proj, q_in, sink_at, 1u32)?
-        gr.mat(emm, ly.attn_gate, q_in, gate_at, 1u32)?
+        gr.mat(emm, ly.attn_q, q_in, q_at, n)?
+        gr.mat(emm, ly.attn_k, k_in, k_at, n)?
+        gr.mat(emm, ly.attn_v, v_in, v_at, n)?
+        gr.mat(emm, ly.attn_rel, q_in, r_at, n)?
+        gr.mat(emm, ly.attn_sink_proj, q_in, sink_at, n)?
+        gr.mat(emm, ly.attn_gate, q_in, gate_at, n)?
         if !is_swa {
-            gr.mat(emm, ly.attn_k_conv_proj, k_in, ktaps_at, 1u32)?
-            gr.mat(emm, ly.attn_v_conv_proj, v_in, vtaps_at, 1u32)?
+            gr.mat(emm, ly.attn_k_conv_proj, k_in, ktaps_at, n)?
+            gr.mat(emm, ly.attn_v_conv_proj, v_in, vtaps_at, n)?
         }
         pb.attn_mm_ns += ink_submit_ns(emm)?
 
         // K & V conv
         let eckv = gr.g.begin()?
-        gr.mixer.enc_conv_kv(eckv, k_at, ly.attn_k_conv.at(gr.windows)?, ktaps_at, k_st, k_at, v_at, ly.attn_v_conv.at(gr.windows)?, vtaps_at, v_st, v_at, 1u32, kv_dim, if is_swa { 0u32 } else { c.kv_heads })?
+        gr.mixer.enc_conv_kv(eckv, k_at, ly.attn_k_conv.at(gr.windows)?, ktaps_at, k_st, k_at, v_at, ly.attn_v_conv.at(gr.windows)?, vtaps_at, v_st, v_at, n, kv_dim, if is_swa { 0u32 } else { c.kv_heads })?
         pb.conv_kv_ns += ink_submit_ns(eckv)?
 
         // Attention kernel
@@ -1837,35 +2230,39 @@ pub fn InkGraph.profile_step(mut gr: InkGraph, token: u32) -> (u32, InkProfileBr
         let aw = InkAttnWeights { q_clip: ly.attn_q_clip.at(gr.windows)?, rel_clip: ly.attn_rel_clip.at(gr.windows)?, rel_bias: ly.attn_rel_bias.at(gr.windows)? }
         let attn_out_at = ink_at(gr.attn_work_buf, 0)
         let cache = gr.attn_caches[slot.to_u64()]
-        gr.attn_pipes.enc_forward(eatt, acfg, mut cache, gr.attn_scratch, ainp, aw, attn_out_at, 1u32)?
+        let ap = gr.attn_pipes
+        ap.small_rows = gr.small_rows
+        ap.enc_forward(eatt, acfg, mut cache, gr.attn_scratch, ainp, aw, attn_out_at, n)?
         gr.attn_caches[slot.to_u64()] = cache
         pb.attn_kern_ns += ink_submit_ns(eatt)?
 
         // attn_output matmul
         let tmp_d_at = ink_at(gr.attn_work_buf, attn_out_b)
         let eao = gr.g.begin()?
-        gr.mat(eao, ly.attn_output, attn_out_at, tmp_d_at, 1u32)?
+        gr.mat(eao, ly.attn_output, attn_out_at, tmp_d_at, n)?
         pb.attn_out_ns += ink_submit_ns(eao)?
 
         // attn post-conv (+ add)
         let ecp1 = gr.g.begin()?
         if push_block {
-            gr.mixer.enc_conv(ecp1, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, dummy, ap_st, ink_at(gr.cur, 0), 1u32, ne, 0u32)?
+            gr.mixer.enc_conv(ecp1, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, dummy, ap_st, ink_at(gr.cur, 0), n, ne, 0u32)?
             n_blocks += 1u32
         } else {
-            gr.mixer.enc_conv_add(ecp1, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, ap_st, cur_in, ink_at(gr.cur, 0), 1u32, ne)?
+            gr.mixer.enc_conv_add(ecp1, tmp_d_at, ly.attn_post_conv.at(gr.windows)?, ap_st, cur_in, ink_at(gr.cur, 0), n, ne)?
         }
         pb.conv_post_ns += ink_submit_ns(ecp1)?
 
         // FFN mix + ctrl + norm
         let efmix = gr.g.begin()?
-        let ffn_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, 0), n_blocks, 1u32, ne)?
+        let ffn_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, 0), n_blocks, n, ne)?
         if !has_msg {
-            gr.mixer.enc_mix_norm(efmix, ffn_blks, ink_at(gr.cur, 0), true, ly.ffn_res_query.at(gr.windows)?, ly.ffn_norm.at(gr.windows)?, 1u32, ink_at(gr.ffn_in, 0), 1u32, ne, 1u32, eps)?
+            gr.mixer.enc_mix_norm(efmix, ffn_blks, ink_at(gr.cur, 0), true, ly.ffn_res_query.at(gr.windows)?, ly.ffn_norm.at(gr.windows)?, 1u32, ink_at(gr.ffn_in, 0), n, ne, 1u32, eps)?
         } else {
             let cb = (p - c.core_start).to_u64() * 4u64
             let msg_ffn = ink_at(gr.msgs_buf, 3u64 * stream_bytes)
-            gr.mixer.enc_mix_ctrl_norm_ffn(efmix, ffn_blks, ink_at(gr.cur, 0), true, ly.ffn_res_query.at(gr.windows)?, msg_ffn, gr.ctrl_f16[cb + 3u64], ly.ffn_norm.at(gr.windows)?, ink_at(gr.attn_work_buf, 0), ink_at(gr.ffn_in, 0), 1u32, ne, c.gate_rank, eps)?
+            let mix = gr.mixer
+            mix.small_rows = gr.small_rows
+            mix.enc_mix_ctrl_norm_ffn(efmix, ffn_blks, ink_at(gr.cur, 0), true, ly.ffn_res_query.at(gr.windows)?, msg_ffn, gr.ctrl_f16[cb + 3u64], ly.ffn_norm.at(gr.windows)?, ink_at(gr.attn_work_buf, 0), ink_at(gr.ffn_in, 0), n, ne, c.gate_rank, eps)?
         }
         pb.mix_ctrl_ns += ink_submit_ns(efmix)?
 
@@ -1888,20 +2285,23 @@ pub fn InkGraph.profile_step(mut gr: InkGraph, token: u32) -> (u32, InkProfileBr
             situ_beta: c.situ_beta,
             situ_linear_beta: c.situ_linear_beta,
         }
-        gr.moe.enc(emoe, mw, gr.moe_scratch, ink_at(gr.ffn_in, 0), ink_at(gr.ffn_in, 0), 1u32)?
+        let moe = gr.moe
+        moe.small_rows = gr.small_rows
+        moe.enc(emoe, mw, gr.moe_scratch, ink_at(gr.ffn_in, 0), ink_at(gr.ffn_in, 0), n)?
         pb.moe_ns += ink_submit_ns(emoe)?
 
         // FFN post-conv + add
         let ecp2 = gr.g.begin()?
         let dst_cur = if pass == 0u32 && p + 1u32 == c.core_start { ink_at(gr.prelude, 0) } else { ink_at(gr.cur, 0) }
-        gr.mixer.enc_conv_add(ecp2, ink_at(gr.ffn_in, 0), ly.ffn_post_conv.at(gr.windows)?, fp_st, ink_at(gr.cur, 0), dst_cur, 1u32, ne)?
+        gr.mixer.enc_conv_add(ecp2, ink_at(gr.ffn_in, 0), ly.ffn_post_conv.at(gr.windows)?, fp_st, ink_at(gr.cur, 0), dst_cur, n, ne)?
         pb.conv_post_ns += ink_submit_ns(ecp2)?
     }
 
-    // Final mix + norm
+    // Final mix + norm on the last row (matches `forward_chunked`)
     let efm = gr.g.begin()?
-    let tail_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, 0), n_blocks, 1u32, ne)?
-    gr.mixer.enc_mix_norm(efm, tail_blks, ink_at(gr.cur, 0), true, gr.weights.output_res_query.at(gr.windows)?, gr.weights.output_norm.at(gr.windows)?, 1u32, ink_at(gr.ffn_in, 0), 1u32, ne, 1u32, eps)?
+    let last_off = (n64 - 1u64) * ne.to_u64() * 4u64
+    let tail_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, last_off), n_blocks, n, ne)?
+    gr.mixer.enc_mix_norm(efm, tail_blks, ink_at(gr.cur, last_off), true, gr.weights.output_res_query.at(gr.windows)?, gr.weights.output_norm.at(gr.windows)?, 1u32, ink_at(gr.ffn_in, 0), 1u32, ne, 1u32, eps)?
     pb.mix_ctrl_ns += ink_submit_ns(efm)?
 
     // Final output head (greedy Q5_K or fallback)
@@ -1918,7 +2318,263 @@ pub fn InkGraph.profile_step(mut gr: InkGraph, token: u32) -> (u32, InkProfileBr
     pb.head_ns += ink_submit_ns(ehd)?
 
     let am = gr.read_argmax()?
-    gr.pos += 1u32
-    gr.history_tokens.push(token)
+    gr.pos += n
+    for t in tokens { gr.history_tokens.push(t) }
     (am, pb)
+}
+
+/// Runs one chunk (`1..=gr.max_chunk`) through the graph, capturing little-endian f16 hidden-state taps
+/// at every visit index in `tap_visits`: before visit `v` runs (`cur` or `prelude`) for `v < n_slots`,
+/// and after final depth mix + `output_norm` for `v == n_slots`. Returns `([n, n_taps, D] f16 bytes, argmax)`
+/// where `argmax` is computed when `need_head` is true (respecting `ignore_eos`). Zero overhead on normal runs.
+pub fn InkGraph.forward_taps_chunk(
+    mut gr: InkGraph, tokens: [u32], tap_visits: [u32], need_head: bool, ignore_eos: bool,
+) -> (Vec<u8>, u32) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if tokens.is_empty() || tokens.len() > gr.max_chunk.to_u64() {
+        fail GpuError { message: "ink_graph: forward_taps_chunk requires 1..=${gr.max_chunk} tokens" }
+    }
+    if tap_visits.is_empty() {
+        fail GpuError { message: "ink_graph: forward_taps_chunk requires at least 1 tap visit" }
+    }
+    let n_visits = gr.visits.len().to_u32()
+    for tv in tap_visits {
+        if tv > n_visits {
+            fail GpuError { message: "ink_graph: tap visit $tv out of range 0..=$n_visits" }
+        }
+    }
+    gr.check_tokens(tokens)?
+    gr.clear_undo()
+
+    let c = gr.config
+    let n = tokens.len().to_u32()
+    let n64 = n.to_u64()
+    let ne = c.n_embd
+    let ne64 = ne.to_u64()
+    let n_taps = tap_visits.len()
+    let chunk_f16_bytes = n64 * ne64 * 2u64
+    let total_f16_bytes = n_taps * chunk_f16_bytes
+
+    let emb = gr.read_embed(tokens)?
+    gr.upload_cur(emb)?
+    let taps_f16 = gr.g.buffer(total_f16_bytes)?
+    let run_res = try {
+        let e = gr.g.begin()?
+        let tn = gr.weights.token_embd_norm.at(gr.windows)?
+        gr.enc_rms_norm_w(e, ink_at(gr.cur, 0), tn, tn, tn, ink_at(gr.cur, 0), n, 1u32, c.norm_eps)?
+        e.barrier()?
+
+        let n_blocks: u32 = 0u32
+        let msgs_ready = false
+        for vi in 0u64..gr.visits.len() {
+            let (pass, p) = gr.visits[vi]
+            if pass > 0u32 && p == c.core_start {
+                gr.enc_pass_transition_norm(e, n)?
+                n_blocks = gr.pre_blocks
+                msgs_ready = false
+            }
+            let vi32 = vi.to_u32()
+            let captured = false
+            for ti in 0u64..n_taps {
+                if tap_visits[ti] == vi32 {
+                    let cur_in = if p == c.core_start { ink_at(gr.prelude, 0) } else { ink_at(gr.cur, 0) }
+                    gr.mixer.enc_f32_to_f16(e, cur_in, ink_at(taps_f16, ti * chunk_f16_bytes), n * ne)?
+                    captured = true
+                }
+            }
+            if captured { e.barrier()? }
+            msgs_ready = gr.enc_visit(e, pass, p, n, mut n_blocks, msgs_ready, false)?
+        }
+
+        let want_final = false
+        for ti in 0u64..n_taps {
+            if tap_visits[ti] == n_visits { want_final = true; break }
+        }
+        if want_final {
+            let all_blks = InkMixBlocks.block_major(ink_at(gr.blocks_pool, 0), n_blocks, n, ne)?
+            gr.mixer.enc_mix_norm(
+                e, all_blks, ink_at(gr.cur, 0), true, gr.weights.output_res_query.at(gr.windows)?,
+                gr.weights.output_norm.at(gr.windows)?, 1u32, ink_at(gr.ffn_in, 0), n, ne, 1u32, c.norm_eps,
+            )?
+            e.barrier()?
+            for ti in 0u64..n_taps {
+                if tap_visits[ti] == n_visits {
+                    gr.mixer.enc_f32_to_f16(e, ink_at(gr.ffn_in, 0), ink_at(taps_f16, ti * chunk_f16_bytes), n * ne)?
+                }
+            }
+            if need_head { e.barrier()? }
+        }
+        if need_head {
+            gr.enc_head_rows(e, n, n_blocks, 1u32, false, ink_at(gr.logits, 0))?
+        }
+        e.submit()?
+        let _ = e.wait()?
+
+        let raw: Vec<u8> = Vec.filled(total_f16_bytes, 0u8)
+        taps_f16.read(0, mut raw)?
+        raw
+    }
+    taps_f16.release()
+    let raw = run_res?
+
+    gr.pos += n
+    for t in tokens { gr.history_tokens.push(t) }
+    let out_tok: u32 = 0u32
+    if need_head {
+        let am = gr.read_argmax()?
+        if ignore_eos && gr.eog.contains(am) {
+            let have_logits = gr.weights.output.ggml_type != 13u32
+            out_tok = gr.best_non_eog_from_final(have_logits)?
+        } else {
+            out_tok = am
+        }
+    }
+
+    // Reorder [n_taps, n, ne] -> [n, n_taps, ne] (pos_tap_hidden) little-endian f16 bytes.
+    let row_b = ne64 * 2u64
+    let out: Vec<u8> = Vec.filled(total_f16_bytes, 0u8)
+    for pos_i in 0u64..n64 {
+        for ti in 0u64..n_taps {
+            let src_off = (ti * n64 + pos_i) * row_b
+            let dst_off = (pos_i * n_taps + ti) * row_b
+            for k in 0u64..row_b { out[dst_off + k] = raw[src_off + k] }
+        }
+    }
+    (out, out_tok)
+}
+
+/// Computes `token_embd_norm(token_embd[t])` as little-endian f16 `[tokens.len(), n_embd]` without altering graph state.
+pub fn InkGraph.embed_normed_f16(gr: InkGraph, tokens: [u32]) -> Vec<u8> needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if tokens.is_empty() { return [] }
+    let ne = gr.config.n_embd
+    let ne64 = ne.to_u64()
+    let row_b = ne64 * 2u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(tokens.len() * row_b)
+    let cs = if gr.max_chunk < 256u32 { gr.max_chunk } else { 256u32 }
+    let tmp_f32 = gr.g.buffer(cs.to_u64() * ne64 * 4u64)?
+    let tmp_f16 = gr.g.buffer(cs.to_u64() * row_b)?
+    let res = try {
+        let tn = gr.weights.token_embd_norm.at(gr.windows)?
+        let staging: Vec<u8> = []
+        let off: u64 = 0u64
+        while off < tokens.len() {
+            let end = if off + cs.to_u64() < tokens.len() { off + cs.to_u64() } else { tokens.len() }
+            let n = (end - off).to_u32()
+            let emb = gr.read_embed(tokens[off..end])?
+            staging.clear()
+            for v in emb { staging.push_u32_le(v.to_bits()) }
+            tmp_f32.write(0, staging)?
+            let e = gr.g.begin()?
+            gr.enc_rms_norm_w(e, ink_at(tmp_f32, 0), tn, tn, tn, ink_at(tmp_f32, 0), n, 1u32, gr.config.norm_eps)?
+            e.barrier()?
+            gr.mixer.enc_f32_to_f16(e, ink_at(tmp_f32, 0), ink_at(tmp_f16, 0), n * ne)?
+            e.submit()?
+            let _ = e.wait()?
+            let chunk_b: Vec<u8> = Vec.filled(n.to_u64() * row_b, 0u8)
+            tmp_f16.read(0, mut chunk_b)?
+            for b in chunk_b { out.push(b) }
+            off = end
+        }
+    }
+    tmp_f16.release()
+    tmp_f32.release()
+    res?
+    out
+}
+
+/// Streams `output.weight` rows `[0..n_vocab_unpadded, n_embd]` as little-endian f16 to `path`,
+/// dequantizing on GPU in blocks of at most 1024 vocab rows so the full matrix is never held in RAM.
+pub fn InkGraph.dump_lm_head_f16(gr: InkGraph, path: str) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let ow = gr.weights.output
+    let ne = gr.config.n_embd
+    let ne64 = ne.to_u64()
+    let nv = gr.config.n_vocab_unpadded
+    let nv_pad = ow.n_out
+    let out_buf = gr.windows[ow.win.to_u64()].buf
+    let blk: u32 = if nv < 1024u32 { nv } else { 1024u32 }
+    let max_run_raw = ((blk + 3u32) / 4u32) * 4u32
+    let max_run = if max_run_raw <= nv_pad { max_run_raw } else { nv_pad }
+
+    let id_buf = gr.g.buffer(ne64 * ne64 * 4u64)?
+    let y_f32 = gr.g.buffer(ne64 * max_run.to_u64() * 4u64)?
+    let y_f16 = gr.g.buffer(ne64 * max_run.to_u64() * 2u64)?
+    let res = try {
+        let one_bits = 1.0f32.to_bits()
+        let b0 = (one_bits & 0xFFu32).to_u8()
+        let b1 = ((one_bits >> 8) & 0xFFu32).to_u8()
+        let b2 = ((one_bits >> 16) & 0xFFu32).to_u8()
+        let b3 = ((one_bits >> 24) & 0xFFu32).to_u8()
+        let row_zeros: Vec<u8> = Vec.filled(ne64 * 4u64, 0u8)
+        for r in 0u64..ne64 {
+            let off4 = r * 4u64
+            row_zeros[off4] = b0; row_zeros[off4 + 1u64] = b1
+            row_zeros[off4 + 2u64] = b2; row_zeros[off4 + 3u64] = b3
+            id_buf.write(r * ne64 * 4u64, row_zeros)?
+            row_zeros[off4] = 0u8; row_zeros[off4 + 1u64] = 0u8
+            row_zeros[off4 + 2u64] = 0u8; row_zeros[off4 + 3u64] = 0u8
+        }
+
+        let fd = try { std.sys.Fs.open(path, .Truncate)? } catch {
+            std.sys.IoError { .. } => fail GpuError { message: "ink_graph: cannot create $path" }
+        }
+        let w_res = try {
+            let raw_col: Vec<u8> = Vec.filled(ne64 * max_run.to_u64() * 2u64, 0u8)
+            let row_out: Vec<u8> = Vec.filled(blk.to_u64() * ne64 * 2u64, 0u8)
+            let v0: u32 = 0u32
+            while v0 < nv {
+                let take = if nv - v0 < blk { nv - v0 } else { blk }
+                let pad4 = ((take + 3u32) / 4u32) * 4u32
+                let avail = nv_pad - v0
+                let run_rows = if pad4 <= avail { pad4 } else { avail }
+                let t_blk = TensorRef {
+                    off: ow.off + v0.to_u64() * ow.row_bytes.to_u64(),
+                    ggml_type: ow.ggml_type,
+                    n_in: ow.n_in,
+                    n_out: run_rows,
+                    row_bytes: ow.row_bytes,
+                }
+                let e = gr.g.begin()?
+                let c0: u32 = 0u32
+                while c0 < ne {
+                    let m = if ne - c0 < 512u32 { ne - c0 } else { 512u32 }
+                    gr.mm.enc_head(
+                        e, out_buf, t_blk,
+                        ink_at(id_buf, c0.to_u64() * ne64 * 4u64),
+                        ink_at(y_f32, c0.to_u64() * run_rows.to_u64() * 4u64),
+                        m, run_rows, 0.0f32,
+                    )?
+                    c0 += m
+                }
+                e.barrier()?
+                gr.mixer.enc_f32_to_f16(e, ink_at(y_f32, 0), ink_at(y_f16, 0), ne * run_rows)?
+                e.submit()?
+                let _ = e.wait()?
+
+                let col_bytes = ne64 * run_rows.to_u64() * 2u64
+                if raw_col.len() != col_bytes { raw_col = Vec.filled(col_bytes, 0u8) }
+                y_f16.read(0, mut raw_col)?
+                let take64 = take.to_u64()
+                let run64 = run_rows.to_u64()
+                for r in 0u64..take64 {
+                    let dst_row = r * ne64 * 2u64
+                    for c in 0u64..ne64 {
+                        let s = (c * run64 + r) * 2u64
+                        let d = dst_row + c * 2u64
+                        row_out[d] = raw_col[s]
+                        row_out[d + 1u64] = raw_col[s + 1u64]
+                    }
+                }
+                let out_bytes = take64 * ne64 * 2u64
+                try { std.sys.Fs.write_all(fd, row_out[0..out_bytes])? } catch {
+                    std.sys.IoError { .. } => fail GpuError { message: "ink_graph: write failed for $path" }
+                }
+                v0 += take
+            }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        w_res?
+    }
+    y_f16.release()
+    y_f32.release()
+    id_buf.release()
+    res?
 }

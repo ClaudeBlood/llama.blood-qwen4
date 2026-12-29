@@ -1,7 +1,7 @@
 /// `llama-blood-server MODEL`: OpenAI and Anthropic chat APIs on 127.0.0.1.
 namespace llama_blood_server
 
-priv const USAGE: str = "usage: llama-blood-server MODEL [--port N] [--ctx N] [--tail N] [--agents N] [--chat-template NAME] [--no-think] [--allow-origin URL]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix\n  --agents 16     requests that run at once, 1 to 16\n  --no-think      Qwen3 answers without thinking first\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first\n  -h, --help      print this text\n  -V, --version   print the version"
+priv const USAGE: str = "usage: llama-blood-server MODEL [--port N] [--ctx N] [--tail N] [--agents N] [--chat-template NAME] [--no-think] [--copy-ahead] [--allow-origin URL]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix\n  --agents 16     requests that run at once, 1 to 16\n  --no-think      Qwen3 and Qwen4 answer without thinking first\n  --copy-ahead    Inkling 2: guess ahead by copying repeated text\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first\n  -h, --help      print this text\n  -V, --version   print the version"
 /// Largest request body.
 priv const MAX_BODY: u64 = 16_777_216
 
@@ -14,6 +14,7 @@ priv struct Flags {
     agents_set: bool
     template: str
     no_think: bool
+    copy_ahead: bool
     origins: Vec<str>
     kv_dir: str
     kv_gb: u32
@@ -27,13 +28,17 @@ priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError
 
 priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
     if args.len() == 0 || args[0].starts_with("-") { fail bcpp.GpuError { message: USAGE } }
-    let f = Flags { model: args[0].clone(), port: 8080, ctx: 8192, tail: 1024, agents: 16, agents_set: false, template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20 }
+    let f = Flags { model: args[0].clone(), port: 8080, ctx: 8192, tail: 1024, agents: 16, agents_set: false, template: "", no_think: false, copy_ahead: false, origins: [], kv_dir: "", kv_gb: 20 }
     let i: u64 = 1
     while i < args.len() {
         let a = args[i].clone()
         i += 1
         if a == "--no-think" {
             f.no_think = true
+            continue
+        }
+        if a == "--copy-ahead" {
+            f.copy_ahead = true
             continue
         }
         if i >= args.len() { fail bcpp.GpuError { message: USAGE } }
@@ -84,12 +89,25 @@ priv fn open_kv(g: bcpp.Gpu, m: bcpp.Model, dir: str, limit: u64, reserve: u64) 
 }
 
 pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    Engine.open_ex(path, ctx, tail, agents, template, no_think, kv_dir, kv_limit, kv_reserve, false)?
+}
+
+pub fn Engine.open_ex(path: str, ctx: u32, tail: u32, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64, copy_ahead: bool) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
     if bcpp.is_inkling2_model_file(path)? {
         let ink_agents = if agents == 0u32 { 1u32 } else { agents }
-        let (host, backend, most) = open_ink_engine(path, ctx, ink_agents, template, no_think, kv_dir)?
+        let (host, backend, most) = open_ink_engine(path, ctx, ink_agents, template, no_think, kv_dir, copy_ahead)?
         return Engine {
             host: move host,
             gens: [], shared: [], gr: .None, ink: .Some(move backend),
+            slots: [0u64], tail: tail, trained: most, steps: 1, boot: std.perf.now_ns(),
+            kv: KvStore.off(), kv_keys: [], kv_saved: 0, kv_probed: false,
+        }
+    }
+    if bcpp.is_qwen4_model_file(path)? {
+        let (host, backend, most) = open_q4_engine(path, ctx, if agents == 0u32 { 1u32 } else { agents }, template, no_think, kv_dir)?
+        return Engine {
+            host: move host,
+            gens: [], shared: [], gr: .None, q4: .Some(move backend),
             slots: [0u64], tail: tail, trained: most, steps: 1, boot: std.perf.now_ns(),
             kv: KvStore.off(), kv_keys: [], kv_saved: 0, kv_probed: false,
         }
@@ -120,9 +138,12 @@ priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuErro
     let reserve_gb = std.num.parse_u64(std.sys.Env.var("LLAMA_BLOOD_KV_RESERVE_GB") ?? "10") ?? 10
     let reserve = if reserve_gb > 1_000_000_000 { std.u64.MAX } else { reserve_gb * 1_000_000_000 }
     let req_agents = if f.agents_set { f.agents } else { 0u32 }
-    let en = Engine.open(f.model, f.ctx, f.tail, req_agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)?
+    let en = Engine.open_ex(f.model, f.ctx, f.tail, req_agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve, f.copy_ahead)?
     let about = if en.ink is .Some(_) {
-        "${en.host.model} (inkling2_loop), context ${en.host.ctx}, 1 request at a time"
+        let ca = if f.copy_ahead { ", copy-ahead" } else { "" }
+        "${en.host.model} (inkling2_loop), context ${en.host.ctx}, 1 request at a time$ca"
+    } else if en.q4 is .Some(_) {
+        "${en.host.model} (qwen4exp), context ${en.host.ctx}, 1 request at a time"
     } else {
         "${en.host.model}, context ${en.host.ctx}, ${en.slots.len()} requests at once"
     }

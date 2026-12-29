@@ -155,6 +155,8 @@ pub struct Q4Graph {
     priv snap_ple_hist: Vec<u32>
     priv snap_argmax: u32
     priv snap_has_logits: bool
+    /// Hidden row of the last prompt token, which guess-ahead needs to go on after a rollback. Empty when unknown.
+    priv snap_mtp_h: Vec<u8>
     /// Shared cross-layer scratch buffers.
     priv attn_scratch: Option<Q4AttnScratch>
     priv moe_scratch: Q4MoeScratch
@@ -882,6 +884,7 @@ pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys,
         snap_ple_hist: [],
         snap_argmax: 0u32,
         snap_has_logits: false,
+        snap_mtp_h: [],
         attn_scratch: attn_scratch,
         moe_scratch: moe_scratch,
         h: h_buf,
@@ -969,8 +972,10 @@ pub fn Q4Graph.set_eog(mut gr: Q4Graph, ids: [u32]) fails { GpuError } {
     for id in ids { gr.eog.push(id) }
 }
 
-/// Resets live sequence state to position 0 (zeros GDN/PLE recurrent states, clears KV/index caches).
+/// Resets live sequence state to position 0 (zeros GDN/PLE recurrent states, clears KV/index caches,
+/// and invalidates any saved prompt checkpoint).
 pub fn Q4Graph.reset(mut gr: Q4Graph) needs { GpuSys } fails { GpuError } {
+    gr.clear_checkpoint()
     gr.pos = 0u32
     gr.history_tokens.clear()
     gr.pending_mtp_toks.clear()
@@ -996,7 +1001,22 @@ pub fn Q4Graph.clear_checkpoint(mut gr: Q4Graph) {
     gr.snap_len = 0u32
     gr.snap_tokens.clear()
     gr.snap_ple_hist.clear()
+    gr.snap_argmax = 0u32
     gr.snap_has_logits = false
+    gr.snap_mtp_h.clear()
+}
+
+/// Returns true if the saved prompt checkpoint is valid, live history starts with `snap_tokens`,
+/// and every attention cache covers at least `snap_len`.
+pub fn Q4Graph.can_rollback_to_checkpoint(gr: Q4Graph) -> bool {
+    if !gr.snap_valid || gr.snap_len == 0u32 || gr.pos < gr.snap_len { return false }
+    if gr.snap_tokens.len() != gr.snap_len.to_u64() || !q4_prefix_matches(gr.history_tokens, gr.snap_tokens) {
+        return false
+    }
+    for ac in gr.attn_caches {
+        if gr.snap_len > ac.len { return false }
+    }
+    true
 }
 
 /// Saves a copy of all recurrent states (GDN conv/ssm, PLE conv/history) and current logits
@@ -1015,6 +1035,7 @@ pub fn Q4Graph.save_checkpoint(mut gr: Q4Graph, has_logits: bool, last_argmax: u
     gr.snap_len = gr.pos
     gr.snap_argmax = last_argmax
     gr.snap_has_logits = has_logits
+    gr.snap_mtp_h.clear()
     gr.snap_valid = true
 }
 
@@ -1025,6 +1046,9 @@ pub fn Q4Graph.rollback_to_checkpoint(mut gr: Q4Graph) needs { GpuSys } fails { 
     }
     if gr.pos < gr.snap_len {
         fail GpuError { message: "q4_graph: cannot roll back forward from pos ${gr.pos} to ${gr.snap_len}" }
+    }
+    if !gr.can_rollback_to_checkpoint() {
+        fail GpuError { message: "q4_graph: cannot roll back from pos ${gr.pos} to ${gr.snap_len} (history or cache mismatch)" }
     }
     for i in 0u64..gr.attn_caches.len() {
         gr.attn_caches[i].truncate(gr.snap_len)?
@@ -2771,7 +2795,7 @@ pub fn Q4Graph.prefill_prompt(mut gr: Q4Graph, tokens: [u32]) -> (u32, u32, u32)
         fail GpuError { message: "q4_graph: prompt length (${tokens.len()}) exceeds context limit (${gr.ctx_len})" }
     }
     let reused: u32 = 0
-    if gr.snap_valid && q4_prefix_matches(tokens, gr.snap_tokens) && gr.pos >= gr.snap_len {
+    if q4_prefix_matches(tokens, gr.snap_tokens) && gr.can_rollback_to_checkpoint() {
         gr.rollback_to_checkpoint()?
         reused = gr.snap_len
     } else {
@@ -2801,7 +2825,7 @@ pub fn Q4Graph.prefill_prompt_par(mut gr: Q4Graph, tokens: [u32]) -> (u32, u32, 
         fail GpuError { message: "q4_graph: prompt length (${tokens.len()}) exceeds context limit (${gr.ctx_len})" }
     }
     let reused: u32 = 0
-    if gr.snap_valid && q4_prefix_matches(tokens, gr.snap_tokens) && gr.pos >= gr.snap_len {
+    if q4_prefix_matches(tokens, gr.snap_tokens) && gr.can_rollback_to_checkpoint() {
         gr.rollback_to_checkpoint()?
         reused = gr.snap_len
     } else {
@@ -3829,74 +3853,20 @@ pub fn Q4Graph.prefill_prompt_mtp(mut gr: Q4Graph, tokens: [u32], ignore_eos: bo
     }
     gr.reset()?
     let total = tokens.len()
-    let cs = gr.max_chunk.to_u64()
-    let row_bytes = gr.config.hc_mult.to_u64() * gr.config.n_embd.to_u64() * 4u64
     let t_start = std.perf.now_ns()
     let gpu_ns: u64 = 0
     let ssd_emb_ns: u64 = 0
     let ssd_ple_ns: u64 = 0
-
     let off: u64 = 0
     while off < total {
-        let end = if off + cs < total { off + cs } else { total }
-        let n = (end - off).to_u32()
-        let is_last = end == total
-
-        let te0 = std.perf.now_ns()
-        let emb = gr.read_embed(tokens[off..end])?
-        let te1 = std.perf.now_ns()
-        ssd_emb_ns += te1 - te0
-        let ple_vals = gr.fetch_ple_single(tokens[off..end])?
-        let te2 = std.perf.now_ns()
-        ssd_ple_ns += te2 - te1
-
-        gr.upload_h_from_emb(emb, n)?
-        if gr.config.has_ple { gr.upload_ple(ple_vals)? }
-
-        let e = gr.g.begin()?
-        gr.enc_forward_keep_h(e, n, is_last)?
-        e.submit()?
-        let sp = e.wait()?
-        gpu_ns += sp.end_ns - sp.start_ns
-
-        // Save last prompt row's H[L-1] before MTP sub-chunks overwrite `gr.h[0..m]`.
-        if is_last {
-            gr.mtp_h_cur.copy_from(0, gr.h, (n - 1u32).to_u64() * row_bytes, row_bytes)?
-        }
-
-        // Feed MTP positions `off .. mtp_end` paired with `tokens[off+1 .. mtp_end+1]`.
-        let mtp_end = if is_last { end - 1u64 } else { end }
-        let sub: u64 = 0u64
-        let mtp_n_total = mtp_end - off
-        while sub < mtp_n_total {
-            let m_u64 = if sub + gr.mtp_chunk.to_u64() < mtp_n_total { gr.mtp_chunk.to_u64() } else { mtp_n_total - sub }
-            let m = m_u64.to_u32()
-            let next_toks = tokens[off + sub + 1u64..off + sub + 1u64 + m_u64]
-            let m_emb = gr.read_embed(next_toks)?
-            gr.upload_f32_to(gr.mtp_tok_emb, 0, m_emb)?
-            gr.mtp_h_in.copy_from(0, gr.h, sub * row_bytes, m_u64 * row_bytes)?
-            let em = gr.g.begin()?
-            gr.enc_mtp_forward(em, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_in, 0), m, false, false)?
-            em.submit()?
-            let spm = em.wait()?
-            gpu_ns += spm.end_ns - spm.start_ns
-            sub += m_u64
-        }
-
-        gr.pos += n
-        for k in off..end { gr.history_tokens.push(tokens[k]) }
+        let (end, ns) = gr.turn_chunk(tokens, off)?
+        gpu_ns += ns.gpu
+        ssd_emb_ns += ns.embed
+        ssd_ple_ns += ns.ple
         off = end
     }
-
-    let am = gr.read_argmax()?
-    let first_tok = if ignore_eos && gr.eog.contains(am) { gr.best_non_eog_at(0u64)? } else { am }
-    gr.mtp_h_in.copy_from(0, gr.mtp_h_cur, 0, row_bytes)?
-    gr.pending_mtp_toks.clear()
-    gr.pending_mtp_toks.push(first_tok)
-    gr.mtp_ready = true
-
-    let t_end = std.perf.now_ns()
-    let tot_ns = t_end - t_start
+    let first_tok = gr.turn_done(ignore_eos)?
+    let tot_ns = std.perf.now_ns() - t_start
     gr.last_stats = Q4StepStats {
         gpu_ns: gpu_ns,
         ssd_embed_ns: ssd_emb_ns,
@@ -3904,7 +3874,6 @@ pub fn Q4Graph.prefill_prompt_mtp(mut gr: Q4Graph, tokens: [u32], ignore_eos: bo
         cpu_ns: if tot_ns > gpu_ns { tot_ns - gpu_ns } else { 0u64 },
         total_ns: tot_ns,
     }
-    gr.save_checkpoint(true, am)?
     (0u32, total.to_u32(), first_tok)
 }
 
@@ -4486,4 +4455,153 @@ pub fn Q4Graph.read_recurrent_states(gr: Q4Graph) -> (Vec<u8>, Vec<u8>, Vec<u8>,
 /// Reads active KV + pooled indexer bytes `[0..len)` of trunk QSA layer `ai` for exact rollback verification.
 pub fn Q4Graph.read_attn_cache_len(gr: Q4Graph, ai: u64) -> u32 {
     gr.attn_caches[ai].len
+}
+
+// --- One conversation turn at a time, for the server: a prompt read chunk by chunk that keeps what the graph
+// already holds and leaves guess-ahead ready. `prefill_prompt_mtp` is the same work in one call. ---
+
+/// Times of one prompt chunk.
+@derive(Copy)
+pub struct Q4ChunkNs { pub gpu: u64, pub embed: u64, pub ple: u64 }
+
+/// True when the guess-ahead cache plus its queue cover the live tokens exactly, so it can go on from `gr.pos`.
+/// After plain or sampled steps it lags behind, and only a checkpoint or a new start helps.
+priv fn Q4Graph.mtp_in_step(gr: Q4Graph) -> bool {
+    if !gr.has_mtp { return true }
+    if !gr.mtp_ready && !gr.pending_mtp_toks.is_empty() { return false }
+    let queued = gr.pending_mtp_toks.len()
+    let done = gr.mtp_cache_len().to_u64()
+    if done + queued != gr.history_tokens.len() { return false }
+    // All queued tokens but the last are tokens the graph has read.
+    for j in 0u64..queued {
+        let at = done + j + 1u64
+        if at < gr.history_tokens.len() && gr.pending_mtp_toks[j] != gr.history_tokens[at] { return false }
+    }
+    true
+}
+
+/// Queues the pair (last hidden row, `next`) and feeds the queue to the guess-ahead cache.
+priv fn Q4Graph.mtp_catch_up(mut gr: Q4Graph, next: u32) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if !gr.has_mtp || gr.pending_mtp_toks.is_empty() { return }
+    // The queue ends with the token the model had picked. The prompt may go on with another one.
+    let last = gr.pending_mtp_toks.len() - 1u64
+    gr.pending_mtp_toks[last] = next
+    gr.mtp_flush_pending()?
+}
+
+/// Starts a turn on `tokens` and returns how many of them the graph already holds. It goes on from the live end
+/// when `tokens` repeats the last prompt and answer, else from the end of the last prompt, else from nothing.
+/// When all tokens are held, the first answer token is `turn_first`; else call `turn_chunk` until the end.
+pub fn Q4Graph.turn_begin(mut gr: Q4Graph, tokens: [u32]) -> u64 needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if tokens.is_empty() { fail GpuError { message: "q4_graph: prompt cannot be empty" } }
+    if tokens.len() > gr.ctx_len.to_u64() {
+        fail GpuError { message: "q4_graph: prompt length (${tokens.len()}) exceeds context limit (${gr.ctx_len})" }
+    }
+    // Not `check_tokens`: that adds `gr.pos`, and held tokens would count twice.
+    for t in tokens { if t >= gr.config.n_vocab { fail GpuError { message: "q4_graph: token id $t outside vocab ${gr.config.n_vocab}" } } }
+    let live = gr.pos.to_u64()
+    if live > 0u64 && tokens.len() > live && gr.history_tokens.len() == live
+        && q4_prefix_matches(tokens, gr.history_tokens) && gr.mtp_in_step()
+    {
+        gr.mtp_catch_up(tokens[live])?
+        return live
+    }
+    let held = gr.snap_len.to_u64()
+    let mtp_ok = !gr.has_mtp || (!gr.snap_mtp_h.is_empty() && gr.mtp_cache_len().to_u64() + 1u64 >= held)
+    let whole = tokens.len() == held
+    if held > 0u64 && q4_prefix_matches(tokens, gr.snap_tokens) && gr.can_rollback_to_checkpoint()
+        && mtp_ok && (!whole || gr.snap_has_logits)
+    {
+        gr.rollback_to_checkpoint()?
+        if gr.has_mtp {
+            gr.mtp_h_in.write(0, gr.snap_mtp_h)?
+            gr.pending_mtp_toks.push(gr.snap_argmax)
+            gr.mtp_ready = true
+            if !whole { gr.mtp_catch_up(tokens[held])? }
+        }
+        return held
+    }
+    gr.reset()?
+    0u64
+}
+
+/// The first answer token when `turn_begin` held the whole prompt.
+pub fn Q4Graph.turn_first(gr: Q4Graph) -> u32 { gr.snap_argmax }
+
+/// Reads the next chunk of the prompt from `off` through the model and the guess-ahead cache. Returns the new offset.
+pub fn Q4Graph.turn_chunk(mut gr: Q4Graph, tokens: [u32], off: u64) -> (u64, Q4ChunkNs) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let total = tokens.len()
+    if off >= total || off != gr.pos.to_u64() { fail GpuError { message: "q4_graph: prompt chunk at $off does not follow position ${gr.pos}" } }
+    let cs = gr.max_chunk.to_u64()
+    let end = if off + cs < total { off + cs } else { total }
+    let is_last = end == total
+    if !gr.has_mtp {
+        let st = gr.forward_chunked(tokens[off..end], gr.max_chunk, is_last)?
+        return (end, Q4ChunkNs { gpu: st.gpu_ns, embed: st.ssd_embed_ns, ple: st.ssd_ple_ns })
+    }
+    let row_bytes = gr.config.hc_mult.to_u64() * gr.config.n_embd.to_u64() * 4u64
+    let n = (end - off).to_u32()
+    let gpu_ns: u64 = 0
+
+    let te0 = std.perf.now_ns()
+    let emb = gr.read_embed(tokens[off..end])?
+    let te1 = std.perf.now_ns()
+    let ple_vals = gr.fetch_ple_single(tokens[off..end])?
+    let te2 = std.perf.now_ns()
+
+    gr.upload_h_from_emb(emb, n)?
+    if gr.config.has_ple { gr.upload_ple(ple_vals)? }
+
+    let e = gr.g.begin()?
+    gr.enc_forward_keep_h(e, n, is_last)?
+    e.submit()?
+    let sp = e.wait()?
+    gpu_ns += sp.end_ns - sp.start_ns
+
+    // Save the last prompt row's H[L-1] before the guess-ahead sub-chunks overwrite `gr.h[0..m]`.
+    if is_last {
+        gr.mtp_h_cur.copy_from(0, gr.h, (n - 1u32).to_u64() * row_bytes, row_bytes)?
+    }
+
+    // Feed guess-ahead positions `off .. mtp_end`, paired with `tokens[off+1 .. mtp_end+1]`.
+    let mtp_end = if is_last { end - 1u64 } else { end }
+    let sub: u64 = 0u64
+    let mtp_n_total = mtp_end - off
+    while sub < mtp_n_total {
+        let m_u64 = if sub + gr.mtp_chunk.to_u64() < mtp_n_total { gr.mtp_chunk.to_u64() } else { mtp_n_total - sub }
+        let m = m_u64.to_u32()
+        let next_toks = tokens[off + sub + 1u64..off + sub + 1u64 + m_u64]
+        let m_emb = gr.read_embed(next_toks)?
+        gr.upload_f32_to(gr.mtp_tok_emb, 0, m_emb)?
+        gr.mtp_h_in.copy_from(0, gr.h, sub * row_bytes, m_u64 * row_bytes)?
+        let em = gr.g.begin()?
+        gr.enc_mtp_forward(em, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_in, 0), m, false, false)?
+        em.submit()?
+        let spm = em.wait()?
+        gpu_ns += spm.end_ns - spm.start_ns
+        sub += m_u64
+    }
+
+    gr.pos += n
+    for k in off..end { gr.history_tokens.push(tokens[k]) }
+    (end, Q4ChunkNs { gpu: gpu_ns, embed: te1 - te0, ple: te2 - te1 })
+}
+
+/// Ends the prompt after its last chunk: queues the first answer token for guess-ahead and saves the checkpoint.
+pub fn Q4Graph.turn_done(mut gr: Q4Graph, ignore_eos: bool) -> u32 needs { GpuSys } fails { GpuError } {
+    let am = gr.read_argmax()?
+    let first = if ignore_eos && gr.eog.contains(am) { gr.best_non_eog_at(0u64)? } else { am }
+    let last_h: Vec<u8> = []
+    if gr.has_mtp {
+        let row_bytes = gr.config.hc_mult.to_u64() * gr.config.n_embd.to_u64() * 4u64
+        gr.mtp_h_in.copy_from(0, gr.mtp_h_cur, 0, row_bytes)?
+        gr.pending_mtp_toks.clear()
+        gr.pending_mtp_toks.push(first)
+        gr.mtp_ready = true
+        last_h = Vec.filled(row_bytes, 0u8)
+        gr.mtp_h_cur.read(0, mut last_h)?
+    }
+    gr.save_checkpoint(true, am)?
+    gr.snap_mtp_h = move last_h
+    first
 }

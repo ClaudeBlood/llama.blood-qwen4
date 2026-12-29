@@ -18,6 +18,8 @@ pub enum ToolStyle {
     Tagged
     /// The whole reply is `{"name":..., "parameters":...}`.
     Bare
+    /// Qwen4: `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`, anywhere in the reply.
+    Xml
 }
 
 priv const OPEN: str = "<tool_call>"
@@ -33,6 +35,8 @@ pub struct Filter {
     /// The stop string that ended the reply.
     pub hit: Option<str>
     pub calls: u64
+    /// `param_key` of every parameter whose schema says string, for `Xml` replies: its value is never read as JSON.
+    pub texts: Vec<str> = []
     priv stops: Vec<str>
     priv held: str
     priv style: ToolStyle
@@ -105,7 +109,7 @@ pub fn Filter.finish(mut f: Filter) -> Vec<Ev> {
     let buf = std.mem.take(mut f.buf)
     if f.in_call {
         // The model stopped inside a call. A whole JSON object is still a call.
-        if parse_call(buf) is .Some(c) {
+        if f.one_call(buf) is .Some(c) {
             f.calls += 1
             out.push(c)
         } else {
@@ -130,7 +134,7 @@ pub fn Filter.finish(mut f: Filter) -> Vec<Ev> {
 priv fn Filter.tools(mut f: Filter, text: str, mut out: Vec<Ev>) {
     match f.style {
         .Off => push_text(mut out, text)
-        .Tagged => {
+        .Tagged | .Xml => {
             f.buf.push(text)
             f.tagged(mut out)
         }
@@ -156,7 +160,7 @@ priv fn Filter.tagged(mut f: Filter, mut out: Vec<Ev>) {
         if !f.in_call {
             // Models put a newline between two calls. It is no text.
             if f.calls == 0 || !head.trim().is_empty() { push_text(mut out, head) }
-        } else if parse_call(head) is .Some(c) {
+        } else if f.one_call(head) is .Some(c) {
             f.calls += 1
             out.push(c)
         } else {
@@ -169,6 +173,81 @@ priv fn Filter.tagged(mut f: Filter, mut out: Vec<Ev>) {
     let cut = f.buf.len() - partial(f.buf, OPEN)
     push_text(mut out, f.buf[0..cut].clone())
     f.buf = f.buf[cut..f.buf.len()].clone()
+}
+
+/// The call between the tool-call marks. Small Qwen4 files now and then write the JSON form instead.
+priv fn Filter.one_call(f: Filter, text: str) -> Option<Ev> {
+    if f.style == ToolStyle.Xml && text.trim().starts_with(FUNCTION) { return parse_xml_call(text, f.texts) }
+    parse_call(text)
+}
+
+priv const FUNCTION: str = "<function="
+priv const PARAMETER: str = "<parameter="
+priv const PARAMETER_END: str = "</parameter>"
+
+/// How `Filter.texts` names one parameter of one tool.
+pub fn param_key(tool: str, param: str) -> str { "$tool\n$param" }
+
+/// The string parameters of an OpenAI-style tool object, as `param_key`s.
+pub fn string_params(tool: std.json.Value, mut out: Vec<str>) {
+    let .Some(f) = field(tool, "function") else { return }
+    let .Some(nv) = field(f, "name") else { return }
+    let .Some(name) = nv.as_str() else { return }
+    let .Some(schema) = field(f, "parameters") else { return }
+    let .Some(props) = field(schema, "properties") else { return }
+    match props {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let .Some(t) = field(values[i], "type") else { continue }
+                let is_text = t.as_str() is .Some(s) && s == "string"
+                for k in 0u64..(if t.is_array() { t.len() } else { 0u64 }) {
+                    if t.at_view(k) is .Some(e) { if e.as_str() is .Some(s) { if s == "string" { is_text = true } } }
+                }
+                if is_text { out.push(param_key(name, keys[i])) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A call from `<function=NAME>` and its `<parameter=KEY>` blocks. A value is text when `texts` says so or when it
+/// is not JSON. `None` when a mark is broken: the caller then shows the text as it is.
+pub fn parse_xml_call(text: str, texts: Vec<str>) -> Option<Ev> {
+    let s: str = text.trim().clone()
+    if !s.starts_with(FUNCTION) { return .None }
+    let e = s.find(">") ?? std.u64.MAX
+    if e == std.u64.MAX { return .None }
+    let name: str = s[FUNCTION.len()..e].trim().clone()
+    if name.is_empty() || name.contains("<") || name.contains("\n") { return .None }
+    let rest: str = s[e + 1..s.len()].clone()
+    let args: str = ""
+    let seen: Vec<str> = []
+    while true {
+        rest = rest.trim_start().clone()
+        if !rest.starts_with(PARAMETER) { break }
+        let k = rest.find(">") ?? std.u64.MAX
+        if k == std.u64.MAX { return .None }
+        let key: str = rest[PARAMETER.len()..k].trim().clone()
+        if key.is_empty() || key.contains("<") || key.contains("\n") || seen.contains(key) { return .None }
+        let body: str = rest[k + 1..rest.len()].clone()
+        let end = body.find(PARAMETER_END) ?? std.u64.MAX
+        if end == std.u64.MAX { return .None }
+        // The template puts one newline before and one after the value.
+        let v: str = body[0..end].clone()
+        if v.starts_with("\n") { v = v[1..v.len()].clone() }
+        if v.ends_with("\n") { v = v[0..v.len() - 1].clone() }
+        rest = body[end + PARAMETER_END.len()..body.len()].clone()
+        let json: str = std.json.encode<str>(v)
+        if !texts.contains(param_key(name, key)) {
+            if (try std.json.Value.parse(v.trim())) is .Ok(x) { json = x.encode() }
+        }
+        args.push(if seen.is_empty() { "" } else { "," })
+        args.push("${std.json.encode<str>(key)}:$json")
+        seen.push(key)
+    }
+    let tail = rest.trim()
+    if !tail.is_empty() && tail != "</function>" { return .None }
+    .Some(Ev.Call { name: name, args: "{$args}" })
 }
 
 /// A call from `{"name": NAME, "arguments": OBJECT}` or the same with `parameters`.

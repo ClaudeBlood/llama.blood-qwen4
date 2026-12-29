@@ -1,0 +1,231 @@
+/// Pure-CPU tests for Inkling 2 copy-ahead (`src/ink_copy.blood`): hash index accuracy,
+/// incremental push/truncate undo, 32k-token speed (< 20 us/call), length schedule (2..=7),
+/// context/remaining limits, and online cost-based gating against measured M4 pass times.
+namespace bcpp
+
+priv const INK_M4_PASS_MS: [f32; 8] = [
+    30.4f32, 56.0f32, 67.6f32, 76.6f32, 86.6f32, 97.7f32, 106.0f32, 111.4f32,
+]
+
+priv fn inkc_ms_to_ns(ms: f32) -> u64 {
+    (ms.to_f64() * 1_000_000.0).to_u64()
+}
+
+/// Simulates decoding `target[start..]` with `InkCopyCtrl` and M4 pass times; returns `(total_ms, plain_ms)`.
+priv fn inkc_sim_stream(mut ctrl: InkCopyCtrl, prompt: [u32], target: [u32]) -> (f64, f64) {
+    ctrl.push_slice(prompt)
+    let total_ms: f64 = 0.0
+    let plain_ms: f64 = 0.0
+    let i: u64 = 0u64
+    let n = target.len()
+    while i < n {
+        let rem = (n - i).to_u32()
+        let guesses = ctrl.propose(32768u32, rem)
+        if guesses.is_empty() {
+            let p_ms = INK_M4_PASS_MS[0]
+            ctrl.record_plain(inkc_ms_to_ns(p_ms))
+            ctrl.push(target[i])
+            total_ms += p_ms.to_f64()
+            plain_ms += INK_M4_PASS_MS[0].to_f64()
+            i += 1u64
+        } else {
+            let k = guesses.len().to_u32()
+            let acc: u32 = 0u32
+            while acc < k && i + acc.to_u64() < n && guesses[acc.to_u64()] == target[i + acc.to_u64()] {
+                acc += 1u32
+            }
+            let produced = if i + acc.to_u64() < n { acc + 1u32 } else { acc }
+            let rows = k + 1u32
+            let p_ms = INK_M4_PASS_MS[(rows - 1u32).to_u64()]
+            let u_ms: f32 = if acc < k { 0.15f32 } else { 0.0f32 }
+            ctrl.record_guesses(k, acc, produced, inkc_ms_to_ns(p_ms), inkc_ms_to_ns(u_ms))
+            for j in 0u64..produced.to_u64() {
+                ctrl.push(target[i + j])
+            }
+            total_ms += p_ms.to_f64() + u_ms.to_f64()
+            plain_ms += produced.to_f64() * INK_M4_PASS_MS[0].to_f64()
+            i += produced.to_u64()
+        }
+    }
+    (total_ms, plain_ms)
+}
+
+test "ink_copy: hash index latest match, configurable m, push/truncate/clear parity" {
+    // 1. Default m = 6: latest earlier occurrence wins when pattern appears twice.
+    let idx = InkCopyIndex.new(6u32)
+    assert idx.m == 6u32
+    // First occurrence at 0 followed by [101, 102, 103, 104, 105]
+    idx.push_slice([1u32, 2, 3, 4, 5, 6, 101, 102, 103, 104, 105])
+    assert idx.find_match() is .None
+    // Second occurrence at 11 followed by [201, 202, 203, 204, 205, 206, 207]
+    idx.push_slice([1u32, 2, 3, 4, 5, 6, 201, 202, 203, 204, 205, 206, 207])
+    // Third occurrence at 24 -> latest earlier match must be 11, not 0!
+    idx.push_slice([1u32, 2, 3, 4, 5, 6])
+    assert idx.find_match() == .Some(11u64)
+    let g7 = idx.draft(7u32)
+    assert g7 == [201u32, 202, 203, 204, 205, 206, 207]
+    let g3 = idx.draft(3u32)
+    assert g3 == [201u32, 202, 203]
+
+    // 2. Truncate away the second & third occurrences, then re-push the 6-gram -> must now find first occurrence (0)!
+    idx.truncate(11u64)
+    assert idx.len() == 11u64
+    assert idx.find_match() is .None
+    idx.push_slice([1u32, 2, 3, 4, 5, 6])
+    assert idx.find_match() == .Some(0u64)
+    // Only 5 tokens follow index 0 before cur (indices 6..11), plus the 6 tokens of cur itself -> avail = 11 tokens!
+    let g5 = idx.draft(5u32)
+    assert g5 == [101u32, 102, 103, 104, 105]
+
+    // 3. Truncate back to 0 and clear cleanly.
+    idx.truncate(0u64)
+    assert idx.len() == 0u64
+    assert idx.find_match() is .None
+
+    // 4. Configurable m = 3 and periodic continuation when p + m is close to len.
+    let idx3 = InkCopyIndex.new(3u32)
+    idx3.push_slice([7u32, 8, 9, 77, 7, 8, 9])
+    assert idx3.find_match() == .Some(0u64)
+    // Indices 3..7 are [77, 7, 8, 9] (period 4), ask for 7 -> continues periodically.
+    assert idx3.draft(7u32) == [77u32, 7, 8, 9, 77, 7, 8]
+    // Period-1 run (e.g. repeated indentation/dashes) also produces full 7 guesses.
+    let idx_p1 = InkCopyIndex.new(6u32)
+    idx_p1.push_slice([5u32, 5, 5, 5, 5, 5, 5])
+    assert idx_p1.draft(7u32) == [5u32, 5, 5, 5, 5, 5, 5]
+
+    // 5. Pop one token at a time matches freshly built index at every length.
+    let seq: Vec<u32> = [10u32, 20, 30, 40, 10, 20, 30, 50, 10, 20, 30, 60, 10, 20, 30]
+    let inc = InkCopyIndex.new(3u32)
+    inc.push_slice(seq)
+    let len = seq.len()
+    while len > 0u64 {
+        let fresh = InkCopyIndex.new(3u32)
+        fresh.push_slice(seq[0..len])
+        assert inc.find_match() == fresh.find_match()
+        assert inc.draft(7u32) == fresh.draft(7u32)
+        inc.pop()
+        len -= 1u64
+    }
+    assert inc.len() == 0u64
+}
+
+test "ink_copy: fast at 32k tokens (under 20 us per call)" {
+    let idx = InkCopyIndex.new(6u32)
+    let n_init: u32 = 32000u32
+    for i in 0u32..n_init {
+        // Mostly distinct tokens with periodic repeats every 2048 tokens.
+        let tok = if i % 2048u32 < 32u32 { 100000u32 + (i % 2048u32) } else { ((i.to_u64() * 2654435761u64) & 0x3FFFFu64).to_u32() }
+        idx.push(tok)
+    }
+    assert idx.len() == 32000u64
+
+    // Warm up and time 1,000 push + draft calls + 1,000 pop calls at 32k history.
+    let t0 = std.perf.now_ns()
+    let hits: u64 = 0u64
+    for j in 0u32..1000u32 {
+        let tok = 100000u32 + (j % 32u32)
+        idx.push(tok)
+        let g = idx.draft(7u32)
+        if !g.is_empty() { hits += 1u64 }
+    }
+    let t1 = std.perf.now_ns()
+    idx.truncate(32000u64)
+    let t2 = std.perf.now_ns()
+
+    let avg_push_draft_ns = (t1 - t0) / 1000u64
+    let avg_pop_ns = (t2 - t1) / 1000u64
+    assert hits > 900u64
+    assert idx.len() == 32000u64
+    // Must be well under 20 us (20,000 ns) per call at 32k tokens.
+    assert avg_push_draft_ns < 20_000u64
+    assert avg_pop_ns < 20_000u64
+}
+
+test "ink_copy: length schedule 2..7, miss resets to 2, context and remaining limits" {
+    let ctrl = InkCopyCtrl.new(6u32)
+    // Seed a long repeating phrase [10..40] twice so matches have plenty of following tokens.
+    let phrase: Vec<u32> = []
+    for i in 0u32..32u32 { phrase.push(10u32 + i) }
+    ctrl.push_slice(phrase)
+    ctrl.push_slice(phrase[0..6])
+
+    // Must start at 2, grow 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 7 while all accepted.
+    let expected_lens: [u32; 7] = [2u32, 3, 4, 5, 6, 7, 7]
+    for step in 0u64..7u64 {
+        let want = expected_lens[step]
+        let g = ctrl.propose(1000u32, 1000u32)
+        assert g.len() == want.to_u64()
+        let rows = want + 1u32
+        let ms = INK_M4_PASS_MS[(rows - 1u32).to_u64()]
+        ctrl.record_guesses(want, want, rows, inkc_ms_to_ns(ms), 0u64)
+    }
+    assert ctrl.cur_len == 7u32
+
+    // Never guess past ctx_room - 1 or remaining - 1!
+    assert ctrl.propose(1u32, 100u32).is_empty()
+    assert ctrl.propose(2u32, 100u32).is_empty() // ctx_room-1 = 1 < min_len(2)
+    assert ctrl.propose(4u32, 100u32).len() == 3u64
+    assert ctrl.propose(100u32, 1u32).is_empty()
+    assert ctrl.propose(100u32, 2u32).is_empty()
+    assert ctrl.propose(100u32, 5u32).len() == 4u64
+
+    // Any miss drops cur_len right back to 2.
+    ctrl.record_guesses(7u32, 3u32, 4u32, inkc_ms_to_ns(INK_M4_PASS_MS[7]), 150_000u64)
+    assert ctrl.cur_len == 2u32
+    assert ctrl.propose(1000u32, 1000u32).len() == 2u64
+}
+
+test "ink_copy: M4 cost gating speeds up repeats, loses <= 1% on non-repeats & adversarial misses, recovers later" {
+    // 1. Heavy repeat stream: prompt has 120 tokens, answer copies them verbatim -> >= 1.5x speedup!
+    let rep_prompt: Vec<u32> = []
+    for i in 0u32..120u32 { rep_prompt.push(100u32 + i) }
+    let rep_target: Vec<u32> = rep_prompt.clone()
+    let c_rep = InkCopyCtrl.new(6u32)
+    let (rep_ms, rep_plain_ms) = inkc_sim_stream(mut c_rep, rep_prompt, rep_target)
+    let rep_speedup = rep_plain_ms / rep_ms
+    assert rep_speedup >= 1.5
+    assert c_rep.stats.accepted > 80u64
+
+    // 2. Non-repeating stream (all distinct tokens): 0 guesses, 0.0% overhead!
+    let uniq_prompt: Vec<u32> = []
+    for i in 0u32..200u32 { uniq_prompt.push(1000u32 + i) }
+    let uniq_target: Vec<u32> = []
+    for i in 0u32..300u32 { uniq_target.push(5000u32 + i) }
+    let c_uniq = InkCopyCtrl.new(6u32)
+    let (uniq_ms, uniq_plain_ms) = inkc_sim_stream(mut c_uniq, uniq_prompt, uniq_target)
+    assert c_uniq.stats.guesses == 0u64
+    assert uniq_ms == uniq_plain_ms
+
+    // 3. Adversarial false-match stream: the same 6-gram [1,2,3,4,5,6] repeats every 7 tokens
+    //    followed by a DIFFERENT token every time (0% acceptance on every single match!).
+    //    Over 1,000 tokens, cooldown backoff must cap loss at <= 1%!
+    let adv_prompt: Vec<u32> = [1u32, 2, 3, 4, 5, 6, 99999u32, 88888u32]
+    let adv_target: Vec<u32> = Vec.with_capacity<u32>(1050u64)
+    for k in 0u32..150u32 {
+        adv_target.push(1u32); adv_target.push(2u32); adv_target.push(3u32)
+        adv_target.push(4u32); adv_target.push(5u32); adv_target.push(6u32)
+        adv_target.push(10000u32 + k)
+    }
+    let c_adv = InkCopyCtrl.new(6u32)
+    let (adv_ms, adv_plain_ms) = inkc_sim_stream(mut c_adv, adv_prompt, adv_target)
+    let adv_overhead = (adv_ms - adv_plain_ms) / adv_plain_ms
+    assert adv_overhead <= 0.01
+
+    // 4. Recovery after cooldown: continue from c_adv (currently in deep cooldown!) with a real repeating block.
+    //    After cooldown expires, probe succeeds and accelerates the repeat!
+    let rec_block: Vec<u32> = []
+    for i in 0u32..400u32 { rec_block.push(30000u32 + (i % 100u32)) }
+    let empty_p: Vec<u32> = []
+    let (rec_ms, rec_plain_ms) = inkc_sim_stream(mut c_adv, empty_p, rec_block)
+    assert rec_ms < rec_plain_ms
+    assert c_adv.stats.accepted > 50u64
+
+    // 5. Unprofitable hardware (pass_ms[r] >= r * pass_ms[0]): learner refuses to guess.
+    let c_slow = InkCopyCtrl.new(6u32)
+    c_slow.push_slice(rep_prompt)
+    c_slow.push_slice(rep_prompt[0..6])
+    for r in 1u32..9u32 {
+        c_slow.costs.record_pass_ns(r, r.to_u64() * 30_000_000u64)
+    }
+    assert c_slow.propose(1000u32, 1000u32).is_empty()
+}

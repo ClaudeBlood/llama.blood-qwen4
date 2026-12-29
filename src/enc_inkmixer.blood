@@ -9,6 +9,7 @@ pub const INK_MIX_EPS: f32 = 1e-6f32
 
 @derive(Copy)
 pub struct InkMixerPipes {
+    pub small_rows: bool
     priv norm_store: Pipe
     priv mix_q1: Pipe
     priv mix_q2: Pipe
@@ -21,7 +22,10 @@ pub struct InkMixerPipes {
     priv mix_ctrl_prep: Pipe
     priv rms_norm_w: Pipe
     priv conv: Pipe
+    priv conv_log: Pipe
     priv conv_kv: Pipe
+    priv conv_kv_log: Pipe
+    priv conv_restore: Pipe
     priv f32_to_f16: Pipe
     priv ctrl_down_r1_f32: Pipe
     priv ctrl_down_r1_f16: Pipe
@@ -40,11 +44,20 @@ pub struct InkMixerPipes {
     priv ctrl_down_qkv_mm_f16: Pipe
     priv ctrl_apply_qkv_mm_f32: Pipe
     priv ctrl_apply_qkv_mm_f16: Pipe
+    priv ctrl_down_sb8_f32: Pipe
+    priv ctrl_down_sb8_f16: Pipe
+    priv ctrl_apply_sb8_f32: Pipe
+    priv ctrl_apply_sb8_f16: Pipe
+    priv ctrl_down_qkv_sb8_f32: Pipe
+    priv ctrl_down_qkv_sb8_f16: Pipe
+    priv ctrl_apply_qkv_sb8_f32: Pipe
+    priv ctrl_apply_qkv_sb8_f16: Pipe
 }
 
 pub fn InkMixerPipes.open(g: Gpu) -> InkMixerPipes needs { GpuSys } fails { GpuError } {
     let empty: [u32; 0] = []
     InkMixerPipes {
+        small_rows: true,
         norm_store: g.pipeline("ink_norm_store", empty)?,
         mix_q1: g.pipeline("ink_mix_q1", empty)?,
         mix_q2: g.pipeline("ink_mix_q2", empty)?,
@@ -57,7 +70,10 @@ pub fn InkMixerPipes.open(g: Gpu) -> InkMixerPipes needs { GpuSys } fails { GpuE
         mix_ctrl_prep: g.pipeline("ink_mix_ctrl_prep", empty)?,
         rms_norm_w: g.pipeline("ink_rms_norm_w", empty)?,
         conv: g.pipeline("ink_conv", empty)?,
+        conv_log: g.pipeline("ink_conv_log", empty)?,
         conv_kv: g.pipeline("ink_conv_kv", empty)?,
+        conv_kv_log: g.pipeline("ink_conv_kv_log", empty)?,
+        conv_restore: g.pipeline("ink_conv_restore", empty)?,
         f32_to_f16: g.pipeline("ink_f32_to_f16", empty)?,
         ctrl_down_r1_f32: g.pipeline("ink_ctrl_down_r1_f32", empty)?,
         ctrl_down_r1_f16: g.pipeline("ink_ctrl_down_r1_f16", empty)?,
@@ -76,6 +92,14 @@ pub fn InkMixerPipes.open(g: Gpu) -> InkMixerPipes needs { GpuSys } fails { GpuE
         ctrl_down_qkv_mm_f16: g.pipeline("ink_ctrl_down_qkv_mm_f16", empty)?,
         ctrl_apply_qkv_mm_f32: g.pipeline("ink_ctrl_apply_qkv_mm_f32", empty)?,
         ctrl_apply_qkv_mm_f16: g.pipeline("ink_ctrl_apply_qkv_mm_f16", empty)?,
+        ctrl_down_sb8_f32: g.pipeline("ink_ctrl_down_sb8_f32", empty)?,
+        ctrl_down_sb8_f16: g.pipeline("ink_ctrl_down_sb8_f16", empty)?,
+        ctrl_apply_sb8_f32: g.pipeline("ink_ctrl_apply_sb8_f32", empty)?,
+        ctrl_apply_sb8_f16: g.pipeline("ink_ctrl_apply_sb8_f16", empty)?,
+        ctrl_down_qkv_sb8_f32: g.pipeline("ink_ctrl_down_qkv_sb8_f32", empty)?,
+        ctrl_down_qkv_sb8_f16: g.pipeline("ink_ctrl_down_qkv_sb8_f16", empty)?,
+        ctrl_apply_qkv_sb8_f32: g.pipeline("ink_ctrl_apply_qkv_sb8_f32", empty)?,
+        ctrl_apply_qkv_sb8_f16: g.pipeline("ink_ctrl_apply_qkv_sb8_f16", empty)?,
     }
 }
 
@@ -386,6 +410,93 @@ pub fn InkMixerPipes.enc_conv_kv_strided(
     e.dispatch([(c4 + 31u32) / 32u32, 2u32, 1u32], [32u32, 1u32, 1u32])?
 }
 
+/// Causal 4-tap short convolution logging `[old_state(3), x(0..min(n_rows,7)-1)]` into `undo_log [10, channels]`.
+pub fn InkMixerPipes.enc_conv_log(
+    p: InkMixerPipes, e: Enc, x: At, w: At, taps: At, state: At, y: At, undo_log: At,
+    n_rows: u32, channels: u32, n_heads: u32,
+) needs { GpuSys } fails { GpuError } {
+    let ts = n_heads * 4u32
+    ink_check_conv("enc_conv_log", n_rows, channels, n_heads, channels, channels, channels, ts)?
+    let c4 = channels / 4u32
+    e.pipe(p.conv_log)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, w.buf, w.off)?
+    e.buf(2, taps.buf, taps.off)?
+    e.buf(3, state.buf, state.off)?
+    e.buf(4, x.buf, x.off)?
+    e.buf(5, y.buf, y.off)?
+    e.buf(6, undo_log.buf, undo_log.off)?
+    e.params(7, [n_rows, channels, n_heads, channels, channels, channels, ts, 0u32])?
+    e.dispatch([(c4 + 31u32) / 32u32, 1u32, 1u32], [32u32, 1u32, 1u32])?
+}
+
+/// Fused short convolution + residual add with undo logging into `undo_log [10, channels]`.
+pub fn InkMixerPipes.enc_conv_add_log(
+    p: InkMixerPipes, e: Enc, x: At, w: At, state: At, res: At, y: At, undo_log: At,
+    n_rows: u32, channels: u32,
+) needs { GpuSys } fails { GpuError } {
+    ink_check_conv("enc_conv_add_log", n_rows, channels, 0u32, channels, channels, channels, 0u32)?
+    let c4 = channels / 4u32
+    e.pipe(p.conv_log)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, w.buf, w.off)?
+    e.buf(2, x.buf, x.off)?
+    e.buf(3, state.buf, state.off)?
+    e.buf(4, res.buf, res.off)?
+    e.buf(5, y.buf, y.off)?
+    e.buf(6, undo_log.buf, undo_log.off)?
+    e.params(7, [n_rows, channels, 0u32, channels, channels, channels, 0u32, 1u32])?
+    e.dispatch([(c4 + 31u32) / 32u32, 1u32, 1u32], [32u32, 1u32, 1u32])?
+}
+
+/// Fused K and V short convolutions with undo logging into `kundo` and `vundo` (`[10, channels]` each).
+pub fn InkMixerPipes.enc_conv_kv_log(
+    p: InkMixerPipes, e: Enc,
+    kx: At, kw: At, ktaps: At, kstate: At, ky: At, kundo: At,
+    vx: At, vw: At, vtaps: At, vstate: At, vy: At, vundo: At,
+    n_rows: u32, channels: u32, n_heads: u32,
+) needs { GpuSys } fails { GpuError } {
+    let st = InkConvKvStrides.contiguous(channels, n_heads)
+    ink_check_conv("enc_conv_kv_log(k)", n_rows, channels, n_heads, st.kx, st.ky, st.kx, st.ktaps)?
+    ink_check_conv("enc_conv_kv_log(v)", n_rows, channels, n_heads, st.vx, st.vy, st.vx, st.vtaps)?
+    let c4 = channels / 4u32
+    e.pipe(p.conv_kv_log)?
+    e.buf(0, kx.buf, kx.off)?
+    e.buf(1, kw.buf, kw.off)?
+    e.buf(2, ktaps.buf, ktaps.off)?
+    e.buf(3, kstate.buf, kstate.off)?
+    e.buf(4, ky.buf, ky.off)?
+    e.buf(5, vx.buf, vx.off)?
+    e.buf(6, vw.buf, vw.off)?
+    e.buf(7, vtaps.buf, vtaps.off)?
+    e.buf(8, vstate.buf, vstate.off)?
+    e.buf(9, vy.buf, vy.off)?
+    e.buf(10, kundo.buf, kundo.off)?
+    e.buf(11, vundo.buf, vundo.off)?
+    e.params(12, [n_rows, channels, n_heads,
+                  st.kx, st.ky, st.ktaps,
+                  st.vx, st.vy, st.vtaps])?
+    e.dispatch([(c4 + 31u32) / 32u32, 2u32, 1u32], [32u32, 1u32, 1u32])?
+}
+
+/// Rebuilds all 4 shortconv states of all `n_slots` slots from `undo_buf` at row offset `keep` (`0..=7`).
+pub fn InkMixerPipes.enc_conv_restore(
+    p: InkMixerPipes, e: Enc, undo_buf: At, state_buf: At,
+    n_slots: u32, kv_dim: u32, n_embd: u32, keep: u32,
+) needs { GpuSys } fails { GpuError } {
+    if n_slots == 0u32 { fail GpuError { message: "enc_conv_restore: n_slots must be > 0" } }
+    if kv_dim == 0u32 || kv_dim % 4u32 != 0u32 || n_embd == 0u32 || n_embd % 4u32 != 0u32 {
+        fail GpuError { message: "enc_conv_restore: kv_dim ($kv_dim) and n_embd ($n_embd) must be positive multiples of 4" }
+    }
+    if keep > 7u32 { fail GpuError { message: "enc_conv_restore: keep ($keep) must be 0..=7" } }
+    let total4 = 2u32 * (kv_dim / 4u32) + 2u32 * (n_embd / 4u32)
+    e.pipe(p.conv_restore)?
+    e.buf(0, undo_buf.buf, undo_buf.off)?
+    e.buf(1, state_buf.buf, state_buf.off)?
+    e.params(2, [n_slots, kv_dim, n_embd, keep])?
+    e.dispatch([(total4 + 255u32) / 256u32, n_slots, 1u32], [256u32, 1u32, 1u32])?
+}
+
 /// Weights for one loop controller: `down [rank, 2*n_embd]`, `gain [n_embd, rank]`, `forget [n_embd, rank]`.
 /// All three matrices are either `f32` (`is_f16 == false`, direct from GGUF) or `f16` (`is_f16 == true`, converted once).
 @derive(Copy)
@@ -502,25 +613,47 @@ pub fn InkMixerPipes.enc_control(
         e.dispatch([n_rows, 1u32, 1u32], [ink_norm_threads(n_embd), 1u32, 1u32])?
         e.barrier()?
 
-        e.pipe(if w.is_f16 { p.ctrl_down_mm_f16 } else { p.ctrl_down_mm_f32 })?
-        e.buf(0, x.buf, x.off)?
-        e.buf(1, msg.buf, msg.off)?
-        e.buf(2, scratch.buf, sc_off)?
-        e.buf(3, w.down.buf, w.down.off)?
-        e.buf(4, scratch.buf, scratch.off)?
-        e.params(5, params)?
-        e.dispatch([(rank + 31u32) / 32u32, (n_rows + 31u32) / 32u32, 1u32], [32u32, 4u32, 1u32])?
-        e.barrier()?
+        if p.small_rows && n_rows <= 8u32 {
+            e.pipe(if w.is_f16 { p.ctrl_down_sb8_f16 } else { p.ctrl_down_sb8_f32 })?
+            e.buf(0, x.buf, x.off)?
+            e.buf(1, msg.buf, msg.off)?
+            e.buf(2, scratch.buf, sc_off)?
+            e.buf(3, w.down.buf, w.down.off)?
+            e.buf(4, scratch.buf, scratch.off)?
+            e.params(5, params)?
+            e.dispatch([(rank + 7u32) / 8u32, 1u32, 1u32], [128u32, 1u32, 1u32])?
+            e.barrier()?
 
-        e.pipe(if w.is_f16 { p.ctrl_apply_mm_f16 } else { p.ctrl_apply_mm_f32 })?
-        e.buf(0, x.buf, x.off)?
-        e.buf(1, msg.buf, msg.off)?
-        e.buf(2, scratch.buf, scratch.off)?
-        e.buf(3, w.gain.buf, w.gain.off)?
-        e.buf(4, w.forget.buf, w.forget.off)?
-        e.buf(5, y.buf, y.off)?
-        e.params(6, params)?
-        e.dispatch([(n_embd + 31u32) / 32u32, (n_rows + 31u32) / 32u32, 1u32], [32u32, 4u32, 1u32])?
+            e.pipe(if w.is_f16 { p.ctrl_apply_sb8_f16 } else { p.ctrl_apply_sb8_f32 })?
+            e.buf(0, x.buf, x.off)?
+            e.buf(1, msg.buf, msg.off)?
+            e.buf(2, scratch.buf, scratch.off)?
+            e.buf(3, w.gain.buf, w.gain.off)?
+            e.buf(4, w.forget.buf, w.forget.off)?
+            e.buf(5, y.buf, y.off)?
+            e.params(6, params)?
+            e.dispatch([(n_embd + 7u32) / 8u32, 1u32, 1u32], [64u32, 1u32, 1u32])?
+        } else {
+            e.pipe(if w.is_f16 { p.ctrl_down_mm_f16 } else { p.ctrl_down_mm_f32 })?
+            e.buf(0, x.buf, x.off)?
+            e.buf(1, msg.buf, msg.off)?
+            e.buf(2, scratch.buf, sc_off)?
+            e.buf(3, w.down.buf, w.down.off)?
+            e.buf(4, scratch.buf, scratch.off)?
+            e.params(5, params)?
+            e.dispatch([(rank + 31u32) / 32u32, (n_rows + 31u32) / 32u32, 1u32], [32u32, 4u32, 1u32])?
+            e.barrier()?
+
+            e.pipe(if w.is_f16 { p.ctrl_apply_mm_f16 } else { p.ctrl_apply_mm_f32 })?
+            e.buf(0, x.buf, x.off)?
+            e.buf(1, msg.buf, msg.off)?
+            e.buf(2, scratch.buf, scratch.off)?
+            e.buf(3, w.gain.buf, w.gain.off)?
+            e.buf(4, w.forget.buf, w.forget.off)?
+            e.buf(5, y.buf, y.off)?
+            e.params(6, params)?
+            e.dispatch([(n_embd + 31u32) / 32u32, (n_rows + 31u32) / 32u32, 1u32], [32u32, 4u32, 1u32])?
+        }
     }
 }
 
@@ -626,26 +759,49 @@ pub fn InkMixerPipes.enc_mix_ctrl_norm_ffn(
         e.dispatch([n_rows, 1u32, 1u32], [ink_norm_threads(n_embd), 1u32, 1u32])?
         e.barrier()?
 
-        e.pipe(if w.is_f16 { p.ctrl_down_mm_f16 } else { p.ctrl_down_mm_f32 })?
-        e.buf(0, scratch.buf, c_off)?
-        e.buf(1, msg.buf, msg.off)?
-        e.buf(2, scratch.buf, sc_off)?
-        e.buf(3, w.down.buf, w.down.off)?
-        e.buf(4, scratch.buf, g_off)?
-        e.params(5, ctrl_params)?
-        e.dispatch([(rank + 31u32) / 32u32, (n_rows + 31u32) / 32u32, 1u32], [32u32, 4u32, 1u32])?
-        e.barrier()?
+        if p.small_rows && n_rows <= 8u32 {
+            e.pipe(if w.is_f16 { p.ctrl_down_sb8_f16 } else { p.ctrl_down_sb8_f32 })?
+            e.buf(0, scratch.buf, c_off)?
+            e.buf(1, msg.buf, msg.off)?
+            e.buf(2, scratch.buf, sc_off)?
+            e.buf(3, w.down.buf, w.down.off)?
+            e.buf(4, scratch.buf, g_off)?
+            e.params(5, ctrl_params)?
+            e.dispatch([(rank + 7u32) / 8u32, 1u32, 1u32], [128u32, 1u32, 1u32])?
+            e.barrier()?
 
-        e.pipe(if w.is_f16 { p.ctrl_apply_mm_f16 } else { p.ctrl_apply_mm_f32 })?
-        e.buf(0, scratch.buf, c_off)?
-        e.buf(1, msg.buf, msg.off)?
-        e.buf(2, scratch.buf, g_off)?
-        e.buf(3, w.gain.buf, w.gain.off)?
-        e.buf(4, w.forget.buf, w.forget.off)?
-        e.buf(5, out.buf, out.off)?
-        e.params(6, ctrl_params)?
-        e.dispatch([(n_embd + 31u32) / 32u32, (n_rows + 31u32) / 32u32, 1u32], [32u32, 4u32, 1u32])?
-        e.barrier()?
+            e.pipe(if w.is_f16 { p.ctrl_apply_sb8_f16 } else { p.ctrl_apply_sb8_f32 })?
+            e.buf(0, scratch.buf, c_off)?
+            e.buf(1, msg.buf, msg.off)?
+            e.buf(2, scratch.buf, g_off)?
+            e.buf(3, w.gain.buf, w.gain.off)?
+            e.buf(4, w.forget.buf, w.forget.off)?
+            e.buf(5, out.buf, out.off)?
+            e.params(6, ctrl_params)?
+            e.dispatch([(n_embd + 7u32) / 8u32, 1u32, 1u32], [64u32, 1u32, 1u32])?
+            e.barrier()?
+        } else {
+            e.pipe(if w.is_f16 { p.ctrl_down_mm_f16 } else { p.ctrl_down_mm_f32 })?
+            e.buf(0, scratch.buf, c_off)?
+            e.buf(1, msg.buf, msg.off)?
+            e.buf(2, scratch.buf, sc_off)?
+            e.buf(3, w.down.buf, w.down.off)?
+            e.buf(4, scratch.buf, g_off)?
+            e.params(5, ctrl_params)?
+            e.dispatch([(rank + 31u32) / 32u32, (n_rows + 31u32) / 32u32, 1u32], [32u32, 4u32, 1u32])?
+            e.barrier()?
+
+            e.pipe(if w.is_f16 { p.ctrl_apply_mm_f16 } else { p.ctrl_apply_mm_f32 })?
+            e.buf(0, scratch.buf, c_off)?
+            e.buf(1, msg.buf, msg.off)?
+            e.buf(2, scratch.buf, g_off)?
+            e.buf(3, w.gain.buf, w.gain.off)?
+            e.buf(4, w.forget.buf, w.forget.off)?
+            e.buf(5, out.buf, out.off)?
+            e.params(6, ctrl_params)?
+            e.dispatch([(n_embd + 31u32) / 32u32, (n_rows + 31u32) / 32u32, 1u32], [32u32, 4u32, 1u32])?
+            e.barrier()?
+        }
     }
 
     e.pipe(p.rms_norm_w)?
@@ -736,32 +892,61 @@ pub fn InkMixerPipes.enc_mix_ctrl_norm_qkv(
         e.dispatch([n_rows, 1u32, 1u32], [ink_norm_threads(n_embd), 1u32, 1u32])?
         e.barrier()?
 
-        e.pipe(if is_f16 { p.ctrl_down_qkv_mm_f16 } else { p.ctrl_down_qkv_mm_f32 })?
-        e.buf(0, scratch.buf, c_off)?
-        e.buf(1, msgs.buf, msgs.off)?
-        e.buf(2, scratch.buf, sc_off)?
-        e.buf(3, wq.down.buf, wq.down.off)?
-        e.buf(4, wk.down.buf, wk.down.off)?
-        e.buf(5, wv.down.buf, wv.down.off)?
-        e.buf(6, scratch.buf, g_off)?
-        e.params(7, qkv_params)?
-        e.dispatch([(rank + 31u32) / 32u32, (n_rows + 31u32) / 32u32, 3u32], [32u32, 4u32, 1u32])?
-        e.barrier()?
+        if p.small_rows && n_rows <= 8u32 {
+            e.pipe(if is_f16 { p.ctrl_down_qkv_sb8_f16 } else { p.ctrl_down_qkv_sb8_f32 })?
+            e.buf(0, scratch.buf, c_off)?
+            e.buf(1, msgs.buf, msgs.off)?
+            e.buf(2, scratch.buf, sc_off)?
+            e.buf(3, wq.down.buf, wq.down.off)?
+            e.buf(4, wk.down.buf, wk.down.off)?
+            e.buf(5, wv.down.buf, wv.down.off)?
+            e.buf(6, scratch.buf, g_off)?
+            e.params(7, qkv_params)?
+            e.dispatch([(rank + 7u32) / 8u32, 3u32, 1u32], [128u32, 1u32, 1u32])?
+            e.barrier()?
 
-        e.pipe(if is_f16 { p.ctrl_apply_qkv_mm_f16 } else { p.ctrl_apply_qkv_mm_f32 })?
-        e.buf(0, scratch.buf, c_off)?
-        e.buf(1, msgs.buf, msgs.off)?
-        e.buf(2, scratch.buf, g_off)?
-        e.buf(3, wq.gain.buf, wq.gain.off)?
-        e.buf(4, wq.forget.buf, wq.forget.off)?
-        e.buf(5, wk.gain.buf, wk.gain.off)?
-        e.buf(6, wk.forget.buf, wk.forget.off)?
-        e.buf(7, wv.gain.buf, wv.gain.off)?
-        e.buf(8, wv.forget.buf, wv.forget.off)?
-        e.buf(9, out.buf, out.off)?
-        e.params(10, qkv_params)?
-        e.dispatch([(n_embd + 31u32) / 32u32, (n_rows + 31u32) / 32u32, 3u32], [32u32, 4u32, 1u32])?
-        e.barrier()?
+            e.pipe(if is_f16 { p.ctrl_apply_qkv_sb8_f16 } else { p.ctrl_apply_qkv_sb8_f32 })?
+            e.buf(0, scratch.buf, c_off)?
+            e.buf(1, msgs.buf, msgs.off)?
+            e.buf(2, scratch.buf, g_off)?
+            e.buf(3, wq.gain.buf, wq.gain.off)?
+            e.buf(4, wq.forget.buf, wq.forget.off)?
+            e.buf(5, wk.gain.buf, wk.gain.off)?
+            e.buf(6, wk.forget.buf, wk.forget.off)?
+            e.buf(7, wv.gain.buf, wv.gain.off)?
+            e.buf(8, wv.forget.buf, wv.forget.off)?
+            e.buf(9, out.buf, out.off)?
+            e.params(10, qkv_params)?
+            e.dispatch([(n_embd + 7u32) / 8u32, 3u32, 1u32], [64u32, 1u32, 1u32])?
+            e.barrier()?
+        } else {
+            e.pipe(if is_f16 { p.ctrl_down_qkv_mm_f16 } else { p.ctrl_down_qkv_mm_f32 })?
+            e.buf(0, scratch.buf, c_off)?
+            e.buf(1, msgs.buf, msgs.off)?
+            e.buf(2, scratch.buf, sc_off)?
+            e.buf(3, wq.down.buf, wq.down.off)?
+            e.buf(4, wk.down.buf, wk.down.off)?
+            e.buf(5, wv.down.buf, wv.down.off)?
+            e.buf(6, scratch.buf, g_off)?
+            e.params(7, qkv_params)?
+            e.dispatch([(rank + 31u32) / 32u32, (n_rows + 31u32) / 32u32, 3u32], [32u32, 4u32, 1u32])?
+            e.barrier()?
+
+            e.pipe(if is_f16 { p.ctrl_apply_qkv_mm_f16 } else { p.ctrl_apply_qkv_mm_f32 })?
+            e.buf(0, scratch.buf, c_off)?
+            e.buf(1, msgs.buf, msgs.off)?
+            e.buf(2, scratch.buf, g_off)?
+            e.buf(3, wq.gain.buf, wq.gain.off)?
+            e.buf(4, wq.forget.buf, wq.forget.off)?
+            e.buf(5, wk.gain.buf, wk.gain.off)?
+            e.buf(6, wk.forget.buf, wk.forget.off)?
+            e.buf(7, wv.gain.buf, wv.gain.off)?
+            e.buf(8, wv.forget.buf, wv.forget.off)?
+            e.buf(9, out.buf, out.off)?
+            e.params(10, qkv_params)?
+            e.dispatch([(n_embd + 31u32) / 32u32, (n_rows + 31u32) / 32u32, 3u32], [32u32, 4u32, 1u32])?
+            e.barrier()?
+        }
     }
 
     let g1 = if is_swa { gamma_q } else { gamma_k }

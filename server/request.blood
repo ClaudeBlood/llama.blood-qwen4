@@ -34,6 +34,10 @@ pub struct Ask {
     pub usage: bool
     pub tools: ToolStyle
     pub names: Vec<str>
+    /// Qwen4: the reply starts inside the thinking part.
+    pub thinks: bool = false
+    /// Qwen4: see `Filter.texts`.
+    pub texts: Vec<str> = []
 }
 
 /// A longer run without a space costs too much time in BPE.
@@ -149,6 +153,45 @@ pub fn parse_ink_effort(h: Host, v: std.json.Value) -> bcpp.InkChatOptions fails
     bcpp.InkChatOptions {}
 }
 
+/// Thinking settings for Qwen4: `reasoning_effort` and `enable_thinking`, at the top or under
+/// `chat_template_kwargs`, and Anthropic's `thinking`. Other names than Qwen4's own go to the nearest level.
+pub fn parse_q4_opts(h: Host, v: std.json.Value) -> bcpp.Q4ChatOptions fails { Refused } {
+    let ev: Option<std.json.Value> = field(v, "reasoning_effort")
+    let on: Option<bool> = .None
+    if field(v, "enable_thinking") is .Some(_) { on = .Some(opt_bool(v, "enable_thinking")?) }
+    if field(v, "chat_template_kwargs") is .Some(k) {
+        if !k.is_object() { fail bad("chat_template_kwargs must be a JSON object") }
+        if ev is .None { ev = field(k, "reasoning_effort") }
+        if field(k, "enable_thinking") is .Some(_) { on = .Some(opt_bool(k, "enable_thinking")?) }
+    }
+    if field(v, "thinking") is .Some(t) {
+        if !t.is_object() { fail bad("thinking must be a JSON object") }
+        match need_str(t, "type")? {
+            "disabled" => on = .Some(false)
+            "enabled" | "adaptive" => on = .Some(true)
+            other => fail bad("thinking type must be enabled, adaptive or disabled, got \"$other\"")
+        }
+    }
+    let effort: Option<bcpp.Q4Effort> = .None
+    if ev is .Some(e) {
+        let .Some(s) = e.as_str() else { fail bad("reasoning_effort must be a string") }
+        effort = .Some(match s {
+            "none" | "off" => bcpp.Q4Effort.Off
+            "minimal" | "low" => bcpp.Q4Effort.Low
+            "medium" | "high" => bcpp.Q4Effort.High
+            "xhigh" | "max" => bcpp.Q4Effort.XHigh
+            _ => fail bad("reasoning_effort must be none, low, high or xhigh, got \"$s\"")
+        })
+    }
+    if on is .None && effort is .None && h.no_think { on = .Some(false) }
+    if on is .Some(false) && effort is .None { effort = .Some(bcpp.Q4Effort.Off) }
+    if on is .Some(true) && effort is .Some(bcpp.Q4Effort.Off) { fail bad("thinking is both on and off in this request") }
+    if on is .Some(false) && effort is .Some(x) { if x != bcpp.Q4Effort.Off { fail bad("thinking is both on and off in this request") } }
+    bcpp.Q4ChatOptions { enable_thinking: on, reasoning_effort: effort }
+}
+
+pub fn q4_thinks(o: bcpp.Q4ChatOptions) -> bool { !(o.reasoning_effort is .Some(bcpp.Q4Effort.Off)) && !(o.enable_thinking is .Some(false)) }
+
 /// Stop strings: a string or a list of strings.
 pub fn stop_list(v: std.json.Value, key: str) -> Vec<str> fails { Refused } {
     let out: Vec<str> = []
@@ -193,7 +236,7 @@ pub fn old_reply(style: bcpp.ChatStyle, text: str) -> str {
 /// The tool style of the loaded model, `Off` when there are no tools.
 pub fn tool_style(style: bcpp.ChatStyle, n_tools: u64) -> ToolStyle {
     if n_tools == 0 { return ToolStyle.Off }
-    if style == bcpp.ChatStyle.Llama3 { ToolStyle.Bare } else { ToolStyle.Tagged }
+    if style == bcpp.ChatStyle.Llama3 { ToolStyle.Bare } else if style == bcpp.ChatStyle.Qwen4 { ToolStyle.Xml } else { ToolStyle.Tagged }
 }
 
 /// The longest run of bytes without a space, or of only spaces.
@@ -223,6 +266,12 @@ pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_t
 
 /// Prompt tokens for a conversation with explicit Inkling 2 chat options.
 pub fn build_prompt_with_opts(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_think: bool, ink_opts: bcpp.InkChatOptions) -> Vec<u32> fails { Refused } {
+    let q4 = if no_think { bcpp.Q4ChatOptions { enable_thinking: .Some(false), reasoning_effort: .Some(bcpp.Q4Effort.Off) } } else { bcpp.Q4ChatOptions {} }
+    build_prompt_for(h, msgs, tools, no_think, ink_opts, q4)?
+}
+
+/// Prompt tokens for a conversation, with the options of every template that has some.
+pub fn build_prompt_for(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_think: bool, ink_opts: bcpp.InkChatOptions, q4_opts: bcpp.Q4ChatOptions) -> Vec<u32> fails { Refused } {
     if msgs.len() == 0 { fail bad("messages must not be empty") }
     let indent: u64 = if h.style == bcpp.ChatStyle.Llama3 { 4 } else { 0 }
     let texts: Vec<str> = [json_text(t, indent) for t in tools]
@@ -246,6 +295,8 @@ pub fn build_prompt_with_opts(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Va
     if run > MAX_RUN { fail bad("the prompt has $run bytes in a row without a space, more than the limit of $MAX_RUN") }
     let ids: Vec<u32> = if h.style == bcpp.ChatStyle.Inkling2 {
         bcpp.ink_encode_prompt(h.tok, msgs, tools, ink_opts) catch { bcpp.GpuError { message } => fail bad(message) }
+    } else if h.style == bcpp.ChatStyle.Qwen4 {
+        bcpp.chat_encode_qwen4(h.tok, msgs, texts, q4_opts) catch { bcpp.GpuError { message } => fail bad(message) }
     } else {
         let out = bcpp.chat_encode_tools(h.tok, h.style, msgs, texts) catch { bcpp.GpuError { message } => fail bad(message) }
         if no_think && h.style == bcpp.ChatStyle.ChatMl {

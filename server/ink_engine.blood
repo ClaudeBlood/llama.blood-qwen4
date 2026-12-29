@@ -40,6 +40,9 @@ pub struct InkBackend {
     pub snap_tokens: Vec<u32>
     /// True when `gr.history_tokens` / `gr.pos` are clean and valid for forward continuation.
     pub live_valid: bool
+    /// Speculative copy-ahead flag (`--copy-ahead`, default OFF) and adaptive controller.
+    pub copy_ahead: bool
+    pub copy_ctrl: bcpp.InkCopyCtrl
 }
 
 priv fn ink_starts_with(tokens: [u32], prefix: [u32]) -> bool {
@@ -52,7 +55,7 @@ priv fn ink_starts_with(tokens: [u32], prefix: [u32]) -> bool {
 
 /// Opens an `inkling2_loop` model once and initializes `InkGraph` + `Host`.
 pub fn open_ink_engine(
-    path: str, ctx: u32, agents: u32, template: str, no_think: bool, kv_dir: str,
+    path: str, ctx: u32, agents: u32, template: str, no_think: bool, kv_dir: str, copy_ahead: bool,
 ) -> (Host, InkBackend, u32) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
     if agents > 1u32 {
         fail bcpp.GpuError { message: "inkling2_loop serves one request at a time; --agents above 1 does not apply (got $agents)" }
@@ -122,6 +125,8 @@ pub fn open_ink_engine(
         stop_filter: Filter.new([], ToolStyle.Off, []),
         snap_tokens: [],
         live_valid: false,
+        copy_ahead: copy_ahead,
+        copy_ctrl: bcpp.InkCopyCtrl.new(bcpp.INK_COPY_DEFAULT_M),
     }
     (move host, move backend, most)
 }
@@ -137,6 +142,7 @@ pub fn InkBackend.drop(mut ink: InkBackend, id: u64) {
         ink.active_id = 0u64
         ink.phase = InkReqPhase.Idle
         ink.plan_started = false
+        if ink.copy_ahead { ink.copy_ctrl.reset_turn() }
     }
 }
 
@@ -169,6 +175,7 @@ priv fn InkBackend.start_next(mut ink: InkBackend, mut gens: Vec<Gen>) -> Option
     ink.pending_tok = 0u32
     ink.parser = bcpp.InkAnswerParser.new(ink.ans_ids)
     ink.stop_filter = Filter.new(gens[i].filter.stops(), ToolStyle.Off, [])
+    if ink.copy_ahead { ink.copy_ctrl.reset_turn() }
 
     let p = gens[i].prompt.view_of()
     let max_c = ink.gr.max_chunk.to_u64()
@@ -257,6 +264,10 @@ priv fn InkBackend.finish_gen(mut ink: InkBackend, mut g: Gen, move why: Finish)
 }
 
 priv fn InkBackend.accept_token(mut ink: InkBackend, mut g: Gen, tok: bcpp.Tokenizer, t: u32) {
+    ink.accept_token_at(mut g, tok, t, ink.gr.pos)
+}
+
+priv fn InkBackend.accept_token_at(mut ink: InkBackend, mut g: Gen, tok: bcpp.Tokenizer, t: u32, eff_pos: u32) {
     if ink.eog.contains(t) || tok.is_eog(t) {
         let evs = ink.parser.push(t, tok.token_bytes(t))
         let hit = ink.emit_events(mut g, evs)
@@ -278,7 +289,7 @@ priv fn InkBackend.accept_token(mut ink: InkBackend, mut g: Gen, tok: bcpp.Token
         ink.finish_gen(mut g, Finish.Stop)
         return
     }
-    if g.reply.made >= g.limit.to_u64() || ink.gr.pos >= ink.gr.ctx_len {
+    if g.reply.made >= g.limit.to_u64() || eff_pos >= ink.gr.ctx_len {
         ink.finish_gen(mut g, Finish.Length)
     }
 }
@@ -311,7 +322,9 @@ priv fn InkBackend.step_prefill(mut ink: InkBackend, mut g: Gen, tok: bcpp.Token
         let td1 = std.perf.now_ns()
         ink.decode_ns += td1 - td0
         ink.phase = InkReqPhase.Decode
+        if ink.copy_ahead { ink.copy_ctrl.push_slice(g.prompt) }
         ink.accept_token(mut g, tok, first)
+        if ink.copy_ahead && g.phase == Phase.Running { ink.copy_ctrl.push(first) }
         return
     }
 
@@ -326,6 +339,7 @@ priv fn InkBackend.step_prefill(mut ink: InkBackend, mut g: Gen, tok: bcpp.Token
                 g.reply.cached_tokens = ink.cached_tokens
             }
             .FreshChunked => {
+                ink.snap_tokens.clear()
                 ink.gr.reset()?
                 ink.prefill_at = 0u64
                 ink.cached_tokens = 0u64
@@ -354,27 +368,114 @@ priv fn InkBackend.step_prefill(mut ink: InkBackend, mut g: Gen, tok: bcpp.Token
         let td1 = std.perf.now_ns()
         ink.decode_ns += td1 - td0
         ink.phase = InkReqPhase.Decode
+        if ink.copy_ahead { ink.copy_ctrl.push_slice(g.prompt) }
         ink.accept_token(mut g, tok, first)
+        if ink.copy_ahead && g.phase == Phase.Running { ink.copy_ctrl.push(first) }
     }
 }
 
 priv fn InkBackend.step_decode(mut ink: InkBackend, mut g: Gen, tok: bcpp.Tokenizer) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
-    if ink.gr.pos >= ink.gr.ctx_len {
+    if ink.gr.pos >= ink.gr.ctx_len || g.reply.made >= g.limit.to_u64() {
         ink.finish_gen(mut g, Finish.Length)
         return
     }
     let need_logits = g.sampler is .Some(_)
-    let t0 = std.perf.now_ns()
-    let am = if need_logits {
-        ink.gr.step_logits(ink.pending_tok)?
-    } else {
-        ink.gr.step_greedy(ink.pending_tok, false)?
+    if !ink.copy_ahead {
+        let t0 = std.perf.now_ns()
+        let am = if need_logits {
+            ink.gr.step_logits(ink.pending_tok)?
+        } else {
+            ink.gr.step_greedy(ink.pending_tok, false)?
+        }
+        let next = ink.pick_token(mut g, am)?
+        let t1 = std.perf.now_ns()
+        ink.decode_ns += t1 - t0
+        ink.live_valid = true
+        ink.accept_token(mut g, tok, next)
+        return
     }
-    let next = ink.pick_token(mut g, am)?
-    let t1 = std.perf.now_ns()
-    ink.decode_ns += t1 - t0
+
+    let ctx_room = ink.gr.ctx_len - ink.gr.pos
+    let rem_u64 = g.limit.to_u64() - g.reply.made
+    let rem = if rem_u64 > 1024u64 { 1024u32 } else { rem_u64.to_u32() }
+    let guesses = ink.copy_ctrl.propose(ctx_room, rem)
+    if guesses.is_empty() {
+        let t0 = std.perf.now_ns()
+        let am = if need_logits {
+            ink.gr.step_logits(ink.pending_tok)?
+        } else {
+            ink.gr.step_greedy(ink.pending_tok, false)?
+        }
+        let pass_ns = ink.gr.last_stats.gpu_ns
+        let next = ink.pick_token(mut g, am)?
+        let t1 = std.perf.now_ns()
+        ink.decode_ns += t1 - t0
+        ink.live_valid = true
+        ink.copy_ctrl.record_plain(pass_ns)
+        ink.accept_token(mut g, tok, next)
+        if g.phase == Phase.Running { ink.copy_ctrl.push(next) }
+        return
+    }
+
+    let pos_before = ink.gr.pos
+    let n_g = guesses.len().to_u32()
+    let batch: Vec<u32> = Vec.with_capacity<u32>((n_g + 1u32).to_u64())
+    batch.push(ink.pending_tok)
+    for gt in guesses { batch.push(gt) }
+
+    let t0 = std.perf.now_ns()
+    let logit_rows: Vec<Vec<f32>> = []
+    let greedy_ams: Vec<u32> = []
+    let pass_ns: u64 = 0u64
+    if need_logits {
+        logit_rows = ink.gr.forward_rows_logits(batch)?
+        pass_ns = ink.gr.last_stats.gpu_ns
+    } else {
+        greedy_ams = ink.gr.forward_rows(batch)?
+        pass_ns = ink.gr.last_stats.gpu_ns
+    }
+    let t_pass = std.perf.now_ns()
+    ink.decode_ns += t_pass - t0
+
+    let accepted: u32 = 0u32
+    let kept_rows: u32 = 0u32
+    for i in 0u32..(n_g + 1u32) {
+        let td0 = std.perf.now_ns()
+        let y: u32 = if need_logits {
+            let row = std.mem.take(mut logit_rows[i.to_u64()])
+            draw(mut g, mut row)?
+        } else {
+            greedy_ams[i.to_u64()]
+        }
+        let td1 = std.perf.now_ns()
+        ink.decode_ns += td1 - td0
+        kept_rows = i + 1u32
+
+        let eff_pos = pos_before + kept_rows
+        ink.accept_token_at(mut g, tok, y, eff_pos)
+        if g.phase == Phase.Done {
+            if i < n_g && y == guesses[i.to_u64()] && !ink.eog.contains(y) && !tok.is_eog(y) {
+                accepted += 1u32
+            }
+            break
+        }
+        ink.copy_ctrl.push(y)
+        if i < n_g {
+            if y == guesses[i.to_u64()] {
+                accepted += 1u32
+            } else {
+                break
+            }
+        }
+    }
+
+    let tu0 = std.perf.now_ns()
+    ink.gr.keep_rows(kept_rows)?
+    let tu1 = std.perf.now_ns()
+    let undo_ns = if kept_rows < n_g + 1u32 { tu1 - tu0 } else { 0u64 }
+    ink.decode_ns += tu1 - tu0
     ink.live_valid = true
-    ink.accept_token(mut g, tok, next)
+    ink.copy_ctrl.record_guesses(n_g, accepted, kept_rows, pass_ns, undo_ns)
 }
 
 /// Resets graph state after a GPU error so the next request starts clean.
@@ -391,6 +492,7 @@ pub fn InkBackend.recover_error(mut ink: InkBackend, mut gens: Vec<Gen>, message
     ink.plan_started = false
     ink.live_valid = false
     ink.snap_tokens.clear()
+    if ink.copy_ahead { ink.copy_ctrl.reset_turn() }
     ink.gr.clear_checkpoint()
     let _ = try ink.gr.reset()
 }

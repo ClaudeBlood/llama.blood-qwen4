@@ -1,0 +1,261 @@
+namespace bcpp
+
+/// Runs a whole turn with guess-ahead and returns the reused token count and `n` answer tokens.
+priv fn q4t_turn(mut gr: Q4Graph, tokens: [u32], n: u64, draft: u32) -> (u64, Vec<u32>) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let held = gr.turn_begin(tokens)?
+    let off = held
+    while off < tokens.len() { let (end, _) = gr.turn_chunk(tokens, off)?; off = end }
+    let cur = if held == tokens.len() { gr.turn_first() } else { gr.turn_done(true)? }
+    let out: Vec<u32> = [cur]
+    let ctrl = Q4DraftCtrl.new(draft)
+    while out.len() < n {
+        let (got, _) = ctrl.step_round(mut gr, cur, (n - out.len()).to_u32(), true)?
+        for t in got { if out.len() < n { out.push(t) } }
+        cur = got[got.len() - 1u64]
+    }
+    (held, out)
+}
+
+/// The same answer from an empty graph, one token at a time, without guess-ahead.
+priv fn q4t_plain(mut gr: Q4Graph, tokens: [u32], n: u64) -> Vec<u32> needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    gr.clear_checkpoint()
+    gr.reset()?
+    let (_, _, am) = gr.prefill_prompt(tokens)?
+    let cur = if gr.is_eog(am) { gr.best_non_eog_at(0u64)? } else { am }
+    let out: Vec<u32> = [cur]
+    while out.len() < n { cur = gr.step_ex(cur, true)?; out.push(cur) }
+    out
+}
+
+priv fn q4t_joined(a: [u32], b: [u32]) -> Vec<u32> {
+    let v = a.to_vec()
+    for t in b { v.push(t) }
+    v
+}
+
+test "q4 turn: reuse from the live end, the checkpoint and nothing gives the same answers as a fresh plain run" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-turn")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        let res = try {
+            let gr = Q4Graph.open(g, m, 160u32)?
+            let fresh = Q4Graph.open(g, m, 160u32)?
+            let run = try {
+                let base: Vec<u32> = [3u32, 11, 5, 19, 2, 31, 40, 12, 9, 15, 22, 8, 30, 41, 6, 17, 28, 33, 10]
+                for draft in [0u32, 1, 2, 4] {
+                    gr.clear_checkpoint()
+                    gr.reset()?
+                    // Nothing held yet.
+                    let (h0, a0) = q4t_turn(mut gr, base, 12u64, draft)?
+                    assert h0 == 0u64
+                    assert a0 == q4t_plain(mut fresh, base, 12u64)?
+
+                    // The same prompt again: all of it is held.
+                    let (h1, a1) = q4t_turn(mut gr, base, 12u64, draft)?
+                    assert h1 == base.len()
+                    assert a1 == a0
+
+                    // Prompt + answer + new text: goes on from the live end.
+                    let hist = gr.history_tokens.clone()
+                    assert hist.len() > base.len()
+                    let next = q4t_joined(hist, [14u32, 27, 35])
+                    let (h2, a2) = q4t_turn(mut gr, next, 12u64, draft)?
+                    assert h2 == hist.len()
+                    assert a2 == q4t_plain(mut fresh, next, 12u64)?
+
+                    // The same prompt with another answer than the model's: goes on from the prompt's end.
+                    let other = q4t_joined(next, [44u32, 1, 39, 26, 13])
+                    let (h3, a3) = q4t_turn(mut gr, other, 12u64, draft)?
+                    assert h3 == next.len()
+                    assert a3 == q4t_plain(mut fresh, other, 12u64)?
+
+                    // Another prompt: starts over.
+                    let (h4, a4) = q4t_turn(mut gr, [20u32, 21, 22, 23], 12u64, draft)?
+                    assert h4 == 0u64
+                    assert a4 == q4t_plain(mut fresh, [20u32, 21, 22, 23], 12u64)?
+                }
+
+                // Sampled steps leave guess-ahead behind: the next turn must use the checkpoint, not the live end.
+                let _ = q4t_turn(mut gr, base, 1u64, 4u32)?
+                let _ = gr.step(7u32)?
+                let _ = gr.step(18u32)?
+                let after = q4t_joined(gr.history_tokens, [25u32])
+                let (h5, a5) = q4t_turn(mut gr, after, 12u64, 4u32)?
+                assert h5 == base.len()
+                assert a5 == q4t_plain(mut fresh, after, 12u64)?
+
+                // A prompt cut off after some chunks goes on where it stopped.
+                let long: Vec<u32> = []
+                for i in 0u32..120u32 { long.push(1u32 + (i * 7u32) % 40u32) }
+                gr.clear_checkpoint()
+                gr.reset()?
+                let cut = gr.max_chunk.to_u64()
+                if cut < 100u64 {
+                    let (end, _) = gr.turn_chunk(long, 0u64)?
+                    let (h6, a6) = q4t_turn(mut gr, long, 12u64, 4u32)?
+                    assert h6 == end
+                    assert a6 == q4t_plain(mut fresh, long, 12u64)?
+                } else {
+                    let (h6, a6) = q4t_turn(mut gr, long, 12u64, 4u32)?
+                    assert h6 == 0u64
+                    assert a6 == q4t_plain(mut fresh, long, 12u64)?
+                }
+
+                // Held tokens count once: a prompt of 120 held and 10 new ones fits in 160.
+                let more = q4t_joined(long, [2u32, 4, 6, 8, 10, 12, 14, 16, 18, 20])
+                let (h8, a8) = q4t_turn(mut gr, more, 12u64, 4u32)?
+                assert h8 == long.len()
+                assert a8 == q4t_plain(mut fresh, more, 12u64)?
+                assert (try gr.turn_begin([3u32, 4_000_000_000u32])) is .Err(_)
+
+                // Too long a prompt and a wrong offset are refused, and the graph still works.
+                let huge: Vec<u32> = Vec.filled(161u64, 3u32)
+                assert (try gr.turn_begin(huge)) is .Err(_)
+                assert (try gr.turn_chunk(base, 5u64)) is .Err(_)
+                let (_, a7) = q4t_turn(mut gr, base, 12u64, 4u32)?
+                assert a7 == q4t_plain(mut fresh, base, 12u64)?
+            }
+            fresh.release()
+            gr.release()
+            run?
+        }
+        m.release()
+        res?
+    }
+}
+
+test "q4 turn: dropped request never changes a later answer" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-drop")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        let res = try {
+            let gr = Q4Graph.open(g, m, 160u32)?
+            let fresh = Q4Graph.open(g, m, 160u32)?
+            let run = try {
+                // Small chunk size so B (28 toks) and A+suffix (34 toks) take several chunks.
+                gr.max_chunk = 8u32
+                let p_a: Vec<u32> = [3u32, 11, 5, 19, 2, 31, 40, 12, 9, 15, 22, 8]
+                let p_b: Vec<u32> = [
+                    44u32, 37, 29, 21, 13, 6, 41, 33, 25, 17, 10, 4, 38, 30,
+                    22, 14, 7, 42, 34, 26, 18, 11, 5, 39, 31, 23, 15, 1,
+                ]
+                let p_a_long = p_a.clone()
+                for k in 0u32..22u32 { p_a_long.push(1u32 + (k * 5u32) % 40u32) }
+                let p_c: Vec<u32> = [20u32, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+                let n_tok = 12u64
+
+                let ref_a = q4t_plain(mut fresh, p_a, n_tok)?
+                let ref_b = q4t_plain(mut fresh, p_b, n_tok)?
+                let ref_c = q4t_plain(mut fresh, p_c, n_tok)?
+
+                for draft in [0u32, 4u32] {
+                    gr.clear_checkpoint()
+                    gr.reset()?
+
+                    // (e) Control: A then A still reports the full prompt as cached and matches fresh.
+                    let (h0, a0) = q4t_turn(mut gr, p_a, n_tok, draft)?
+                    assert h0 == 0u64 && a0 == ref_a
+                    let (h1, a1) = q4t_turn(mut gr, p_a, n_tok, draft)?
+                    assert h1 == p_a.len() && a1 == ref_a
+
+                    // (a) A, then B dropped mid-prompt once pos >= snap_len(A), then A again.
+                    let snap_a = gr.snap_len
+                    assert gr.snap_valid && snap_a == p_a.len().to_u32()
+                    let hb = gr.turn_begin(p_b)?
+                    assert hb == 0u64
+                    let off_b = hb
+                    while off_b < p_a.len() {
+                        let (end_b, _) = gr.turn_chunk(p_b, off_b)?
+                        off_b = end_b
+                    }
+                    let drop_pos_a = gr.pos
+                    assert drop_pos_a >= snap_a && drop_pos_a < p_b.len().to_u32()
+                    // Client disconnects mid-prompt (no turn_done). Now A arrives again.
+                    let (ha_after, aa) = q4t_turn(mut gr, p_a, n_tok, draft)?
+                    if aa != ref_a {
+                        std.test.fail_msg("case (a) q4 draft=$draft A after dropped B (drop_pos=$drop_pos_a held=$ha_after): got=[${aa[0]},${aa[1]},${aa[2]},${aa[3]},${aa[4]}] vs fresh=[${ref_a[0]},${ref_a[1]},${ref_a[2]},${ref_a[3]},${ref_a[4]}]")
+                    }
+
+                    // (b) B dropped mid-prompt, then B again (must equal fresh).
+                    let hb2 = gr.turn_begin(p_b)?
+                    let off_b2 = hb2
+                    while off_b2 < p_a.len() {
+                        let (end_b2, _) = gr.turn_chunk(p_b, off_b2)?
+                        off_b2 = end_b2
+                    }
+                    assert gr.pos >= p_a.len().to_u32() && gr.pos < p_b.len().to_u32()
+                    let (_, bb) = q4t_turn(mut gr, p_b, n_tok, draft)?
+                    if bb != ref_b {
+                        std.test.fail_msg("case (b) q4 draft=$draft B after dropped B: got=[${bb[0]},${bb[1]},${bb[2]},${bb[3]}] vs fresh=[${ref_b[0]},${ref_b[1]},${ref_b[2]},${ref_b[3]}]")
+                    }
+
+                    // (c) A, then A + long suffix dropped mid-suffix, then A again.
+                    let (_, ac0) = q4t_turn(mut gr, p_a, n_tok, draft)?
+                    assert ac0 == ref_a
+                    let hs = gr.turn_begin(p_a_long)?
+                    let (end_s, _) = gr.turn_chunk(p_a_long, hs)?
+                    assert gr.pos > p_a.len().to_u32() && gr.pos < p_a_long.len().to_u32() && end_s == gr.pos.to_u64()
+                    let (_, ca) = q4t_turn(mut gr, p_a, n_tok, draft)?
+                    if ca != ref_a {
+                        std.test.fail_msg("case (c) q4 draft=$draft A after dropped A+suffix: got=[${ca[0]},${ca[1]},${ca[2]},${ca[3]}] vs fresh=[${ref_a[0]},${ref_a[1]},${ref_a[2]},${ref_a[3]}]")
+                    }
+
+                    // (d) A dropped in the middle of its answer, then A, then C.
+                    let hd = gr.turn_begin(p_a)?
+                    let off_d = hd
+                    while off_d < p_a.len() {
+                        let (end_d, _) = gr.turn_chunk(p_a, off_d)?
+                        off_d = end_d
+                    }
+                    let cur_d = if hd == p_a.len() { gr.turn_first() } else { gr.turn_done(true)? }
+                    let ctrl = Q4DraftCtrl.new(draft)
+                    let (mid, _) = ctrl.step_round(mut gr, cur_d, 4u32, true)?
+                    assert !mid.is_empty() && gr.pos > p_a.len().to_u32()
+                    // Dropped mid-answer -> A again -> then C.
+                    let (_, da) = q4t_turn(mut gr, p_a, n_tok, draft)?
+                    if da != ref_a {
+                        std.test.fail_msg("case (d) q4 draft=$draft A after mid-answer drop: got=[${da[0]},${da[1]},${da[2]},${da[3]}] vs fresh=[${ref_a[0]},${ref_a[1]},${ref_a[2]},${ref_a[3]}]")
+                    }
+                    let (_, dc) = q4t_turn(mut gr, p_c, n_tok, draft)?
+                    if dc != ref_c {
+                        std.test.fail_msg("case (d) q4 draft=$draft C after A: got=[${dc[0]},${dc[1]},${dc[2]},${dc[3]}] vs fresh=[${ref_c[0]},${ref_c[1]},${ref_c[2]},${ref_c[3]}]")
+                    }
+                }
+
+                // Direct prefill_prompt guard: reset() + partial B (>= len(A)) must not let A roll back onto B's KV.
+                gr.clear_checkpoint()
+                gr.reset()?
+                let _ = gr.prefill_prompt(p_a)?
+                gr.reset()?
+                let _ = gr.forward_chunked(p_b[0..16], 8u32, false)?
+                assert gr.pos == 16u32 && gr.pos >= p_a.len().to_u32()
+                let (reused_p, _, am_p) = gr.prefill_prompt(p_a)?
+                let cur_p = if gr.is_eog(am_p) { gr.best_non_eog_at(0u64)? } else { am_p }
+                let got_p: Vec<u32> = [cur_p]
+                while got_p.len() < n_tok { cur_p = gr.step_ex(cur_p, true)?; got_p.push(cur_p) }
+                if reused_p != 0u32 || got_p != ref_a {
+                    std.test.fail_msg("q4 prefill_prompt after reset+B: reused=$reused_p got=[${got_p[0]},${got_p[1]},${got_p[2]},${got_p[3]}] vs fresh=[${ref_a[0]},${ref_a[1]},${ref_a[2]},${ref_a[3]}]")
+                }
+            }
+            fresh.release()
+            gr.release()
+            run?
+        }
+        m.release()
+        res?
+    }
+}

@@ -779,3 +779,347 @@ test "ink timing benchmarks" {
         std.sys.Stdio.eprintln(msg)
     }
 }
+
+priv fn ink_fill_any_quant_blocks(b: Buf, total_bytes: u64, ggml_type: u32, seed: u32) needs { GpuSys } fails { GpuError } {
+    let chunk_cap: u64 = 1u64 << 20
+    let blk: u64 = match ggml_type {
+        0 => 4u64
+        30 => 2u64
+        8 => 34u64
+        20 => 18u64
+        42 => 18u64
+        12 => 144u64
+        13 => 176u64
+        14 => 210u64
+        23 => 136u64
+        19 => 50u64
+        29 => 56u64
+        16 => 66u64
+        17 => 74u64
+        22 => 82u64
+        18 => 98u64
+        _ => fail GpuError { message: "ink_fill_any_quant_blocks: unsupported type $ggml_type" }
+    }
+    let blks_per_chunk = chunk_cap / blk
+    let chunk_bytes = blks_per_chunk * blk
+    let buf: Vec<u8> = Vec.filled(chunk_bytes, 0u8)
+    let st: u64 = (seed.to_u64() ^ 0x5A3Cu64) & 0xFFFFFFFFu64
+    let off: u64 = 0u64
+    while off < total_bytes {
+        let take = if total_bytes - off < chunk_bytes { total_bytes - off } else { chunk_bytes }
+        let n_blks = take / blk
+        if ggml_type == 0u32 {
+            for bi in 0u64..n_blks {
+                st = (st * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+                let v: f32 = ((st >> 16).to_f32() / 32768.0f32 - 1.0f32) * 0.25f32
+                let bits = v.to_bits()
+                let base = bi * 4u64
+                buf[base] = (bits & 0xFFu32).to_u8()
+                buf[base + 1u64] = ((bits >> 8) & 0xFFu32).to_u8()
+                buf[base + 2u64] = ((bits >> 16) & 0xFFu32).to_u8()
+                buf[base + 3u64] = ((bits >> 24) & 0xFFu32).to_u8()
+            }
+        } else if ggml_type == 30u32 {
+            for bi in 0u64..n_blks {
+                st = (st * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+                let v: f32 = ((st >> 16).to_f32() / 32768.0f32 - 1.0f32) * 0.25f32
+                let hi = (v.to_bits() >> 16) & 0xFFFFu32
+                let base = bi * 2u64
+                buf[base] = (hi & 0xFFu32).to_u8()
+                buf[base + 1u64] = ((hi >> 8) & 0xFFu32).to_u8()
+            }
+        } else {
+            for i in 0u64..take {
+                st = (st * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+                buf[i] = ((st >> 24) & 0xFFu64).to_u8()
+            }
+            for bi in 0u64..n_blks {
+                let base = bi * blk
+                let d_lo: u8 = ((bi * 17u64) & 0xFFu64).to_u8()
+                let d_hi: u8 = (0x28u64 + (bi & 3u64)).to_u8()
+                if ggml_type == 29u32 {
+                    buf[base + 49u64] = (buf[base + 49u64] & 0x0Fu8) | 0x00u8
+                    buf[base + 51u64] = (buf[base + 51u64] & 0x0Fu8) | 0x00u8
+                    buf[base + 53u64] = (buf[base + 53u64] & 0x0Fu8) | 0xC0u8
+                    buf[base + 55u64] = (buf[base + 55u64] & 0x0Fu8) | 0x20u8
+                } else if ggml_type == 14u32 {
+                    buf[base + 208u64] = d_lo
+                    buf[base + 209u64] = d_hi
+                } else if ggml_type == 12u32 || ggml_type == 13u32 {
+                    buf[base] = d_lo
+                    buf[base + 1u64] = d_hi
+                    buf[base + 2u64] = d_lo
+                    buf[base + 3u64] = d_hi
+                } else {
+                    buf[base] = d_lo
+                    buf[base + 1u64] = d_hi
+                }
+            }
+        }
+        b.write(off, buf.slice(0u64, take))?
+        off += take
+    }
+}
+
+test "ink mm small-batch 2..8 matches old path for all 15 types and head" {
+    provide { GpuSys, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let mm_new = InkMm.open(g)?
+        let mm_old = mm_new
+        mm_old.small_rows = false
+
+        let max_rows: u32 = 8
+        let max_in: u32 = 2304
+        let max_out: u32 = 3072
+        let x_buf = g.buffer(max_rows.to_u64() * max_in.to_u64() * 4u64)?
+        let y_old = g.buffer(max_rows.to_u64() * max_out.to_u64() * 4u64)?
+        let y_new = g.buffer(max_rows.to_u64() * max_out.to_u64() * 4u64)?
+
+        let st: u64 = 0x7777_3333u64
+        let xv: Vec<f32> = Vec.with_capacity<f32>(max_rows.to_u64() * max_in.to_u64())
+        for _ in 0u64..(max_rows.to_u64() * max_in.to_u64()) {
+            st = (st * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+            xv.push(((st >> 16).to_f32() / 32768.0f32 - 1.0f32) * 0.25f32)
+        }
+        x_buf.write(0, ink_f32s_to_bytes(xv))?
+
+        // Test all 15 types in standard 256-aligned shape (512 -> 384) and non-multiple-of-4 n_out (259)
+        let types: [u32; 15] = [0u32, 30u32, 8u32, 20u32, 12u32, 13u32, 14u32, 23u32, 18u32, 42u32, 16u32, 17u32, 22u32, 19u32, 29u32]
+        for tp in types {
+            let n_in: u32 = 512u32
+            let n_out: u32 = 384u32
+            let rb = ink_row_bytes(tp, n_in)?
+            let w_bytes = n_out.to_u64() * rb.to_u64()
+            let w_buf = g.buffer(w_bytes)?
+            ink_fill_any_quant_blocks(w_buf, w_bytes, tp, tp * 53u32 + 9u32)?
+            let tref = TensorRef { off: 0, ggml_type: tp, n_in: n_in, n_out: n_out, row_bytes: rb }
+            for nr in 2u32..9u32 {
+                let e = g.begin()?
+                mm_old.enc(e, w_buf, tref, At { buf: x_buf, off: 0 }, At { buf: y_old, off: 0 }, nr)?
+                e.barrier()?
+                mm_new.enc(e, w_buf, tref, At { buf: x_buf, off: 0 }, At { buf: y_new, off: 0 }, nr)?
+                e.barrier()?
+                e.submit()?
+                let _ = e.wait()?
+                let n_el = nr.to_u64() * n_out.to_u64()
+                let err = ink_rel_err_mm(ink_read_f32_buf(y_new, n_el)?, ink_read_f32_buf(y_old, n_el)?)?
+                assert err < 1e-5
+            }
+            w_buf.release()
+        }
+
+        // Real Inkling non-256-aligned & small-n_out shapes:
+        // F32 64->2304, F32 2304->128, F32 2304->24, IQ4_NL 1152->2304, Q2_0 1152->2304, Q6_K 2304->259
+        let shapes: [(u32, u32, u32); 6] = [
+            (0u32, 64u32, 2304u32),
+            (0u32, 2304u32, 128u32),
+            (0u32, 2304u32, 24u32),
+            (20u32, 1152u32, 2304u32),
+            (42u32, 1152u32, 2304u32),
+            (14u32, 2304u32, 259u32),
+        ]
+        for sh in shapes {
+            let rb = ink_row_bytes(sh.0, sh.1)?
+            let w_bytes = sh.2.to_u64() * rb.to_u64()
+            let w_buf = g.buffer(w_bytes)?
+            ink_fill_any_quant_blocks(w_buf, w_bytes, sh.0, sh.0 * 71u32 + sh.2)?
+            let tref = TensorRef { off: 0, ggml_type: sh.0, n_in: sh.1, n_out: sh.2, row_bytes: rb }
+            for nr in [2u32, 3u32, 5u32, 6u32, 8u32] {
+                let e = g.begin()?
+                mm_old.enc(e, w_buf, tref, At { buf: x_buf, off: 0 }, At { buf: y_old, off: 0 }, nr)?
+                e.barrier()?
+                mm_new.enc(e, w_buf, tref, At { buf: x_buf, off: 0 }, At { buf: y_new, off: 0 }, nr)?
+                e.barrier()?
+                e.submit()?
+                let _ = e.wait()?
+                let n_el = nr.to_u64() * sh.2.to_u64()
+                let err = ink_rel_err_mm(ink_read_f32_buf(y_new, n_el)?, ink_read_f32_buf(y_old, n_el)?)?
+                assert err < 1e-5
+            }
+            w_buf.release()
+        }
+
+        // Q5_K head with non-multiple-of-8 vocab (1027 out of 1088) with softcap = 0 and 30.0
+        let h_in: u32 = 2304u32
+        let h_pad: u32 = 1088u32
+        let h_voc: u32 = 1027u32
+        let h_rb = ink_row_bytes(13u32, h_in)?
+        let h_bytes = h_pad.to_u64() * h_rb.to_u64()
+        let h_buf = g.buffer(h_bytes)?
+        ink_fill_any_quant_blocks(h_buf, h_bytes, 13u32, 991u32)?
+        let th = TensorRef { off: 0, ggml_type: 13u32, n_in: h_in, n_out: h_pad, row_bytes: h_rb }
+        for cap in [0.0f32, 30.0f32] {
+            for nr in [2u32, 4u32, 5u32, 7u32, 8u32] {
+                let e = g.begin()?
+                mm_old.enc_head(e, h_buf, th, At { buf: x_buf, off: 0 }, At { buf: y_old, off: 0 }, nr, h_voc, cap)?
+                e.barrier()?
+                mm_new.enc_head(e, h_buf, th, At { buf: x_buf, off: 0 }, At { buf: y_new, off: 0 }, nr, h_voc, cap)?
+                e.barrier()?
+                e.submit()?
+                let _ = e.wait()?
+                let n_el = nr.to_u64() * h_voc.to_u64()
+                let err = ink_rel_err_mm(ink_read_f32_buf(y_new, n_el)?, ink_read_f32_buf(y_old, n_el)?)?
+                assert err < 1e-5
+            }
+        }
+        h_buf.release()
+        x_buf.release()
+        y_old.release()
+        y_new.release()
+    }
+}
+
+test "ink mm small-batch 2..8 speedup benchmark" {
+    provide { GpuSys, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let mm_new = InkMm.open(g)?
+        let mm_old = mm_new
+        mm_old.small_rows = false
+
+        let x_buf = g.buffer(8u64 * 3072u64 * 4u64)?
+        let y_buf = g.buffer(8u64 * 3072u64 * 4u64)?
+        let rep = std.bytes.Bytes.new()
+        rep.push_str("# InkMm small-batch benchmark (M4, DRAM-cold multi-buffer)\n")
+
+        // Real Inkling shapes (keep total allocation well under 256 MB per shape)
+        let cases: [(str, u32, u32, u32, u32); 7] = [
+            ("IQ4_XS 2304->3072", 23u32, 2304u32, 3072u32, 24u32),
+            ("Q6_K   2304->3072", 14u32, 2304u32, 3072u32, 24u32),
+            ("IQ4_NL 2304->3072", 20u32, 2304u32, 3072u32, 24u32),
+            ("Q5_K   2304->3072", 13u32, 2304u32, 3072u32, 24u32),
+            ("Q4_K   2304->3072", 12u32, 2304u32, 3072u32, 24u32),
+            ("Q8_0   2304->3072", 8u32,  2304u32, 3072u32, 16u32),
+            ("F32    2304->128 ", 0u32,  2304u32, 128u32,  32u32),
+        ]
+        for cs in cases {
+            let rb = ink_row_bytes(cs.1, cs.2)?
+            let mb = cs.3.to_u64() * rb.to_u64()
+            let n_inst = cs.4
+            let w_buf = g.buffer(n_inst.to_u64() * mb)?
+            let ew = g.begin()?
+            for i in 0u32..4u32 {
+                let ti = TensorRef { off: i.to_u64() * mb, ggml_type: cs.1, n_in: cs.2, n_out: cs.3, row_bytes: rb }
+                mm_new.enc(ew, w_buf, ti, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, 5u32)?
+                ew.barrier()?
+            }
+            ew.submit()?
+            let _ = ew.wait()?
+
+            rep.push_str("${cs.0}:")
+            for nr in [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32] {
+                let eo = g.begin()?
+                for i in 0u32..n_inst {
+                    let ti = TensorRef { off: i.to_u64() * mb, ggml_type: cs.1, n_in: cs.2, n_out: cs.3, row_bytes: rb }
+                    mm_old.enc(eo, w_buf, ti, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, nr)?
+                    eo.barrier()?
+                }
+                eo.submit()?
+                let so = eo.wait()?
+                let uo = (so.end_ns - so.start_ns).to_f64() / (n_inst.to_f64() * 1000.0f64)
+
+                let en = g.begin()?
+                for i in 0u32..n_inst {
+                    let ti = TensorRef { off: i.to_u64() * mb, ggml_type: cs.1, n_in: cs.2, n_out: cs.3, row_bytes: rb }
+                    mm_new.enc(en, w_buf, ti, At { buf: x_buf, off: 0 }, At { buf: y_buf, off: 0 }, nr)?
+                    en.barrier()?
+                }
+                en.submit()?
+                let sn = en.wait()?
+                let un = (sn.end_ns - sn.start_ns).to_f64() / (n_inst.to_f64() * 1000.0f64)
+                rep.push_str(" r${nr}=${uo.to_u64()}->${un.to_u64()}us")
+            }
+            rep.push_str("\n")
+            w_buf.release()
+        }
+        x_buf.release()
+        y_buf.release()
+        std.sys.Stdio.eprintln(rep.into_str_lossy())
+    }
+}
+
+test "ink head greedy small-batch 2..8 matches logits+argmax and benchmarks Q5_K 2304->200058" {
+    provide { GpuSys, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let mm_new = InkMm.open(g)?
+        let mm_old = mm_new
+        mm_old.small_rows = false
+
+        // 1. Correctness on non-multiple-of-32 vocab (1027 out of 1088) across r = 2..8
+        let n_in: u32 = 2304u32
+        let n_pad: u32 = 1088u32
+        let voc: u32 = 1027u32
+        let rb = ink_row_bytes(13u32, n_in)?
+        let w_s = g.buffer(n_pad.to_u64() * rb.to_u64())?
+        ink_fill_any_quant_blocks(w_s, n_pad.to_u64() * rb.to_u64(), 13u32, 4242u32)?
+        let x_buf = g.buffer(8u64 * n_in.to_u64() * 4u64)?
+        let st: u64 = 0x9988_7766u64
+        let xv: Vec<f32> = Vec.with_capacity<f32>(8u64 * n_in.to_u64())
+        for _ in 0u64..(8u64 * n_in.to_u64()) {
+            st = (st * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+            xv.push(((st >> 16).to_f32() / 32768.0f32 - 1.0f32) * 0.25f32)
+        }
+        x_buf.write(0, ink_f32s_to_bytes(xv))?
+        let lg_buf = g.buffer(8u64 * voc.to_u64() * 4u64)?
+        let n_parts_s = ink_head_greedy_parts(voc)
+        let pv_s = g.buffer(8u64 * n_parts_s.to_u64() * 4u64)?
+        let pi_s = g.buffer(8u64 * n_parts_s.to_u64() * 4u64)?
+        let tk_old = g.buffer(32u64)?
+        let tk_new = g.buffer(32u64)?
+        let ts = TensorRef { off: 0, ggml_type: 13u32, n_in: n_in, n_out: n_pad, row_bytes: rb }
+        for nr in 2u32..9u32 {
+            let e = g.begin()?
+            mm_old.enc_head_argmax(e, w_s, ts, At { buf: x_buf, off: 0 }, At { buf: lg_buf, off: 0 }, At { buf: tk_old, off: 0 }, nr, voc, 0.0f32)?
+            e.barrier()?
+            mm_new.enc_head_greedy_sb(e, w_s, ts, At { buf: x_buf, off: 0 }, At { buf: pv_s, off: 0 }, At { buf: pi_s, off: 0 }, At { buf: tk_new, off: 0 }, nr, voc)?
+            e.submit()?
+            let _ = e.wait()?
+            let got_o = ink_read_u32_buf(tk_old, nr.to_u64())?
+            let got_n = ink_read_u32_buf(tk_new, nr.to_u64())?
+            for i in 0u64..nr.to_u64() { assert got_n[i] == got_o[i] }
+        }
+        w_s.release(); lg_buf.release(); pv_s.release(); pi_s.release()
+
+        // 2. Real-shape Q5_K head benchmark: 2304 -> 200058 (316.9 MB weights, DRAM-cold)
+        let big_voc: u32 = 200058u32
+        let w_big = g.buffer(big_voc.to_u64() * rb.to_u64())?
+        let lg_big = g.buffer(8u64 * big_voc.to_u64() * 4u64)?
+        let n_parts_b = ink_head_greedy_parts(big_voc)
+        let pv_b = g.buffer(8u64 * n_parts_b.to_u64() * 4u64)?
+        let pi_b = g.buffer(8u64 * n_parts_b.to_u64() * 4u64)?
+        let tb = TensorRef { off: 0, ggml_type: 13u32, n_in: n_in, n_out: big_voc, row_bytes: rb }
+
+        // Warmup
+        let ew = g.begin()?
+        mm_new.enc_head_greedy_sb(ew, w_big, tb, At { buf: x_buf, off: 0 }, At { buf: pv_b, off: 0 }, At { buf: pi_b, off: 0 }, At { buf: tk_new, off: 0 }, 5u32, big_voc)?
+        ew.submit()?
+        let _ = ew.wait()?
+
+        let rep = std.bytes.Bytes.new()
+        rep.push_str("# Q5_K Head greedy benchmark (M4, 2304->200058, 317 MB DRAM-cold)\nQ5_K head greedy:")
+        for nr in [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32] {
+            let eo = g.begin()?
+            if nr == 1u32 {
+                mm_old.enc_head_greedy_r1(eo, w_big, tb, At { buf: x_buf, off: 0 }, At { buf: pv_b, off: 0 }, At { buf: pi_b, off: 0 }, At { buf: tk_old, off: 0 }, big_voc)?
+            } else {
+                mm_old.enc_head_argmax(eo, w_big, tb, At { buf: x_buf, off: 0 }, At { buf: lg_big, off: 0 }, At { buf: tk_old, off: 0 }, nr, big_voc, 0.0f32)?
+            }
+            eo.submit()?
+            let so = eo.wait()?
+            let uo = (so.end_ns - so.start_ns) / 1000u64
+
+            let en = g.begin()?
+            if nr == 1u32 {
+                mm_new.enc_head_greedy_r1(en, w_big, tb, At { buf: x_buf, off: 0 }, At { buf: pv_b, off: 0 }, At { buf: pi_b, off: 0 }, At { buf: tk_new, off: 0 }, big_voc)?
+            } else {
+                mm_new.enc_head_greedy_sb(en, w_big, tb, At { buf: x_buf, off: 0 }, At { buf: pv_b, off: 0 }, At { buf: pi_b, off: 0 }, At { buf: tk_new, off: 0 }, nr, big_voc)?
+            }
+            en.submit()?
+            let sn = en.wait()?
+            let un = (sn.end_ns - sn.start_ns) / 1000u64
+            rep.push_str(" r${nr}=${uo}->${un}us")
+        }
+        rep.push_str("\n")
+        w_big.release(); lg_big.release(); pv_b.release(); pi_b.release(); tk_old.release(); tk_new.release(); x_buf.release()
+        std.sys.Stdio.eprintln(rep.into_str_lossy())
+    }
+}

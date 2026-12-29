@@ -21,6 +21,14 @@ priv fn ink_per_sec(count: u64, ns: u64) -> str {
     "${tenths / 10u64}.${tenths % 10u64}"
 }
 
+priv fn ink_ratio_2(num: u64, den: u64) -> str {
+    if den == 0u64 { return "0.00" }
+    let hundredths = (num * 100u64 + den / 2u64) / den
+    let frac = hundredths % 100u64
+    let pad = if frac < 10u64 { "0" } else { "" }
+    "${hundredths / 100u64}.${pad}${frac}"
+}
+
 priv fn ink_json_ids(ids: [u32]) -> str {
     let s: str = "["
     for k in 0u64..ids.len() {
@@ -146,6 +154,196 @@ pub fn ink_info_cmd(path: str) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails
     res?
 }
 
+priv fn ink_has_tok(xs: [u32], t: u32) -> bool {
+    for x in xs { if x == t { return true } }
+    false
+}
+
+/// Runs the Inkling decode loop after prompt prefill (`gr` holds `prompt_ids`, `first_am` is the greedy
+/// argmax of the last prompt token, and `gr.logits` holds softcapped logits when `!sp.is_plain_greedy()`).
+/// When `copy_ahead == false`, runs plain 1-row decoding with zero extra GPU or CPU overhead.
+/// Returns `(generated_tokens, copy_stats, decode_steps, hit_ctx)`.
+pub fn ink_decode_loop(
+    mut gr: InkGraph,
+    prompt_ids: [u32],
+    first_am: u32,
+    max_n: u32,
+    eog: [u32],
+    ignore_eos: bool,
+    sp: SampleParams,
+    copy_ahead: bool,
+    copy_m: u32,
+    stream_tok: Option<Tokenizer>,
+) -> (Vec<u32>, InkCopyStats, u64, bool) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let sampling = !sp.is_plain_greedy()
+    let sampler = Sampler.new(sp)
+    if sampling { for t in prompt_ids { sampler.accept(t) } }
+
+    let generated: Vec<u32> = []
+    let dec = Utf8Decoder.new()
+    let hit_ctx = false
+    let steps: u64 = 0u64
+
+    let next_tok: u32 = 0u32
+    if max_n > 0u32 {
+        if sampling {
+            let row = gr.logits_row()?
+            if ignore_eos { ban(mut row, eog)? }
+            next_tok = sampler.sample(mut row)?
+            sampler.accept(next_tok)
+        } else {
+            next_tok = first_am
+        }
+    }
+
+    if !copy_ahead {
+        let s: u32 = 0u32
+        while s < max_n {
+            if !ignore_eos && ink_has_tok(eog, next_tok) { break }
+            generated.push(next_tok)
+            if stream_tok is .Some(tk) { ink_out(dec.push(tk.token_bytes(next_tok)))? }
+            s += 1u32
+            if s >= max_n { break }
+            if gr.pos >= gr.ctx_len {
+                hit_ctx = true
+                break
+            }
+            if sampling {
+                let _ = gr.step_logits(next_tok)?
+                let row = gr.logits_row()?
+                if ignore_eos { ban(mut row, eog)? }
+                next_tok = sampler.sample(mut row)?
+                sampler.accept(next_tok)
+            } else {
+                next_tok = gr.step_greedy(next_tok, ignore_eos)?
+            }
+            steps += 1u64
+        }
+        if stream_tok is .Some(_) { ink_out("${dec.finish()}\n")? }
+        return (move generated, InkCopyStats.zero(), steps, hit_ctx)
+    }
+
+    // Copy-ahead decode loop (greedy and sampled).
+    let ctrl = InkCopyCtrl.new(copy_m)
+    ctrl.push_slice(prompt_ids)
+    let s: u32 = 0u32
+    if max_n > 0u32 && (ignore_eos || !ink_has_tok(eog, next_tok)) {
+        generated.push(next_tok)
+        if stream_tok is .Some(tk) { ink_out(dec.push(tk.token_bytes(next_tok)))? }
+        s = 1u32
+        ctrl.push(next_tok)
+    } else {
+        if stream_tok is .Some(_) { ink_out("${dec.finish()}\n")? }
+        return (move generated, ctrl.stats, steps, hit_ctx)
+    }
+
+    let cur_tok = next_tok
+    while s < max_n {
+        if gr.pos >= gr.ctx_len {
+            hit_ctx = true
+            break
+        }
+        let ctx_room = gr.ctx_len - gr.pos
+        let rem = max_n - s
+        let guesses = ctrl.propose(ctx_room, rem)
+
+        if guesses.is_empty() {
+            let y: u32 = 0u32
+            let pass_ns: u64 = 0u64
+            if sampling {
+                let _ = gr.step_logits(cur_tok)?
+                pass_ns = gr.last_stats.gpu_ns
+                let row = gr.logits_row()?
+                if ignore_eos { ban(mut row, eog)? }
+                y = sampler.sample(mut row)?
+                sampler.accept(y)
+            } else {
+                y = gr.step_greedy(cur_tok, ignore_eos)?
+                pass_ns = gr.last_stats.gpu_ns
+            }
+            ctrl.record_plain(pass_ns)
+            steps += 1u64
+            if !ignore_eos && ink_has_tok(eog, y) { break }
+            generated.push(y)
+            if stream_tok is .Some(tk) { ink_out(dec.push(tk.token_bytes(y)))? }
+            s += 1u32
+            ctrl.push(y)
+            cur_tok = y
+            continue
+        }
+
+        let n_g = guesses.len().to_u32()
+        let batch: Vec<u32> = Vec.with_capacity<u32>((n_g + 1u32).to_u64())
+        batch.push(cur_tok)
+        for g in guesses { batch.push(g) }
+
+        let logit_rows: Vec<Vec<f32>> = []
+        let greedy_ams: Vec<u32> = []
+        let pass_ns: u64 = 0u64
+        if sampling {
+            logit_rows = gr.forward_rows_logits(batch)?
+            pass_ns = gr.last_stats.gpu_ns
+        } else {
+            greedy_ams = gr.forward_rows(batch)?
+            pass_ns = gr.last_stats.gpu_ns
+        }
+
+        let accepted: u32 = 0u32
+        let kept_rows: u32 = 0u32
+        let stopped = false
+        let next_cur = cur_tok
+        for i in 0u32..(n_g + 1u32) {
+            let y: u32 = 0u32
+            if sampling {
+                let row = std.mem.take(mut logit_rows[i.to_u64()])
+                if ignore_eos { ban(mut row, eog)? }
+                y = sampler.sample(mut row)?
+                sampler.accept(y)
+            } else {
+                y = greedy_ams[i.to_u64()]
+                if ignore_eos && ink_has_tok(eog, y) {
+                    y = gr.best_non_eog_row(i)?
+                }
+            }
+            kept_rows = i + 1u32
+
+            if !ignore_eos && ink_has_tok(eog, y) {
+                stopped = true
+                break
+            }
+            generated.push(y)
+            if stream_tok is .Some(tk) { ink_out(dec.push(tk.token_bytes(y)))? }
+            s += 1u32
+            ctrl.push(y)
+            next_cur = y
+
+            if s >= max_n {
+                if i < n_g && y == guesses[i.to_u64()] { accepted += 1u32 }
+                stopped = true
+                break
+            }
+            if i < n_g {
+                if y == guesses[i.to_u64()] {
+                    accepted += 1u32
+                } else {
+                    break
+                }
+            }
+        }
+
+        let tu0 = std.perf.now_ns()
+        gr.keep_rows(kept_rows)?
+        let tu1 = std.perf.now_ns()
+        let undo_ns = if kept_rows < n_g + 1u32 { tu1 - tu0 } else { 0u64 }
+        ctrl.record_guesses(n_g, accepted, kept_rows, pass_ns, undo_ns)
+        steps += kept_rows.to_u64()
+        cur_tok = next_cur
+        if stopped { break }
+    }
+    if stream_tok is .Some(_) { ink_out("${dec.finish()}\n")? }
+    (move generated, ctrl.stats, steps, hit_ctx)
+}
+
 /// Core generation loop shared by `ink-run` and `generate` on `inkling2_loop` models.
 pub fn ink_generate_core(
     model_path: str,
@@ -161,6 +359,29 @@ pub fn ink_generate_core(
     ignore_eos: bool,
     print_ids: bool,
     json_out: bool,
+) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    ink_generate_core_ex(
+        model_path, prompt_text, max_n, ctx_len, sp_in, use_file_defaults,
+        raw_mode, effort, system_text, have_system, ignore_eos, print_ids, json_out, false,
+    )?
+}
+
+/// Core generation loop with optional `--copy-ahead` speculative copying (default OFF).
+pub fn ink_generate_core_ex(
+    model_path: str,
+    prompt_text: str,
+    max_n: u32,
+    ctx_len: u32,
+    sp_in: SampleParams,
+    use_file_defaults: bool,
+    raw_mode: bool,
+    effort: InkEffort,
+    system_text: str,
+    have_system: bool,
+    ignore_eos: bool,
+    print_ids: bool,
+    json_out: bool,
+    copy_ahead: bool,
 ) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
     let t_load0 = std.perf.now_ns()
     let g = Gpu.open()?
@@ -201,59 +422,19 @@ pub fn ink_generate_core(
             }
 
             let sampling = !sp.is_plain_greedy()
-            let sampler = Sampler.new(sp)
-            if sampling { for t in ids { sampler.accept(t) } }
-
             let t_pre0 = std.perf.now_ns()
             let (_reused, _comp, first_am) = gr.prefill_prompt(ids, sampling, ignore_eos)?
             let t_pre1 = std.perf.now_ns()
 
-            let generated: Vec<u32> = []
-            let dec = Utf8Decoder.new()
-            let hit_ctx = false
             let t_dec0 = std.perf.now_ns()
-            let steps: u64 = 0u64
-
-            let next_tok: u32 = 0u32
-            if max_n > 0u32 {
-                if sampling {
-                    let row = gr.logits_row()?
-                    if ignore_eos { ban(mut row, eog)? }
-                    next_tok = sampler.sample(mut row)?
-                    sampler.accept(next_tok)
-                } else {
-                    next_tok = first_am
-                }
-            }
-
-            let s: u32 = 0u32
-            while s < max_n {
-                if !ignore_eos && eog.contains(next_tok) { break }
-                generated.push(next_tok)
-                if !json_out { ink_out(dec.push(tok.token_bytes(next_tok)))? }
-                s += 1u32
-                if s >= max_n { break }
-                if gr.pos >= gr.ctx_len {
-                    hit_ctx = true
-                    break
-                }
-                if sampling {
-                    let _ = gr.step_logits(next_tok)?
-                    let row = gr.logits_row()?
-                    if ignore_eos { ban(mut row, eog)? }
-                    next_tok = sampler.sample(mut row)?
-                    sampler.accept(next_tok)
-                } else {
-                    next_tok = gr.step_greedy(next_tok, ignore_eos)?
-                }
-                steps += 1u64
-            }
+            let stream_tok: Option<Tokenizer> = if json_out { .None } else { .Some(move tok) }
+            let (generated, cstats, steps, hit_ctx) = ink_decode_loop(
+                mut gr, ids, first_am, max_n, eog, ignore_eos, sp, copy_ahead, INK_COPY_DEFAULT_M, stream_tok,
+            )?
             let t_dec1 = std.perf.now_ns()
 
             if json_out {
                 ink_out("{\"prompt_ids\": ${ink_json_ids(ids)}, \"tokens\": ${ink_json_ids(generated)}, \"prefill_ms\": ${ink_ms(t_pre1 - t_pre0)}, \"decode_ms\": ${ink_ms(t_dec1 - t_dec0)}}\n")?
-            } else {
-                ink_out("${dec.finish()}\n")?
             }
             if print_ids {
                 std.sys.Stdio.eprintln("prompt_ids: ${ink_json_ids(ids)}")
@@ -267,6 +448,9 @@ pub fn ink_generate_core(
             let dec_ns = t_dec1 - t_dec0
             let gpu_alloc = g.info(2)
             std.sys.Stdio.eprintln("load ${ink_ms(load_ns)} ms | prompt ${ids.len()} tok (${ink_per_sec(ids.len(), pre_ns)} tok/s) | answer ${generated.len()} tok (${ink_per_sec(steps, dec_ns)} tok/s) | gpu ${ink_mib(w_bytes)} MiB weights + ${ink_mib(gr.mem.total_bytes)} MiB state (${ink_mib(gpu_alloc)} MiB live)")
+            if copy_ahead {
+                std.sys.Stdio.eprintln("copy-ahead: passes ${cstats.passes} | guesses ${cstats.guesses} | accepted ${cstats.accepted} | ${ink_ratio_2(cstats.tokens, cstats.passes)} tok/pass")
+            }
         }
         gr.release()
         run_res?
@@ -275,9 +459,9 @@ pub fn ink_generate_core(
     res?
 }
 
-/// Parses and runs `blood_cpp ink-run --model FILE --prompt TEXT [--n N] [--ctx N] [--temp T] [--effort off|low|medium|high] [--raw] [--ignore-eos] [--ids]`.
+/// Parses and runs `blood_cpp ink-run --model FILE --prompt TEXT [--n N] [--ctx N] [--temp T] [--effort off|low|medium|high] [--raw] [--ignore-eos] [--ids] [--copy-ahead]`.
 pub fn ink_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
-    let usage = "usage: blood_cpp ink-run --model FILE (--prompt TEXT | --file FILE) [--n N] [--ctx N] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--seed S] [--effort off|low|medium|high] [--raw] [--system TEXT] [--ignore-eos] [--ids]"
+    let usage = "usage: blood_cpp ink-run --model FILE (--prompt TEXT | --file FILE) [--n N] [--ctx N] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--seed S] [--effort off|low|medium|high] [--raw] [--system TEXT] [--ignore-eos] [--ids] [--copy-ahead]"
     let model: str = ""
     let prompt: str = ""
     let file: str = ""
@@ -290,6 +474,7 @@ pub fn ink_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fail
     let have_system = false
     let ignore_eos = false
     let print_ids = false
+    let copy_ahead = false
     let sp = SampleParams {
         temperature: 0.0f32,
         top_k: 50u32,
@@ -315,6 +500,8 @@ pub fn ink_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fail
             ignore_eos = true
         } else if f == "--ids" {
             print_ids = true
+        } else if f == "--copy-ahead" {
+            copy_ahead = true
         } else if i + 1u64 < args.len() {
             let v = args[i + 1u64].clone()
             if f == "--model" {
@@ -388,7 +575,7 @@ pub fn ink_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fail
         std.sys.Stdio.eprintln("seed ${sp.seed}")
     }
     let text = if have_prompt { prompt } else { ink_read_text(file)? }
-    ink_generate_core(model, text, n, ctx, sp, false, raw_mode, effort, system, have_system, ignore_eos, print_ids, false)?
+    ink_generate_core_ex(model, text, n, ctx, sp, false, raw_mode, effort, system, have_system, ignore_eos, print_ids, false, copy_ahead)?
 }
 
 priv fn ink_parse_token_list(s: str) -> Vec<u32> fails { GpuError } {
@@ -648,15 +835,18 @@ pub fn ink_logits_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } f
     res?
 }
 
-/// Parses and runs `blood_cpp ink-bench --model FILE [--prompt-tokens 512] [--n 64] [--ctx N] [--profile] [--single-cb]`.
+/// Parses and runs `blood_cpp ink-bench --model FILE [--prompt-tokens 512] [--n 64] [--ctx N] [--profile] [--rows 1..8] [--single-cb] [--no-small-rows] [--copy-ahead]`.
 pub fn ink_bench_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
-    let usage = "usage: blood_cpp ink-bench --model FILE [--prompt-tokens 512] [--n 64] [--ctx N] [--profile] [--single-cb]"
+    let usage = "usage: blood_cpp ink-bench --model FILE [--prompt-tokens 512] [--n 64] [--ctx N] [--profile] [--rows 1..8] [--single-cb] [--no-small-rows] [--copy-ahead]"
     let model: str = ""
     let prompt_tokens: u32 = 512u32
     let n: u32 = 64u32
     let ctx_arg: u32 = 0u32
     let do_profile = false
+    let profile_rows: u32 = 1u32
     let single_cb = false
+    let small_rows = true
+    let copy_ahead = false
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -665,6 +855,10 @@ pub fn ink_bench_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
             do_profile = true
         } else if f == "--single-cb" {
             single_cb = true
+        } else if f == "--no-small-rows" {
+            small_rows = false
+        } else if f == "--copy-ahead" {
+            copy_ahead = true
         } else if i + 1u64 < args.len() {
             let v = args[i + 1u64].clone()
             if f == "--model" {
@@ -675,6 +869,8 @@ pub fn ink_bench_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
                 n = ink_flag_u32(f, v)?
             } else if f == "--ctx" {
                 ctx_arg = ink_flag_u32(f, v)?
+            } else if f == "--rows" {
+                profile_rows = ink_flag_u32(f, v)?
             } else {
                 fail GpuError { message: usage }
             }
@@ -685,12 +881,15 @@ pub fn ink_bench_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
         i += 1u64
     }
     if model == "" || prompt_tokens == 0u32 { fail GpuError { message: usage } }
+    if profile_rows == 0u32 || profile_rows > 8u32 {
+        fail GpuError { message: "--rows must be in 1..8, got $profile_rows" }
+    }
 
     let t_load0 = std.perf.now_ns()
     let g = Gpu.open()?
     let m = InkModel.open(g, model)?
     let res = try {
-        let need_ctx = prompt_tokens + n + 16u32
+        let need_ctx = prompt_tokens + n + profile_rows + 16u32
         let want_ctx = if ctx_arg > 0u32 {
             ctx_arg
         } else if need_ctx > INK_DEFAULT_CTX {
@@ -702,6 +901,7 @@ pub fn ink_bench_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
             want_ctx = m.config.context_length
         }
         let gr = InkGraph.open(g, m, want_ctx)?
+        gr.small_rows = small_rows
         let run_res = try {
             let t_load1 = std.perf.now_ns()
             let w_bytes = ink_total_weight_bytes(m)
@@ -734,14 +934,76 @@ pub fn ink_bench_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
             let dec_emb_ns: u64 = 0u64
             let dec_step_tot_ns: u64 = 0u64
             let actual_n: u32 = 0u32
+            let copy_stats = InkCopyStats.zero()
             let td0 = std.perf.now_ns()
-            for _ in 0u32..n {
-                if gr.pos >= gr.ctx_len { break }
-                cur = if single_cb { gr.step_greedy_single_cb(cur, true)? } else { gr.step_greedy(cur, true)? }
-                dec_gpu_ns += gr.last_stats.gpu_ns
-                dec_emb_ns += gr.last_stats.embed_ns
-                dec_step_tot_ns += gr.last_stats.total_ns
-                actual_n += 1u32
+            if !copy_ahead {
+                for _ in 0u32..n {
+                    if gr.pos >= gr.ctx_len { break }
+                    cur = if single_cb { gr.step_greedy_single_cb(cur, true)? } else { gr.step_greedy(cur, true)? }
+                    dec_gpu_ns += gr.last_stats.gpu_ns
+                    dec_emb_ns += gr.last_stats.embed_ns
+                    dec_step_tot_ns += gr.last_stats.total_ns
+                    actual_n += 1u32
+                }
+            } else {
+                let ctrl = InkCopyCtrl.new(INK_COPY_DEFAULT_M)
+                ctrl.push_slice(prompt)
+                ctrl.push(cur)
+                while actual_n < n {
+                    if gr.pos >= gr.ctx_len { break }
+                    let ctx_room = gr.ctx_len - gr.pos
+                    let rem = n - actual_n
+                    let guesses = ctrl.propose(ctx_room, rem)
+                    if guesses.is_empty() {
+                        cur = if single_cb { gr.step_greedy_single_cb(cur, true)? } else { gr.step_greedy(cur, true)? }
+                        dec_gpu_ns += gr.last_stats.gpu_ns
+                        dec_emb_ns += gr.last_stats.embed_ns
+                        dec_step_tot_ns += gr.last_stats.total_ns
+                        ctrl.record_plain(gr.last_stats.gpu_ns)
+                        ctrl.push(cur)
+                        actual_n += 1u32
+                    } else {
+                        let n_g = guesses.len().to_u32()
+                        let batch: Vec<u32> = Vec.with_capacity<u32>((n_g + 1u32).to_u64())
+                        batch.push(cur)
+                        for g_tok in guesses { batch.push(g_tok) }
+                        let ams = gr.forward_rows(batch)?
+                        let pass_ns = gr.last_stats.gpu_ns
+                        dec_gpu_ns += pass_ns
+                        dec_emb_ns += gr.last_stats.embed_ns
+                        dec_step_tot_ns += gr.last_stats.total_ns
+
+                        let accepted: u32 = 0u32
+                        let kept_rows: u32 = 0u32
+                        let next_cur = cur
+                        for idx in 0u32..(n_g + 1u32) {
+                            let y = ams[idx.to_u64()]
+                            if gr.is_eog(y) { y = gr.best_non_eog_row(idx)? }
+                            kept_rows = idx + 1u32
+                            ctrl.push(y)
+                            next_cur = y
+                            actual_n += 1u32
+                            if actual_n >= n {
+                                if idx < n_g && y == guesses[idx.to_u64()] { accepted += 1u32 }
+                                break
+                            }
+                            if idx < n_g {
+                                if y == guesses[idx.to_u64()] {
+                                    accepted += 1u32
+                                } else {
+                                    break
+                                }
+                            }
+                        }
+                        let tu0 = std.perf.now_ns()
+                        gr.keep_rows(kept_rows)?
+                        let tu1 = std.perf.now_ns()
+                        let undo_ns = if kept_rows < n_g + 1u32 { tu1 - tu0 } else { 0u64 }
+                        ctrl.record_guesses(n_g, accepted, kept_rows, pass_ns, undo_ns)
+                        cur = next_cur
+                    }
+                }
+                copy_stats = ctrl.stats
             }
             let td1 = std.perf.now_ns()
             let dec_wall_ns = td1 - td0
@@ -754,13 +1016,263 @@ pub fn ink_bench_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
                 let an = actual_n.to_u64()
                 ink_out("  decode: ${actual_n} tok in ${ink_ms(dec_wall_ns)} ms (${ink_per_sec(an, dec_wall_ns)} tok/s; per tok: wall ${ink_ms(dec_wall_ns / an)} ms, gpu ${ink_ms(dec_gpu_ns / an)} ms, emb ${ink_ms(dec_emb_ns / an)} ms, cpu+idle ${ink_ms(dec_cpu_idle_ns / an)} ms)\n")?
             }
+            if copy_ahead {
+                ink_out("  copy-ahead: passes ${copy_stats.passes} | guesses ${copy_stats.guesses} | accepted ${copy_stats.accepted} | ${ink_ratio_2(copy_stats.tokens, copy_stats.passes)} tok/pass\n")?
+            }
 
-            if do_profile && gr.pos < gr.ctx_len {
-                let (_am, pb) = gr.profile_step(cur)?
+            if do_profile && gr.pos + profile_rows <= gr.ctx_len {
+                let ptoks: Vec<u32> = Vec.with_capacity<u32>(profile_rows.to_u64())
+                ptoks.push(cur)
+                let cand: u32 = (cur + 97u32) % nv
+                let tries: u32 = 0u32
+                while ptoks.len() < profile_rows.to_u64() {
+                    if cand != eos && !ptoks.contains(cand) {
+                        ptoks.push(cand)
+                    } else if tries >= nv {
+                        ptoks.push(cand)
+                    }
+                    cand = if tries < nv { (cand + 131u32) % nv } else { (cand + 1u32) % nv }
+                    tries += 1u32
+                }
+                let pos0 = gr.pos
+                let (_am, pb) = gr.profile_rows(ptoks)?
                 let sum_gpu = pb.emb_norm_ns + pb.mix_ctrl_ns + pb.attn_mm_ns + pb.conv_kv_ns
                     + pb.attn_kern_ns + pb.attn_out_ns + pb.conv_post_ns + pb.moe_ns + pb.head_ns
-                ink_out("  profile (1 decode tok @ pos ${gr.pos - 1u32}): gpu_sum ${ink_ms(sum_gpu)} ms\n")?
+                if profile_rows == 1u32 {
+                    ink_out("  profile (1 decode tok @ pos ${pos0}): gpu_sum ${ink_ms(sum_gpu)} ms\n")?
+                } else {
+                    ink_out("  profile (${profile_rows} decode toks @ pos ${pos0}..${gr.pos - 1u32}): gpu_sum ${ink_ms(sum_gpu)} ms\n")?
+                }
                 ink_out("    emb_norm=${ink_ms(pb.emb_norm_ns)}ms mix_ctrl=${ink_ms(pb.mix_ctrl_ns)}ms attn_mm=${ink_ms(pb.attn_mm_ns)}ms conv_kv=${ink_ms(pb.conv_kv_ns)}ms attn_kern=${ink_ms(pb.attn_kern_ns)}ms attn_out=${ink_ms(pb.attn_out_ns)}ms conv_post=${ink_ms(pb.conv_post_ns)}ms moe=${ink_ms(pb.moe_ns)}ms head=${ink_ms(pb.head_ns)}ms embed=${ink_ms(pb.embed_ns)}ms cpu=${ink_ms(pb.cpu_ns)}ms\n")?
+            }
+        }
+        gr.release()
+        run_res?
+    }
+    m.release()
+    res?
+}
+
+priv fn ink_write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { GpuError } {
+    try { std.sys.Fs.write_atomic(path, data)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write $path" }
+    }
+}
+
+priv fn ink_unique_sorted_u32(ids: [u32]) -> Vec<u32> {
+    let tmp: Vec<u32> = Vec.with_capacity<u32>(ids.len())
+    for id in ids { tmp.push(id) }
+    tmp.sort()
+    let out: Vec<u32> = []
+    for id in tmp {
+        if out.is_empty() || out[out.len() - 1u64] != id { out.push(id) }
+    }
+    out
+}
+
+/// Parses and runs `blood_cpp ink-taps --model M --prompt-file F [--raw] --n N --out DIR [--dump-head DIR] [--taps 5,23,41,48] [--ctx N] [--effort ...] [--system ...] [--ignore-eos] [--no-small-rows]`.
+pub fn ink_taps_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let usage = "usage: blood_cpp ink-taps --model FILE [--prompt-file FILE | --prompt TEXT] [--raw] [--n N] [--ctx N] [--effort off|low|medium|high] [--system TEXT] [--ignore-eos] [--taps 5,23,41,48] [--time-rows] [--no-small-rows] [--out DIR] [--dump-head DIR]"
+    let model: str = ""
+    let prompt_file: str = ""
+    let prompt_text: str = ""
+    let have_prompt = false
+    let raw_mode = false
+    let effort = InkEffort.High
+    let system: str = ""
+    let have_system = false
+    let ignore_eos = false
+    let n: u32 = 256u32
+    let ctx_arg: u32 = 0u32
+    let out_dir: str = ""
+    let head_dir: str = ""
+    let time_rows = false
+    let small_rows = true
+    let taps_str: str = ""
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let f = args[i].clone()
+        if f == "--raw" {
+            raw_mode = true
+        } else if f == "--time-rows" {
+            time_rows = true
+        } else if f == "--no-small-rows" {
+            small_rows = false
+        } else if f == "--ignore-eos" {
+            ignore_eos = true
+        } else if i + 1u64 < args.len() {
+            let v = args[i + 1u64].clone()
+            if f == "--model" {
+                model = v
+            } else if f == "--prompt-file" || f == "--file" {
+                prompt_file = v
+            } else if f == "--prompt" {
+                prompt_text = v
+                have_prompt = true
+            } else if f == "--n" || f == "-n" {
+                n = ink_flag_u32(f, v)?
+            } else if f == "--ctx" {
+                ctx_arg = ink_flag_u32(f, v)?
+            } else if f == "--effort" {
+                effort = ink_parse_effort_flag(v)?
+            } else if f == "--system" {
+                system = v
+                have_system = true
+            } else if f == "--out" {
+                out_dir = v
+            } else if f == "--dump-head" {
+                head_dir = v
+            } else if f == "--taps" {
+                taps_str = v
+            } else {
+                fail GpuError { message: usage }
+            }
+            i += 1u64
+        } else {
+            fail GpuError { message: usage }
+        }
+        i += 1u64
+    }
+    if model == "" || (out_dir == "" && head_dir == "") { fail GpuError { message: usage } }
+    if out_dir != "" && ((prompt_file == "") == !have_prompt) { fail GpuError { message: usage } }
+    let tap_visits: Vec<u32> = if taps_str != "" {
+        ink_parse_token_list(taps_str)?
+    } else {
+        [5u32, 23u32, 41u32, 48u32]
+    }
+
+    let g = Gpu.open()?
+    let m = InkModel.open(g, model)?
+    let res = try {
+        let ids: Vec<u32> = []
+        let eog: Vec<u32> = []
+        let has_prompt = prompt_file != "" || have_prompt
+        if has_prompt {
+            let tok = Tokenizer.from_head(m.head)?
+            tok.check_model(m.config.n_vocab_unpadded)?
+            eog = ink_eog_tokens(m.head, tok)
+            let text = if have_prompt { prompt_text } else { ink_read_text(prompt_file)? }
+            if raw_mode {
+                ids = tok.encode(text, tok.add_bos)
+            } else {
+                let msgs: Vec<ChatMsg> = []
+                if have_system { msgs.push(ChatMsg { role: ChatRole.System, text: system.clone() }) }
+                msgs.push(ChatMsg { role: ChatRole.User, text: text })
+                let opts = InkChatOptions { effort: effort, effort_value: .None, add_generation_prompt: false }
+                ids = chat_encode_inkling2(tok, msgs, [], opts)?
+            }
+            if ids.is_empty() { fail GpuError { message: "the prompt has no tokens" } }
+        }
+
+        let want_ctx: u32 = if ctx_arg > 0u32 {
+            ctx_arg
+        } else if has_prompt {
+            let need = ids.len().to_u32() + n + 16u32
+            let d = if need > INK_DEFAULT_CTX { need } else { INK_DEFAULT_CTX }
+            if m.config.context_length > 0u32 && d > m.config.context_length { m.config.context_length } else { d }
+        } else {
+            if m.config.context_length > 0u32 && 64u32 > m.config.context_length { m.config.context_length } else { 64u32 }
+        }
+
+        let gr = InkGraph.open(g, m, want_ctx)?
+        gr.small_rows = small_rows
+        let run_res = try {
+            if has_prompt { gr.set_eog(eog)? }
+            let unique_ids: Vec<u32> = []
+            let embed_bytes: Vec<u8> = []
+
+            if out_dir != "" {
+                try { std.sys.Fs.make_dir_all(out_dir)? } catch {
+                    std.sys.IoError { .. } => fail GpuError { message: "cannot create output dir $out_dir" }
+                }
+                if ids.len() > gr.ctx_len.to_u64() {
+                    fail GpuError { message: "prompt has ${ids.len()} tokens, exceeding context limit ${gr.ctx_len}" }
+                }
+                let taps_path = "$out_dir/taps.f16"
+                let fd = try { std.sys.Fs.open(taps_path, .Truncate)? } catch {
+                    std.sys.IoError { .. } => fail GpuError { message: "cannot create $taps_path" }
+                }
+                let all_tokens: Vec<u32> = ids.clone()
+                let answer_len: u64 = 0u64
+                let hit_ctx = false
+                let t_res = try {
+                    let cs = gr.max_chunk.to_u64()
+                    let off: u64 = 0u64
+                    let next_tok: u32 = 0u32
+                    while off < ids.len() {
+                        let end = if off + cs < ids.len() { off + cs } else { ids.len() }
+                        let is_last = end == ids.len()
+                        let (tb, am) = gr.forward_taps_chunk(ids[off..end], tap_visits, is_last && n > 0u32, ignore_eos)?
+                        try { std.sys.Fs.write_all(fd, tb)? } catch {
+                            std.sys.IoError { .. } => fail GpuError { message: "write failed for $taps_path" }
+                        }
+                        if is_last { next_tok = am }
+                        off = end
+                    }
+                    let s: u32 = 0u32
+                    while s < n {
+                        if !ignore_eos && eog.contains(next_tok) { break }
+                        if gr.pos >= gr.ctx_len { hit_ctx = true; break }
+                        all_tokens.push(next_tok)
+                        answer_len += 1u64
+                        s += 1u32
+                        let need_next = s < n
+                        let (tb, nt) = gr.forward_taps_chunk([next_tok], tap_visits, need_next, ignore_eos)?
+                        try { std.sys.Fs.write_all(fd, tb)? } catch {
+                            std.sys.IoError { .. } => fail GpuError { message: "write failed for $taps_path" }
+                        }
+                        next_tok = nt
+                    }
+                }
+                std.sys.Fs.close_quiet(move fd)
+                t_res?
+
+                ink_write_u32_file("$out_dir/tokens.u32", all_tokens)?
+                unique_ids = ink_unique_sorted_u32(all_tokens)
+                embed_bytes = gr.embed_normed_f16(unique_ids)?
+                ink_write_u32_file("$out_dir/embed_ids.u32", unique_ids)?
+                ink_write_bytes("$out_dir/embed_rows.f16", embed_bytes)?
+
+                let c = gr.config
+                let count = all_tokens.len()
+                let meta = "{\"count\": $count, \"prompt_len\": ${ids.len()}, \"answer_len\": $answer_len, \"n_taps\": ${tap_visits.len()}, \"target_layer_ids\": ${ink_json_ids(tap_visits)}, \"hidden_size\": ${c.n_embd}, \"vocab_size\": ${c.n_vocab_unpadded}, \"final_logit_softcapping\": ${c.final_logit_softcapping}, \"rms_norm_eps\": ${c.norm_eps}, \"order\": \"pos_tap_hidden\", \"dims\": [$count, ${tap_visits.len()}, ${c.n_embd}], \"dtype\": \"f16\", \"endian\": \"little\", \"embed_count\": ${unique_ids.len()}}\n"
+                ink_write_bytes("$out_dir/meta.json", std.bytes.of_str(meta))?
+                if time_rows && answer_len >= 16u64 {
+                    // Median time of one pass over 1..8 real answer tokens (the head runs for the last row only).
+                    for rows in 1u32..9u32 {
+                        gr.reset()?
+                        let _ = gr.forward_chunked(ids, gr.max_chunk, true, false)?
+                        let walls: Vec<u64> = []
+                        let at = ids.len()
+                        while at + rows.to_u64() <= all_tokens.len() && walls.len() < 60u64 {
+                            let st = gr.forward_chunked(all_tokens[at..at + rows.to_u64()], rows, true, false)?
+                            walls.push(st.total_ns)
+                            at += rows.to_u64()
+                        }
+                        walls.sort()
+                        std.sys.Stdio.eprintln("time-rows: $rows rows, ${walls.len()} passes, median ${ink_ms(walls[walls.len() / 2u64])} ms, p90 ${ink_ms(walls[walls.len() * 9u64 / 10u64])} ms")
+                    }
+                }
+                if hit_ctx {
+                    std.sys.Stdio.eprintln("stopped: reached context limit (${gr.ctx_len} tokens)")
+                }
+                std.sys.Stdio.eprintln("ink-taps: wrote $count positions (${ids.len()} prompt + $answer_len answer), ${unique_ids.len()} unique embeds to $out_dir")
+            }
+
+            if head_dir != "" {
+                try { std.sys.Fs.make_dir_all(head_dir)? } catch {
+                    std.sys.IoError { .. } => fail GpuError { message: "cannot create head dir $head_dir" }
+                }
+                if head_dir != out_dir && !unique_ids.is_empty() {
+                    ink_write_u32_file("$head_dir/embed_ids.u32", unique_ids)?
+                    ink_write_bytes("$head_dir/embed_rows.f16", embed_bytes)?
+                }
+                gr.dump_lm_head_f16("$head_dir/lm_head.f16")?
+                let c = gr.config
+                let hmeta = "{\"vocab_size\": ${c.n_vocab_unpadded}, \"hidden_size\": ${c.n_embd}, \"dtype\": \"f16\", \"endian\": \"little\", \"final_logit_softcapping\": ${c.final_logit_softcapping}, \"rms_norm_eps\": ${c.norm_eps}, \"embed_count\": ${unique_ids.len()}, \"head_dims\": [${c.n_vocab_unpadded}, ${c.n_embd}], \"embed_dims\": [${unique_ids.len()}, ${c.n_embd}]}\n"
+                ink_write_bytes("$head_dir/head_meta.json", std.bytes.of_str(hmeta))?
+                std.sys.Stdio.eprintln("ink-taps: dumped lm_head [${c.n_vocab_unpadded}, ${c.n_embd}] f16 to $head_dir")
             }
         }
         gr.release()

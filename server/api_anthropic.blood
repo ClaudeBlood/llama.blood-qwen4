@@ -38,8 +38,11 @@ pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask
     let max = opt_count(v, "max_tokens")?
     if max == 0 && !count { fail bad("max_tokens is missing") }
     let ink_opts = if h.style == bcpp.ChatStyle.Inkling2 { parse_ink_effort(h, v)? } else { bcpp.InkChatOptions {} }
+    let q4_opts = if h.style == bcpp.ChatStyle.Qwen4 { parse_q4_opts(h, v)? } else { bcpp.Q4ChatOptions {} }
+    let texts: Vec<str> = []
+    if h.style == bcpp.ChatStyle.Qwen4 { for t in tools { string_params(t, mut texts) } }
     Ask {
-        prompt: build_prompt_with_opts(h, msgs, tools, h.no_think, ink_opts)?,
+        prompt: build_prompt_for(h, msgs, tools, h.no_think, ink_opts, q4_opts)?,
         max_tokens: max,
         sp: sampling_for(h, v, clock)?,
         stops: stop_list(v, "stop_sequences")?,
@@ -47,6 +50,8 @@ pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask
         usage: false,
         tools: tool_style(h.style, tools.len()),
         names: names,
+        thinks: h.style == bcpp.ChatStyle.Qwen4 && q4_thinks(q4_opts),
+        texts: texts,
     }
 }
 

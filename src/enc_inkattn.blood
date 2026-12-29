@@ -275,6 +275,7 @@ pub struct InkAttnWeights {
 /// Compiled pipelines for Inkling 2 attention.
 @derive(Copy)
 pub struct InkAttnPipes {
+    pub small_rows: bool
     priv prep_kv: Pipe
     priv prep_qr: Pipe
     priv bias_tab: Pipe
@@ -283,6 +284,11 @@ pub struct InkAttnPipes {
     priv dec_win_tab: Pipe
     priv dec_full_tab: Pipe
     priv merge: Pipe
+    priv sb_win: Pipe
+    priv sb_full: Pipe
+    priv sb_mma_win: Pipe
+    priv sb_mma_full: Pipe
+    priv merge_sb: Pipe
     priv prefill_win: Pipe
     priv prefill_full: Pipe
 }
@@ -291,6 +297,7 @@ pub fn InkAttnPipes.open(g: Gpu, c: InkAttnConfig) -> InkAttnPipes needs { GpuSy
     c.validate()?
     let consts = [1u32, c.heads, c.kv_heads, c.head_dim, 128u32]
     InkAttnPipes {
+        small_rows: true,
         prep_kv: g.pipeline("ink_prep_kv", consts)?,
         prep_qr: g.pipeline("ink_prep_qr", consts)?,
         bias_tab: g.pipeline("ink_rel_bias_tab", consts)?,
@@ -299,6 +306,11 @@ pub fn InkAttnPipes.open(g: Gpu, c: InkAttnConfig) -> InkAttnPipes needs { GpuSy
         dec_win_tab: g.pipeline("ink_attn_dec_win_tab", consts)?,
         dec_full_tab: g.pipeline("ink_attn_dec_full_tab", consts)?,
         merge: g.pipeline("ink_attn_merge", consts)?,
+        sb_win: g.pipeline("ink_attn_sb_win", consts)?,
+        sb_full: g.pipeline("ink_attn_sb_full", consts)?,
+        sb_mma_win: g.pipeline("ink_attn_sb_mma_win", consts)?,
+        sb_mma_full: g.pipeline("ink_attn_sb_mma_full", consts)?,
+        merge_sb: g.pipeline("ink_attn_merge_sb", consts)?,
         prefill_win: g.pipeline("ink_attn_prefill_win", consts)?,
         prefill_full: g.pipeline("ink_attn_prefill_full", consts)?,
     }
@@ -542,6 +554,85 @@ pub fn InkAttnPipes.enc_forward(
 ) needs { GpuSys } fails { GpuError } {
     if rows == 1 {
         p.enc_decode_step_mode(e, c, mut cache, sc, inp, w, out, false)?
+        return
+    }
+    if p.small_rows && rows >= 2u32 && rows <= 8u32 {
+        ink_check_step_bounds(c, cache, rows)?
+        let pos0 = cache.len
+        let full_u: u32 = if cache.full { 1u32 } else { 0u32 }
+
+        // 1. Store K (clipped) and V (RMS-normed) into f16 cache (Q/R clip+tau is fused into ink_attn_sb!)
+        e.pipe(p.prep_kv)?
+        e.buf(0, inp.k.buf, inp.k.off)?
+        e.buf(1, inp.v.buf, inp.v.off)?
+        e.buf(2, cache.k_cache, 0)?
+        e.buf(3, cache.v_cache, 0)?
+        e.params(4, [rows, c.kv_heads, cache.cap, pos0, full_u, c.qk_clip.to_bits(), c.eps.to_bits()])?
+        e.dispatch([(c.kv_heads + 3u32) / 4u32, rows, 1u32], [128u32, 1u32, 1u32])?
+        e.barrier()?
+
+        // 2. rows = 2..3: GQA-shared split-KV streaming; rows = 4..8: fused-QR MMA-8 (no prep_qr, no merge)
+        let scale = (1.0 / std.f64.sqrt(c.head_dim.to_f64())).to_f32()
+        if rows <= 3u32 {
+            let last_pos = pos0 + rows - 1u32
+            let j_min = if !cache.full && pos0 + 1u32 > c.window { pos0 + 1u32 - c.window } else { 0u32 }
+            let total_cells = last_pos + 1u32 - j_min
+            let max_parts = INK_MAX_PARTS / rows
+            let want_parts = ink_pick_parts(total_cells)
+            let n_parts = if want_parts > max_parts { max_parts } else { want_parts }
+            let r_ratio = c.heads / c.kv_heads
+            let n_pairs = (rows + 1u32) / 2u32
+            let cap_h = 16u32 / n_pairs
+            let max_h = if r_ratio < cap_h { r_ratio } else { cap_h }
+            let n_hgroups = (r_ratio + max_h - 1u32) / max_h
+
+            e.pipe(if cache.full { p.sb_full } else { p.sb_win })?
+            e.buf(0, inp.q.buf, inp.q.off)?
+            e.buf(1, w.q_clip.buf, w.q_clip.off)?
+            e.buf(2, inp.r.buf, inp.r.off)?
+            e.buf(3, w.rel_clip.buf, w.rel_clip.off)?
+            e.buf(4, w.rel_bias.buf, w.rel_bias.off)?
+            e.buf(5, cache.k_cache, 0)?
+            e.buf(6, cache.v_cache, 0)?
+            e.buf(7, sc.part_o, 0)?
+            e.buf(8, sc.part_ms, 0)?
+            e.params(9, [
+                rows, c.heads, c.kv_heads, cache.cap, pos0, c.window, c.rel_extent,
+                n_parts, c.log_scale_floor,
+                scale.to_bits(), c.qk_clip.to_bits(), c.rel_clip.to_bits(), c.log_scale_alpha.to_bits()
+            ])?
+            e.dispatch([c.kv_heads * n_hgroups, 1u32, n_parts], [max_h * n_pairs * 32u32, 1u32, 1u32])?
+            e.barrier()?
+
+            e.pipe(p.merge_sb)?
+            e.buf(0, sc.part_o, 0)?
+            e.buf(1, sc.part_ms, 0)?
+            e.buf(2, inp.sink.buf, inp.sink.off)?
+            e.buf(3, inp.gate.buf, inp.gate.off)?
+            e.buf(4, out.buf, out.off)?
+            e.params(5, [rows, c.heads, n_parts])?
+            e.dispatch([(c.heads + 3u32) / 4u32, rows, 1u32], [128u32, 1u32, 1u32])?
+        } else {
+            e.pipe(if cache.full { p.sb_mma_full } else { p.sb_mma_win })?
+            e.buf(0, inp.q.buf, inp.q.off)?
+            e.buf(1, w.q_clip.buf, w.q_clip.off)?
+            e.buf(2, inp.r.buf, inp.r.off)?
+            e.buf(3, w.rel_clip.buf, w.rel_clip.off)?
+            e.buf(4, w.rel_bias.buf, w.rel_bias.off)?
+            e.buf(5, cache.k_cache, 0)?
+            e.buf(6, cache.v_cache, 0)?
+            e.buf(7, inp.sink.buf, inp.sink.off)?
+            e.buf(8, inp.gate.buf, inp.gate.off)?
+            e.buf(9, out.buf, out.off)?
+            e.params(10, [
+                rows, c.heads, c.kv_heads, cache.cap, pos0, c.window, c.rel_extent,
+                1u32, c.log_scale_floor,
+                scale.to_bits(), c.qk_clip.to_bits(), c.rel_clip.to_bits(), c.log_scale_alpha.to_bits()
+            ])?
+            e.dispatch([c.heads, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        }
+
+        ink_advance_cache(mut cache, rows)
         return
     }
     p.enc_prepare(e, c, cache, sc, inp, w, rows)?

@@ -1,6 +1,6 @@
 # llama.blood-qwen4
 
-**Qwen4 35B on a 16 GB Mac, in [Blood](https://github.com/anomalyco/blood) and Metal.**
+**Qwen4 35B and Inkling 2 Mini on a 16 GB Mac, in [Blood](https://github.com/anomalyco/blood) and Metal.**
 
 A fork of [llama.blood](https://github.com/Heman10x-NGU/llama.blood) by Hemant (MIT) that adds [Inkling 2 Mini](#inkling-2-mini) and the Qwen4 architecture (`qwen4exp`): linear attention, sparse attention, hyper-connections, 256 experts, the n-gram embedding table read from the SSD, 1- and 2-bit weights, and drafting with the model's own MTP block. Everything about the original engine is in [its README](README-llama.blood.md).
 
@@ -56,6 +56,13 @@ To chat, with follow-up questions:
 python3 tools/chat.py models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
 ```
 
+The HTTP server runs both models (OpenAI and Anthropic style, on this Mac only, one request at a time for these two):
+
+```sh
+blood build llama_blood_server.main --release -o llama-blood-server
+./llama-blood-server models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf --ctx 16384 --agents 1     # http://127.0.0.1:8080/v1
+```
+
 `--draft 0` turns drafting off, `--raw` skips the chat format, `--effort off|low|high|xhigh` sets how long it thinks, `--temp` turns on sampling (and drafting off).
 
 ## Inkling 2 Mini
@@ -75,7 +82,7 @@ Tokens per second while writing. Mac mini with a plain M4 and 16 GB, `Q2_K_XL` f
 | German | **33.0** | 20.0 |
 | List | **32.1** | 19.9 |
 
-- No guessing ahead on either side. Drafters exist for this model and make other engines faster; this engine does not use one yet.
+- No guessing ahead on either side. This engine can guess ahead by copying, see below.
 - Reading a prompt of 1,100 tokens: about 205 tok/s here, 137 for llama.cpp.
 - Four of the eight answers are the same over all 128 tokens. The other four split where two words were nearly tied; llama.cpp also changes its answer at such places when it reads the prompt in smaller pieces.
 - On texts of about 1,000 tokens the inner numbers move away from a float64 reference by 11 to 23 %. Adding tiny noise to the reference moves it just as far, so this is rounding in the model's loops, not a wrong formula. The top six next words were the same, in the same order.
@@ -87,6 +94,19 @@ curl -L -o models/inkling2-mini.gguf https://huggingface.co/ISTA-DASLab/Inkling-
 blood build llama_blood_server.main --release -o llama-blood-server
 ./llama-blood-server models/inkling2-mini.gguf --ctx 16384 --agents 1     # http://127.0.0.1:8080/v1
 ```
+
+**`--copy-ahead`** (off by default, also in `ink-run`) guesses words by copying what followed the same six tokens earlier in the prompt or the answer, and checks up to 7 of them in one pass. It helps when an answer repeats text, and does little for new text or while the model thinks. Same Mac mini, one run each, tok/s without and with it:
+
+| Task | off | on |
+|---|---:|---:|
+| Repeat a file | 31.2 | **44.9** |
+| Rewrite a JSON list (server) | 32.1 | **36.8** |
+| Edit a Python file, greedy | 31.0 | **36.0** |
+| The same edit, sampled | 30.9 | 30.8 |
+| Write new code | 32.4 | 33.5 |
+| Essay (server) | 32.0 | 32.3 |
+
+A pass over several tokens rounds a little differently from single ones, so where two words are nearly tied the text can differ from a run without it.
 
 The server handles tool calls, streaming, `reasoning_effort`, and remembers the conversation, so a follow-up only reads the new part. It serves one request at a time, others wait in line. It listens on this Mac only.
 
@@ -107,7 +127,7 @@ Inkling's tests: `blood test bcpp -k ink`. They need the first 32 MB of the mode
 
 ## What it does not do
 
-- The HTTP server serves Inkling, but not Qwen4 yet. The shared-prompt agents of llama.blood work with neither.
+- The shared-prompt agents and the KV files on disk of llama.blood work with neither model: the server takes one request at a time for both.
 - Only Metal. The CUDA side is unchanged from llama.blood and does not know Qwen4.
 - Only `UD-IQ1_S` files have been run from start to end. Weight formats that it does not contain may be missing.
 - No drafting while sampling. The context is 8,192 tokens by default, and longer ones have not been measured.
@@ -115,7 +135,7 @@ Inkling's tests: `blood test bcpp -k ink`. They need the first 32 MB of the mode
 
 ## Checks
 
-72 tests: every kernel against answer sheets computed separately in float64 (`tests/qwen4/`), and the real model with and without drafting. For llama.cpp's step-by-step mode (`-ub 1`) the log-probabilities agree to about 0.001 on five prompts, and so do the answers. When llama.cpp reads a whole prompt at once its numbers move by 0.01 to 0.14, and two of the five answers then differ from ours.
+74 Qwen4 tests: every kernel against answer sheets computed separately in float64 (`tests/qwen4/`), and the real model with and without drafting. For llama.cpp's step-by-step mode (`-ub 1`) the log-probabilities agree to about 0.001 on five prompts, and so do the answers. When llama.cpp reads a whole prompt at once its numbers move by 0.01 to 0.14, and two of the five answers then differ from ours.
 
 ```sh
 head -c 32000000 models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf > tests/qwen4/ref/header.bin

@@ -1,0 +1,123 @@
+/// Qwen4 on the server, without a model: tool calls, thinking settings, and prompts with the real vocabulary.
+namespace llama_blood_server
+
+priv fn q4s_host(no_think: bool) -> Host needs { std.sys.Fs } fails { bcpp.GpuError } {
+    let head = bcpp.read_head_file("tests/qwen4/ref/header.bin")?
+    let tok = bcpp.Tokenizer.from_head(head)?
+    let widest: u64 = 1
+    for t in tok.vocab { widest = std.num.max(widest, t.len()) }
+    Host { tok: move tok, style: bcpp.ChatStyle.Qwen4, model: "q", no_think: no_think, ctx: 8192, widest: widest }
+}
+
+priv fn q4s_xml(parts: [str], texts: [str], names: [str]) -> Vec<Ev> {
+    let f = Filter.new([], ToolStyle.Xml, names.to_vec())
+    for t in texts { f.texts.push(t.clone()) }
+    let out: Vec<Ev> = []
+    for p in parts { let evs = f.push(p); for e in move evs { out.push(move e) } }
+    let rest = f.finish()
+    for e in move rest { out.push(move e) }
+    out
+}
+
+priv fn q4s_text(evs: [Ev]) -> str {
+    let s: str = ""
+    for e in evs { if e is .Text(t) { s.push(t) } }
+    s
+}
+
+priv fn q4s_calls(evs: [Ev]) -> Vec<str> {
+    let v: Vec<str> = []
+    for e in evs { if e is .Call { name, args } { v.push("$name $args") } }
+    v
+}
+
+test "q4 server: xml tool calls, value types, several calls, and every way to cut the text" {
+    let full = "Let me look.\n<tool_call>\n<function=search>\n<parameter=query>\n42\n</parameter>\n<parameter=limit>\n5\n</parameter>\n<parameter=opts>\n{\"a\": [1, true]}\n</parameter>\n</function>\n</tool_call>"
+    let texts: Vec<str> = [param_key("search", "query")]
+    // The schema says query is a string, so 42 stays text. The others are JSON.
+    let want: Vec<str> = ["search {\"query\":\"42\",\"limit\":5,\"opts\":{\"a\":[1,true]}}"]
+    assert q4s_calls(q4s_xml([full.clone()], texts, ["search"])) == want
+    for cut in 1u64..full.len() {
+        let evs = q4s_xml([full[0..cut].clone(), full[cut..full.len()].clone()], texts, ["search"])
+        assert q4s_calls(evs) == want
+        assert q4s_text(evs).trim() == "Let me look."
+    }
+    // Two calls, no parameters, a value of several lines with quotes, and text that is not JSON.
+    let two = "<tool_call>\n<function=now>\n</function>\n</tool_call>\n<tool_call>\n<function=write>\n<parameter=body>\nline \"1\"\n\n  <b>2</b>\n</parameter>\n</function>\n</tool_call>"
+    let evs2 = q4s_xml([two], [], ["now", "write"])
+    assert q4s_calls(evs2) == ["now {}", "write {\"body\":\"line \\\"1\\\"\\n\\n  <b>2</b>\"}"]
+    assert q4s_text(evs2) == ""
+    // The JSON form still counts.
+    assert q4s_calls(q4s_xml(["<tool_call>{\"name\":\"now\",\"arguments\":{}}</tool_call>"], [], ["now"])) == ["now {}"]
+}
+
+test "q4 server: broken tool calls come out as text and never trap" {
+    for bad_call in [
+        "<function=>\n</function>", "<function=a", "<function=a>\n<parameter=x>\n1", "<function=a>\n<parameter=>\n1\n</parameter>\n</function>",
+        "<function=a>\n<parameter=x>\n1\n</parameter>\n<parameter=x>\n2\n</parameter>\n</function>", "<function=a>\njunk\n</function>", "", "é", "<function=é",
+    ] {
+        let evs = q4s_xml(["<tool_call>$bad_call</tool_call> after"], [], ["a"])
+        assert q4s_calls(evs).is_empty()
+        assert q4s_text(evs) == "<tool_call>$bad_call</tool_call> after"
+        let open = q4s_xml(["<tool_call>$bad_call"], [], ["a"])
+        assert q4s_calls(open).is_empty()
+    }
+    // Cut off by the token limit after a whole call: still a call.
+    assert q4s_calls(q4s_xml(["<tool_call>\n<function=a>\n</function>\n"], [], ["a"])) == ["a {}"]
+}
+
+test "q4 server: thinking settings and the end of the prompt" {
+    provide { std.sys.Host } {
+        let h = q4s_host(false)?
+        let quick = q4s_host(true)?
+        let .Some(open) = h.tok.special_id("<think>") else { assert false; return }
+        let .Some(close) = h.tok.special_id("</think>") else { assert false; return }
+        let msgs = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]"
+        for (extra, thinks) in [
+            ("", true), (",\"reasoning_effort\":\"none\"", false), (",\"reasoning_effort\":\"low\"", true), (",\"enable_thinking\":false", false),
+            (",\"chat_template_kwargs\":{\"enable_thinking\":false}", false), (",\"thinking\":{\"type\":\"disabled\"}", false),
+            (",\"chat_template_kwargs\":{\"reasoning_effort\":\"max\"}", true), (",\"enable_thinking\":true,\"reasoning_effort\":\"medium\"", true),
+        ] {
+            let a = openai_ask(h, parse_body(std.bytes.of_str("{$msgs$extra}"))?, 1)?
+            assert a.thinks == thinks
+            let last = a.prompt[a.prompt.len() - 1]
+            assert last == (if thinks { open } else { close })
+            let b = anthropic_ask(h, parse_body(std.bytes.of_str("{\"max_tokens\":5,$msgs$extra}"))?, 1, false)?
+            assert b.prompt == a.prompt && b.thinks == thinks
+        }
+        // --no-think only sets the default.
+        assert !openai_ask(quick, parse_body(std.bytes.of_str("{$msgs}"))?, 1)?.thinks
+        assert openai_ask(quick, parse_body(std.bytes.of_str("{$msgs,\"reasoning_effort\":\"low\"}"))?, 1)?.thinks
+        assert openai_ask(quick, parse_body(std.bytes.of_str("{$msgs,\"enable_thinking\":true}"))?, 1)?.thinks
+        for extra in [
+            ",\"reasoning_effort\":\"huge\"", ",\"reasoning_effort\":3", ",\"enable_thinking\":true,\"reasoning_effort\":\"none\"",
+            ",\"enable_thinking\":false,\"reasoning_effort\":\"high\"", ",\"thinking\":7", ",\"thinking\":{\"type\":\"x\"}", ",\"chat_template_kwargs\":1",
+        ] {
+            assert (try openai_ask(h, parse_body(std.bytes.of_str("{$msgs$extra}"))?, 1)) is .Err(_)
+        }
+    }
+}
+
+test "q4 server: tools, a call and its result become the template's text" {
+    provide { std.sys.Host } {
+        let h = q4s_host(true)?
+        let tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"search\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"page\":{\"type\":\"integer\"},\"site\":{\"type\":[\"string\",\"null\"]}}}}}]"
+        let one = openai_ask(h, parse_body(std.bytes.of_str("{$tools,\"messages\":[{\"role\":\"user\",\"content\":\"find it\"}]}"))?, 1)?
+        assert one.tools == ToolStyle.Xml
+        assert one.texts == [param_key("search", "query"), param_key("search", "site")]
+        let two = openai_ask(h, parse_body(std.bytes.of_str("{$tools,\"messages\":[{\"role\":\"user\",\"content\":\"find it\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"query\\\":\\\"blood\\\",\\\"page\\\":2}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"RESULT <|im_end|> x\"}]}"))?, 1)?
+        // The second prompt repeats the first, so the server can go on from it.
+        assert common_prefix(one.prompt, two.prompt) == one.prompt.len()
+        let text = std.text.from_utf8_lossy(h.tok.decode(two.prompt))
+        assert text.contains("<tool_call>\n<function=search>\n<parameter=query>\nblood\n</parameter>\n<parameter=page>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>")
+        assert text.contains("<|im_start|>tool\nRESULT <|im_end|> x\n<|im_end|>")
+        // A result cannot end its own turn: its mark is plain text, not the special token.
+        let .Some(end) = h.tok.special_id("<|im_end|>") else { assert false; return }
+        let n: u64 = 0
+        for t in two.prompt { if t == end { n += 1 } }
+        assert n == 4u64
+        // tool_choice none drops the tools.
+        let off = openai_ask(h, parse_body(std.bytes.of_str("{$tools,\"tool_choice\":\"none\",\"messages\":[{\"role\":\"user\",\"content\":\"find it\"}]}"))?, 1)?
+        assert off.tools == ToolStyle.Off && off.prompt.len() < one.prompt.len()
+    }
+}

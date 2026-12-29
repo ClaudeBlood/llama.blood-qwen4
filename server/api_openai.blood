@@ -44,8 +44,11 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
         if field(k, "enable_thinking") is .Some(_) { quick = !opt_bool(k, "enable_thinking")? }
     }
     let ink_opts = if h.style == bcpp.ChatStyle.Inkling2 { parse_ink_effort(h, v)? } else { bcpp.InkChatOptions {} }
+    let q4_opts = if h.style == bcpp.ChatStyle.Qwen4 { parse_q4_opts(h, v)? } else { bcpp.Q4ChatOptions {} }
+    let texts: Vec<str> = []
+    if h.style == bcpp.ChatStyle.Qwen4 { for t in tools { string_params(t, mut texts) } }
     Ask {
-        prompt: build_prompt_with_opts(h, msgs, tools, quick, ink_opts)?,
+        prompt: build_prompt_for(h, msgs, tools, quick, ink_opts, q4_opts)?,
         max_tokens: max,
         sp: sampling_for(h, v, clock)?,
         stops: stop_list(v, "stop")?,
@@ -53,6 +56,8 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
         usage: usage,
         tools: tool_style(h.style, tools.len()),
         names: names,
+        thinks: h.style == bcpp.ChatStyle.Qwen4 && q4_thinks(q4_opts),
+        texts: texts,
     }
 }
 

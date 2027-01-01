@@ -300,10 +300,150 @@ pub fn q4_generate_core(
     res?
 }
 
-/// Parses and runs `blood_cpp q4-run --model FILE --prompt TEXT [--n N] [--ctx N] [--draft N] [--temp T] [--effort off|low|high|xhigh] [--raw]`.
+/// Multimodal generation loop for `q4-run --mmproj ... --image ...` on `qwen4exp`.
+/// Encodes all images first and releases the vision tower before opening `Q4Graph` to keep peak RAM low.
+pub fn q4_generate_vision(
+    model_path: str,
+    mmproj_path: str,
+    image_paths: [str],
+    prompt_text: str,
+    max_n: u32,
+    ctx_len: u32,
+    sp: SampleParams,
+    effort: Q4Effort,
+    system_text: str,
+    have_system: bool,
+    ignore_eos: bool,
+    json_out: bool,
+) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let t_load0 = std.perf.now_ns()
+    let g = Gpu.open()?
+    let vm = Q4VisionModel.open(g, mmproj_path)?
+    let vc = vm.config
+    let vg = Q4VisionGraph.open(g, move vm)?
+    let img_grids: Vec<(u32, u32, [u8; 32])> = []
+    let img_embs: Vec<Q4ImageEmbs> = []
+    let enc_res = try {
+        for p in image_paths {
+            let rgb = q4_load_image_file(p)?
+            let prep = q4_preprocess_image(rgb, vc.patch_size, vc.merge_size, vc.min_tokens, vc.max_tokens, vc.image_mean, vc.image_std)?
+            let emb = vg.encode(prep)?
+            let ms_str = q4_ms(vg.last_gpu_ns)
+            std.sys.Stdio.eprintln("q4_vision: $p -> ${prep.width}x${prep.height} (${prep.nx}x${prep.ny}=${prep.n_tokens} tok) in $ms_str ms")
+            img_grids.push((prep.nx, prep.ny, prep.digest))
+            img_embs.push(move emb)
+        }
+    }
+    vg.release()
+    enc_res?
+
+    let m = Q4Model.open(g, model_path)?
+    let res = try {
+        if vc.projection_dim != m.config.n_embd {
+            fail GpuError { message: "q4_vision: mmproj projection_dim (${vc.projection_dim}) != model n_embd (${m.config.n_embd})" }
+        }
+        let tok = Tokenizer.from_head(m.head)?
+        tok.check_model(m.config.n_vocab)?
+        let msgs: Vec<ChatMsg> = []
+        if have_system { msgs.push(ChatMsg { role: ChatRole.System, text: system_text.clone() }) }
+        let parts: Vec<ChatPart> = []
+        for idx in 0u64..img_grids.len() { parts.push(ChatPart.Image(idx)) }
+        parts.push(ChatPart.Text(prompt_text.clone()))
+        msgs.push(ChatMsg { role: ChatRole.User, text: "", parts: parts })
+        let opts = Q4ChatOptions {
+            enable_thinking: .Some(effort != Q4Effort.Off),
+            reasoning_effort: .Some(effort),
+            preserve_thinking: true,
+            add_generation_prompt: true,
+        }
+        let plan = chat_encode_qwen4_plan(tok, msgs, [], opts, img_grids.view_of())?
+        let prompt_in = q4_prompt_build(plan, img_embs.view_of(), m.config.n_embd, 0u32)?
+        if prompt_in.ids.is_empty() { fail GpuError { message: "the prompt has no tokens" } }
+
+        let gr = Q4Graph.open(g, m, ctx_len)?
+        let run_res = try {
+            gr.set_eog(tok.eog)?
+            let t_load1 = std.perf.now_ns()
+            let w_bytes = q4_total_weight_bytes(m)
+            std.sys.Stdio.eprintln("q4_graph: ${gr.mem.summary()}, weights ${q4_mb(w_bytes)} MiB, ctx ${gr.ctx_len}")
+            if prompt_in.ids.len() > gr.ctx_len.to_u64() {
+                fail GpuError { message: "prompt has ${prompt_in.ids.len()} tokens, exceeding context limit ${gr.ctx_len}" }
+            }
+            let sampling = !sp.is_plain_greedy()
+            let sampler = Sampler.new(sp)
+            if sampling { for t in prompt_in.ids { sampler.accept(t) } }
+
+            let t_pre0 = std.perf.now_ns()
+            let (_ru, _comp, first_am) = gr.prefill_mixed(prompt_in, 0u32, true)?
+            let t_pre1 = std.perf.now_ns()
+
+            let generated: Vec<u32> = []
+            let dec = Utf8Decoder.new()
+            let hit_ctx = false
+            let t_dec0 = std.perf.now_ns()
+            let steps: u64 = 0
+            let next_tok: u32 = 0
+            if max_n > 0 {
+                if sampling {
+                    let row = gr.logits_row()?
+                    if ignore_eos { ban(mut row, tok.eog)? }
+                    next_tok = sampler.sample(mut row)?
+                    sampler.accept(next_tok)
+                } else if ignore_eos && tok.is_eog(first_am) {
+                    next_tok = gr.best_non_eog_at(0u64)?
+                } else {
+                    next_tok = first_am
+                }
+            }
+            let s: u32 = 0
+            while s < max_n {
+                if !ignore_eos && tok.is_eog(next_tok) { break }
+                generated.push(next_tok)
+                if !json_out { q4_out(dec.push(tok.token_bytes(next_tok)))? }
+                s += 1
+                if s >= max_n { break }
+                if gr.pos >= gr.ctx_len {
+                    hit_ctx = true
+                    break
+                }
+                if sampling {
+                    let _ = gr.step(next_tok)?
+                    let row = gr.logits_row()?
+                    if ignore_eos { ban(mut row, tok.eog)? }
+                    next_tok = sampler.sample(mut row)?
+                    sampler.accept(next_tok)
+                } else {
+                    next_tok = gr.step_ex(next_tok, ignore_eos)?
+                }
+                steps += 1
+            }
+            let t_dec1 = std.perf.now_ns()
+
+            if json_out {
+                q4_out("{\"prompt_ids\": ${q4_json_ids(prompt_in.ids)}, \"tokens\": ${q4_json_ids(generated)}, \"prefill_ms\": ${q4_ms(t_pre1 - t_pre0)}, \"decode_ms\": ${q4_ms(t_dec1 - t_dec0)}}\n")?
+            } else {
+                q4_out("${dec.finish()}\n")?
+            }
+            if hit_ctx { std.sys.Stdio.eprintln("stopped: reached context limit (${gr.ctx_len} tokens)") }
+            let load_ns = t_load1 - t_load0
+            let pre_ns = t_pre1 - t_pre0
+            let dec_ns = t_dec1 - t_dec0
+            let gpu_alloc = g.info(2)
+            std.sys.Stdio.eprintln("load ${q4_ms(load_ns)} ms | prompt ${prompt_in.ids.len()} tok (${q4_per_sec(prompt_in.ids.len(), pre_ns)} tok/s) | answer ${generated.len()} tok (${q4_per_sec(steps, dec_ns)} tok/s) | vision (${img_grids.len()} img) | draft off | gpu ${q4_mb(w_bytes)} MiB weights + ${q4_mb(gr.mem.total_bytes)} MiB state (${q4_mb(gpu_alloc)} MiB live)")
+        }
+        gr.release()
+        run_res?
+    }
+    m.release()
+    res?
+}
+
+/// Parses and runs `blood_cpp q4-run --model FILE --prompt TEXT [--mmproj FILE --image FILE]... [--n N] [--ctx N] [--draft N] [--temp T] [--effort off|low|high|xhigh] [--raw]`.
 pub fn q4_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { GpuError } {
-    let usage = "usage: blood_cpp q4-run --model FILE (--prompt TEXT | --file FILE) [--n N] [--ctx N] [--draft 0..4] [--temp T] [--effort off|low|high|xhigh] [--raw] [--system TEXT] [--ignore-eos] [--seed S]"
+    let usage = "usage: blood_cpp q4-run --model FILE (--prompt TEXT | --file FILE) [--mmproj FILE --image FILE]... [--n N] [--ctx N] [--draft 0..4] [--temp T] [--effort off|low|high|xhigh] [--raw] [--system TEXT] [--ignore-eos] [--seed S]"
     let model: str = ""
+    let mmproj: str = ""
+    let images: Vec<str> = []
     let prompt: str = ""
     let file: str = ""
     let have_prompt = false
@@ -337,6 +477,10 @@ pub fn q4_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.ta
             let v = args[i + 1].clone()
             if f == "--model" {
                 model = v
+            } else if f == "--mmproj" {
+                mmproj = v
+            } else if f == "--image" {
+                images.push(v)
             } else if f == "--prompt" {
                 prompt = v
                 have_prompt = true
@@ -389,8 +533,18 @@ pub fn q4_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.ta
         sp.seed = std.perf.now_ns()
         std.sys.Stdio.eprintln("seed ${sp.seed}")
     }
+    if !images.is_empty() && mmproj == "" {
+        fail GpuError { message: "--image requires --mmproj FILE" }
+    }
+    if !images.is_empty() && raw_mode {
+        fail GpuError { message: "--image cannot be combined with --raw" }
+    }
     let text = if have_prompt { prompt } else { q4_read_text(file)? }
-    q4_generate_core(model, text, n, ctx, sp, raw_mode, effort, system, have_system, ignore_eos, false, draft_n)?
+    if !images.is_empty() {
+        q4_generate_vision(model, mmproj, images.view_of(), text, n, ctx, sp, effort, system, have_system, ignore_eos, false)?
+    } else {
+        q4_generate_core(model, text, n, ctx, sp, raw_mode, effort, system, have_system, ignore_eos, false, draft_n)?
+    }
 }
 
 priv fn q4_parse_token_list(s: str) -> Vec<u32> fails { GpuError } {

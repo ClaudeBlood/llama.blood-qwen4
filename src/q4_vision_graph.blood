@@ -56,6 +56,14 @@ pub fn Q4VisionGraph.close(mut vg: Q4VisionGraph) needs { GpuSys } {
     }
 }
 
+/// Releases both scratch buffers and the underlying `Q4VisionModel` mappings.
+pub fn Q4VisionGraph.release(mut vg: Q4VisionGraph) needs { GpuSys } {
+    vg.close()
+    vg.model.close()
+}
+
+pub fn Q4VisionGraph.config(vg: Q4VisionGraph) -> Q4VisionConfig { vg.model.config }
+
 priv fn q4v_alloc_scratch(g: Gpu, c: Q4VisionConfig, n_patches: u32) -> Q4VisionScratch needs { GpuSys } fails { GpuError } {
     let p = n_patches.to_u64()
     let n_tokens = p / 4u64

@@ -390,3 +390,143 @@ kernel void q4v_full_attn(
     if (lid < P.head_dim) out[out_base + lid] = acc0 * inv_l;
     if (lid + 64u < P.head_dim) out[out_base + lid + 64u] = acc1 * inv_l;
 }
+
+// Tiled simdgroup_float8x8 FlashAttention for bidirectional ViT attention (BQ=16, BK=32, head_dim<=80).
+// Cuts K/V DRAM traffic by 16x and threadgroup barriers by 256x vs q4v_full_attn.
+kernel void q4v_full_attn_tiled(
+    device const float *Q   [[buffer(0)]],
+    device const float *K   [[buffer(1)]],
+    device const float *V   [[buffer(2)]],
+    device float       *out [[buffer(3)]],
+    constant Q4vAttnParams &P [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  lid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]]
+) {
+    const uint BQ = 16u;
+    const uint BK = 32u;
+    const uint D_STRIDE = 80u;
+
+    uint q0 = tgid.x * BQ;
+    uint h  = tgid.y;
+    if (q0 >= P.n_pos || h >= P.n_heads) return;
+
+    uint d_pad = (P.head_dim + 7u) & ~7u;
+    uint head_stride = P.n_pos * P.head_dim;
+    device const float *Qh = Q + h * head_stride;
+    device const float *Kh = K + h * head_stride;
+    device const float *Vh = V + h * head_stride;
+
+    threadgroup float sQ[BQ * D_STRIDE];
+    threadgroup float sKV[BK * D_STRIDE];
+    threadgroup float sO[BQ * D_STRIDE];
+    threadgroup float sS[BQ * BK];
+    threadgroup float row_m[BQ];
+    threadgroup float row_l[BQ];
+    threadgroup float row_alpha[BQ];
+
+    uint q_total = BQ * d_pad;
+    for (uint idx = lid; idx < q_total; idx += 128u) {
+        uint r = idx / d_pad;
+        uint d = idx % d_pad;
+        uint gq = q0 + r;
+        sQ[r * D_STRIDE + d] = (gq < P.n_pos && d < P.head_dim) ? Qh[gq * P.head_dim + d] : 0.0f;
+        sO[r * D_STRIDE + d] = 0.0f;
+    }
+    if (lid < BQ) {
+        row_m[lid] = -INFINITY;
+        row_l[lid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_r = (sg >> 1u) * 8u;
+    uint sg_c = (sg & 1u) * 16u;
+    uint kv_total = BK * d_pad;
+
+    for (uint k0 = 0u; k0 < P.n_pos; k0 += BK) {
+        // 1. Load K transposed into sKV[d * BK + mk].
+        for (uint idx = lid; idx < kv_total; idx += 128u) {
+            uint mk = idx / d_pad;
+            uint d = idx % d_pad;
+            uint gk = k0 + mk;
+            sKV[d * BK + mk] = (gk < P.n_pos && d < P.head_dim) ? Kh[gk * P.head_dim + d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. S = sQ @ sK^T using simdgroup_float8x8 (each simdgroup owns 8x16 of 16x32).
+        simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d0 = 0u; d0 < d_pad; d0 += 8u) {
+            simdgroup_float8x8 mq, mk0, mk1;
+            simdgroup_load(mq,  sQ  + sg_r * D_STRIDE + d0, D_STRIDE);
+            simdgroup_load(mk0, sKV + d0 * BK + sg_c,       BK);
+            simdgroup_load(mk1, sKV + d0 * BK + sg_c + 8u,  BK);
+            simdgroup_multiply_accumulate(acc0, mq, mk0, acc0);
+            simdgroup_multiply_accumulate(acc1, mq, mk1, acc1);
+        }
+        simdgroup_store(acc0, sS + sg_r * BK + sg_c,      BK);
+        simdgroup_store(acc1, sS + sg_r * BK + sg_c + 8u, BK);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Online softmax per row (each simdgroup handles 4 rows, lane 0..31 matches BK=32).
+        bool key_ok = (k0 + lane) < P.n_pos;
+        for (uint rr = 0u; rr < 4u; rr++) {
+            uint r = sg * 4u + rr;
+            float sc = key_ok ? (sS[r * BK + lane] * P.scale) : -INFINITY;
+            float m_tile = simd_max(sc);
+            float m_old = row_m[r];
+            float m_new = max(m_old, m_tile);
+            float alpha = (k0 == 0u || m_new == -INFINITY) ? 0.0f : exp(m_old - m_new);
+            float p = (key_ok && m_new != -INFINITY) ? exp(sc - m_new) : 0.0f;
+            float l_tile = simd_sum(p);
+            sS[r * BK + lane] = p;
+            if (lane == 0u) {
+                row_m[r] = m_new;
+                row_l[r] = row_l[r] * alpha + l_tile;
+                row_alpha[r] = alpha;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 4. Rescale previous O accumulator and load V non-transposed into sKV[mk * D_STRIDE + d].
+        if (k0 > 0u) {
+            for (uint idx = lid; idx < q_total; idx += 128u) {
+                uint r = idx / d_pad;
+                uint d = idx % d_pad;
+                sO[r * D_STRIDE + d] *= row_alpha[r];
+            }
+        }
+        for (uint idx = lid; idx < kv_total; idx += 128u) {
+            uint mk = idx / d_pad;
+            uint d = idx % d_pad;
+            uint gk = k0 + mk;
+            sKV[mk * D_STRIDE + d] = (gk < P.n_pos && d < P.head_dim) ? Vh[gk * P.head_dim + d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 5. O += P @ V using simdgroup_float8x8.
+        for (uint c = (sg & 1u) * 8u; c < d_pad; c += 16u) {
+            simdgroup_float8x8 o_acc;
+            simdgroup_load(o_acc, sO + sg_r * D_STRIDE + c, D_STRIDE);
+            for (uint kk = 0u; kk < BK; kk += 8u) {
+                simdgroup_float8x8 mp, mv;
+                simdgroup_load(mp, sS  + sg_r * BK + kk,       BK);
+                simdgroup_load(mv, sKV + kk * D_STRIDE + c,    D_STRIDE);
+                simdgroup_multiply_accumulate(o_acc, mp, mv, o_acc);
+            }
+            simdgroup_store(o_acc, sO + sg_r * D_STRIDE + c, D_STRIDE);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint n_embd = P.n_heads * P.head_dim;
+    for (uint idx = lid; idx < q_total; idx += 128u) {
+        uint r = idx / d_pad;
+        uint d = idx % d_pad;
+        uint gq = q0 + r;
+        if (gq < P.n_pos && d < P.head_dim) {
+            out[gq * n_embd + h * P.head_dim + d] = sO[r * D_STRIDE + d] / row_l[r];
+        }
+    }
+}

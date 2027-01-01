@@ -10,6 +10,7 @@ pub struct Q4VisionPipes {
     priv gemm_bf16: Pipe
     priv qkv_rope: Pipe
     priv full_attn: Pipe
+    priv full_attn_tiled: Pipe
 }
 
 pub fn Q4VisionPipes.open(g: Gpu) -> Q4VisionPipes needs { GpuSys } fails { GpuError } {
@@ -22,6 +23,7 @@ pub fn Q4VisionPipes.open(g: Gpu) -> Q4VisionPipes needs { GpuSys } fails { GpuE
         gemm_bf16: g.pipeline("q4v_gemm_bf16", empty)?,
         qkv_rope: g.pipeline("q4v_qkv_rope_split", empty)?,
         full_attn: g.pipeline("q4v_full_attn", empty)?,
+        full_attn_tiled: g.pipeline("q4v_full_attn_tiled", empty)?,
     }
 }
 
@@ -149,11 +151,21 @@ pub fn Q4VisionPipes.full_attn(
 ) needs { GpuSys } fails { GpuError } {
     let scale = (1.0 / std.f64.pow(head_dim.to_f64(), 0.5)).to_f32()
     let params: [u32; 4] = [n_pos, n_heads, head_dim, std.f32.to_bits(scale)]
-    e.pipe(pipes.full_attn)?
-    e.buf(0, q, 0)?
-    e.buf(1, k, 0)?
-    e.buf(2, v, 0)?
-    e.buf(3, out, 0)?
-    e.params(4, params)?
-    e.dispatch([n_pos, n_heads, 1u32], [64u32, 1u32, 1u32])?
+    if head_dim <= 80u32 {
+        e.pipe(pipes.full_attn_tiled)?
+        e.buf(0, q, 0)?
+        e.buf(1, k, 0)?
+        e.buf(2, v, 0)?
+        e.buf(3, out, 0)?
+        e.params(4, params)?
+        e.dispatch([q4v_ceil_div(n_pos, 16u32), n_heads, 1u32], [128u32, 1u32, 1u32])?
+    } else {
+        e.pipe(pipes.full_attn)?
+        e.buf(0, q, 0)?
+        e.buf(1, k, 0)?
+        e.buf(2, v, 0)?
+        e.buf(3, out, 0)?
+        e.params(4, params)?
+        e.dispatch([n_pos, n_heads, 1u32], [64u32, 1u32, 1u32])?
+    }
 }

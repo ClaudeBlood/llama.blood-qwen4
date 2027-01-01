@@ -929,6 +929,13 @@ test "q4 validation rejects bad configs, capacities, and rollbacks" {
         bad_block.block = 8
         assert (try { bad_block.validate()?; false } catch { GpuError { .. } => true })
 
+        let bad_mrope = good
+        bad_mrope.rope_sections = [11u32, 11, 11, 0]
+        assert (try { bad_mrope.validate()?; false } catch { GpuError { .. } => true })
+        let ok_mrope = good
+        ok_mrope.rope_sections = [11u32, 11, 10, 0]
+        ok_mrope.validate()?
+
         let g = Gpu.open()?
         assert (try { let _c = Q4AttnCache.alloc(g, good, 0u32)?; false } catch { GpuError { .. } => true })
         assert (try { let _s = Q4AttnScratch.alloc(g, good, 0u32, 64u32)?; false } catch { GpuError { .. } => true })

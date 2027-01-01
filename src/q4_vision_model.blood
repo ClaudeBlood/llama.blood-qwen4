@@ -1,0 +1,500 @@
+/// Qwen4 (`clip` / `qwen3vl_merger`) `mmproj` GGUF vision model loader and page-aligned Metal window planner.
+namespace bcpp
+
+pub struct Q4VisionConfig {
+    pub patch_size: u32
+    pub image_size: u32
+    pub n_embd: u32
+    pub n_ff: u32
+    pub n_layers: u32
+    pub n_heads: u32
+    pub head_dim: u32
+    pub merge_size: u32
+    pub projection_dim: u32
+    pub norm_eps: f32
+    pub use_gelu: bool
+    pub image_mean: [f32; 3]
+    pub image_std: [f32; 3]
+    pub min_tokens: u32
+    pub max_tokens: u32
+    pub n_pos_per_side: u32
+}
+
+pub struct Q4VisionLayer {
+    pub ln1_w: Q4TensorRef
+    pub ln1_b: Q4TensorRef
+    pub attn_qkv_w: Q4TensorRef
+    pub attn_qkv_b: Q4TensorRef
+    pub attn_out_w: Q4TensorRef
+    pub attn_out_b: Q4TensorRef
+    pub ln2_w: Q4TensorRef
+    pub ln2_b: Q4TensorRef
+    pub ffn_up_w: Q4TensorRef
+    pub ffn_up_b: Q4TensorRef
+    pub ffn_down_w: Q4TensorRef
+    pub ffn_down_b: Q4TensorRef
+}
+
+pub struct Q4VisionWeights {
+    pub patch_embd_0: Q4TensorRef
+    pub patch_embd_1: Q4TensorRef
+    pub patch_embd_b: Q4TensorRef
+    pub pos_embd: Q4TensorRef
+    pub layers: Vec<Q4VisionLayer>
+    pub post_ln_w: Q4TensorRef
+    pub post_ln_b: Q4TensorRef
+    pub mm0_w: Q4TensorRef
+    pub mm0_b: Q4TensorRef
+    pub mm2_w: Q4TensorRef
+    pub mm2_b: Q4TensorRef
+}
+
+pub struct Q4VisionMeta {
+    pub config: Q4VisionConfig
+    pub weights: Q4VisionWeights
+    pub windows: Vec<Q4WindowPlan>
+    pub tensor_count: u32
+}
+
+pub struct Q4VisionModel {
+    pub config: Q4VisionConfig
+    pub weights: Q4VisionWeights
+    pub windows: Vec<Q4Window>
+    pub path: str
+    pub file_len: u64
+    pub tensor_count: u32
+}
+
+/// Expected row byte size for vision weight types: F32 (0), F16 (1), BF16 (30).
+pub fn q4v_row_bytes(ggml_type: u32, n_in: u32) -> u32 fails { GpuError } {
+    if n_in == 0u32 { fail GpuError { message: "q4_vision: n_in must be > 0" } }
+    let bytes: u64 = match ggml_type {
+        0 => n_in.to_u64() * 4u64
+        1 => n_in.to_u64() * 2u64
+        30 => n_in.to_u64() * 2u64
+        _ => fail GpuError { message: "q4_vision: unsupported ggml_type $ggml_type (${q4_type_name(ggml_type)})" }
+    }
+    if bytes > 0xFFFFFFFFu64 { fail GpuError { message: "q4_vision: row_bytes overflow" } }
+    bytes.to_u32()
+}
+
+priv fn q4v_kv_u32(head: [u8], key: str) -> Option<u32> {
+    let .Some(e) = gguf.find_kv(head, key) else { return .None }
+    match e.value_type {
+        .Uint8 => match e.as_u8(head) { .Some(v) => .Some(v.to_u32()), .None => .None },
+        .Uint16 => match e.as_u16(head) { .Some(v) => .Some(v.to_u32()), .None => .None },
+        .Uint32 => e.as_u32(head),
+        .Int32 => {
+            let .Some(v) = e.as_i32(head) else { return .None }
+            if v < 0 { .None } else { .Some(v.to_u32()) }
+        }
+        .Uint64 => {
+            let .Some(v) = e.as_u64(head) else { return .None }
+            if v > 4_294_967_295u64 { .None } else { .Some(v.to_u32()) }
+        }
+        _ => .None,
+    }
+}
+
+priv fn q4v_need_u32(head: [u8], key: str) -> u32 fails { GpuError } {
+    let .Some(v) = q4v_kv_u32(head, key) else { fail GpuError { message: "q4_vision: missing GGUF key $key" } }
+    if v == 0u32 { fail GpuError { message: "q4_vision: GGUF key $key must be > 0" } }
+    v
+}
+
+priv fn q4v_kv_bool(head: [u8], key: str) -> Option<bool> {
+    let .Some(e) = gguf.find_kv(head, key) else { return .None }
+    if e.value_type != gguf.ValueType.Bool { return .None }
+    if e.value_offset >= head.len() { return .None }
+    let b = head[e.value_offset]
+    if b > 1u8 { .None } else { .Some(b == 1u8) }
+}
+
+priv fn q4v_read_f32_triplet(head: [u8], key: str, fallback: [f32; 3]) -> [f32; 3] fails { GpuError } {
+    let .Some(a) = gguf.get_array_info(head, key) else { return fallback }
+    if a.count != 3u64 || a.elem_type != gguf.ValueType.Float32 {
+        fail GpuError { message: "q4_vision: $key must be a 3-element f32 array" }
+    }
+    if a.data_offset + 12u64 > head.len() {
+        fail GpuError { message: "q4_vision: truncated $key array" }
+    }
+    let out: [f32; 3] = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(head, a.data_offset + i * 4u64))
+        if !std.f32.is_finite(v) { fail GpuError { message: "q4_vision: non-finite $key[$i]" } }
+        out[i] = v
+    }
+    out
+}
+
+priv fn q4v_check_no_deepstack(head: [u8]) fails { GpuError } {
+    let .Some(a) = gguf.get_array_info(head, "clip.vision.is_deepstack_layers") else { return }
+    if a.elem_type != gguf.ValueType.Bool || a.count > head.len() - a.data_offset {
+        fail GpuError { message: "q4_vision: malformed clip.vision.is_deepstack_layers" }
+    }
+    for i in 0u64..a.count {
+        let b = head[a.data_offset + i]
+        if b > 1u8 { fail GpuError { message: "q4_vision: invalid bool in clip.vision.is_deepstack_layers[$i]" } }
+        if b == 1u8 {
+            fail GpuError { message: "q4_vision: deepstack layer $i is enabled (unsupported in this loader)" }
+        }
+    }
+}
+
+priv fn q4v_isqrt_exact(n: u64) -> Option<u32> {
+    if n == 0u64 { return .None }
+    let s = std.f64.round(std.f64.pow(n.to_f64(), 0.5)).to_u64()
+    if s * s == n && s <= 4_294_967_295u64 { .Some(s.to_u32()) } else { .None }
+}
+
+priv fn q4v_empty_layer() -> Q4VisionLayer {
+    let z = q4_none_ref()
+    Q4VisionLayer {
+        ln1_w: z, ln1_b: z,
+        attn_qkv_w: z, attn_qkv_b: z,
+        attn_out_w: z, attn_out_b: z,
+        ln2_w: z, ln2_b: z,
+        ffn_up_w: z, ffn_up_b: z,
+        ffn_down_w: z, ffn_down_b: z,
+    }
+}
+
+priv fn q4v_make_ref(t: gguf.TensorInfo, data_offset: u64, want_in: u32, want_out: u32, allow_half: bool) -> Q4TensorRef fails { GpuError } {
+    if t.elem_type != 0u32 && !(allow_half && (t.elem_type == 1u32 || t.elem_type == 30u32)) {
+        fail GpuError { message: "q4_vision: unsupported tensor type ${t.elem_type} (${q4_type_name(t.elem_type)})" }
+    }
+    let rb = q4v_row_bytes(t.elem_type, want_in)?
+    let want_bytes = rb.to_u64() * want_out.to_u64()
+    if t.byte_len != want_bytes {
+        fail GpuError { message: "q4_vision: tensor byte_len ${t.byte_len} != expected $want_bytes" }
+    }
+    Q4TensorRef {
+        win: Q4_WIN_CPU,
+        off: 0u64,
+        file_off: data_offset + t.offset,
+        byte_len: t.byte_len,
+        ggml_type: t.elem_type,
+        n_in: want_in,
+        n_out: want_out,
+        n_exps: 1u32,
+        row_bytes: rb,
+        exp_bytes: want_bytes,
+    }
+}
+
+priv fn q4v_check_1d(t: gguf.TensorInfo, data_offset: u64, name: str, want_len: u32) -> Q4TensorRef fails { GpuError } {
+    if t.n_dims != 1u32 || t.dims[0] != want_len.to_u64() {
+        fail GpuError { message: "q4_vision: $name expected 1D [$want_len]" }
+    }
+    q4v_make_ref(t, data_offset, want_len, 1u32, false)?
+}
+
+priv fn q4v_check_2d(t: gguf.TensorInfo, data_offset: u64, name: str, want_in: u32, want_out: u32, allow_half: bool) -> Q4TensorRef fails { GpuError } {
+    if t.n_dims != 2u32 || t.dims[0] != want_in.to_u64() || t.dims[1] != want_out.to_u64() {
+        fail GpuError { message: "q4_vision: $name expected 2D [$want_in, $want_out]" }
+    }
+    q4v_make_ref(t, data_offset, want_in, want_out, allow_half)?
+}
+
+priv fn q4v_check_patch(t: gguf.TensorInfo, data_offset: u64, name: str, p: u32, n_embd: u32) -> Q4TensorRef fails { GpuError } {
+    let ok4 = t.n_dims == 4u32 && t.dims[0] == p.to_u64() && t.dims[1] == p.to_u64() && t.dims[2] == 3u64 && t.dims[3] == n_embd.to_u64()
+    if !ok4 {
+        fail GpuError { message: "q4_vision: $name expected 4D [$p, $p, 3, $n_embd]" }
+    }
+    q4v_make_ref(t, data_offset, p * p * 3u32, n_embd, true)?
+}
+
+priv fn q4v_parse_blk(name: str) -> Option<(u32, str)> {
+    if !name.starts_with("v.blk.") { return .None }
+    let b = std.bytes.of_str(name)
+    let i: u64 = 6u64
+    let v: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        v = v * 10u64 + (b[i] - '0').to_u64()
+        if v > 4_294_967_295u64 { return .None }
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 || i >= b.len() || b[i] != '.' { return .None }
+    .Some((v.to_u32(), name[(i + 1u64)..name.len()].clone()))
+}
+
+/// Plans page-aligned Metal mapping windows covering all vision tensors without exceeding `max_buf`.
+priv fn q4v_plan_windows(data_offset: u64, file_len: u64, page: u64, max_buf: u64) -> Vec<Q4WindowPlan> fails { GpuError } {
+    if page == 0u64 || max_buf < page {
+        fail GpuError { message: "q4_vision: invalid page ($page) or max_buf ($max_buf)" }
+    }
+    if data_offset >= file_len {
+        fail GpuError { message: "q4_vision: GGUF data_offset past end of file" }
+    }
+    let map_start = (data_offset / page) * page
+    let total = file_len - map_start
+    if total <= max_buf {
+        return [Q4WindowPlan { file_off: map_start, len: total }]
+    }
+    let cap_aligned = (max_buf / page) * page
+    let out: Vec<Q4WindowPlan> = []
+    let pos = map_start
+    while pos < file_len {
+        let rem = file_len - pos
+        let take = if rem <= cap_aligned { rem } else { cap_aligned }
+        out.push(Q4WindowPlan { file_off: pos, len: take })
+        pos += take
+    }
+    out
+}
+
+priv fn q4v_assign_window(mut r: Q4TensorRef, plans: [Q4WindowPlan]) fails { GpuError } {
+    if !r.is_present() { fail GpuError { message: "q4_vision: missing required tensor" } }
+    for i in 0u64..plans.len() {
+        let p = plans[i]
+        if r.file_off >= p.file_off && r.file_off + r.byte_len <= p.file_off + p.len {
+            r.win = i.to_u32()
+            r.off = r.file_off - p.file_off
+            return
+        }
+    }
+    fail GpuError { message: "q4_vision: tensor at offset ${r.file_off} (${r.byte_len} B) crosses window boundary" }
+}
+
+/// Parses and validates a Qwen4 `mmproj` (`clip` / `qwen3vl_merger`) GGUF header.
+pub fn parse_q4_vision_meta(head: [u8], file_len: u64, page: u64, max_buf: u64) -> Q4VisionMeta fails { GpuError } {
+    let info = gguf.inspect(head, file_len)
+    if info.status != gguf.Status.Ok {
+        let msg = match info.status {
+            gguf.Status.BadMagic => "q4_vision: not a GGUF file (bad magic)",
+            gguf.Status.TruncatedFile => "q4_vision: truncated GGUF file",
+            gguf.Status.NeedMoreBytes => "q4_vision: incomplete GGUF header",
+            _ => "q4_vision: invalid GGUF header",
+        }
+        fail GpuError { message: msg }
+    }
+    let .Some(arch) = gguf.get_str(head, "general.architecture") else {
+        fail GpuError { message: "q4_vision: missing general.architecture" }
+    }
+    if arch != "clip" {
+        fail GpuError { message: "q4_vision: expected general.architecture='clip', got '$arch'" }
+    }
+    let has_vis = q4v_kv_bool(head, "clip.has_vision_encoder") ?? false
+    if !has_vis {
+        fail GpuError { message: "q4_vision: clip.has_vision_encoder is not true" }
+    }
+    let .Some(proj_type) = gguf.get_str(head, "clip.projector_type") else {
+        fail GpuError { message: "q4_vision: missing clip.projector_type" }
+    }
+    if proj_type != "qwen3vl_merger" {
+        fail GpuError { message: "q4_vision: expected clip.projector_type='qwen3vl_merger', got '$proj_type'" }
+    }
+    q4v_check_no_deepstack(head)?
+
+    let patch_size = q4v_need_u32(head, "clip.vision.patch_size")?
+    let image_size = q4v_need_u32(head, "clip.vision.image_size")?
+    let n_embd = q4v_need_u32(head, "clip.vision.embedding_length")?
+    let n_ff = q4v_need_u32(head, "clip.vision.feed_forward_length")?
+    let n_layers = q4v_need_u32(head, "clip.vision.block_count")?
+    let n_heads = q4v_need_u32(head, "clip.vision.attention.head_count")?
+    let projection_dim = q4v_need_u32(head, "clip.vision.projection_dim")?
+    let merge_size = q4v_kv_u32(head, "clip.vision.spatial_merge_size") ?? 2u32
+    if merge_size != 2u32 {
+        fail GpuError { message: "q4_vision: spatial_merge_size must be 2, got $merge_size" }
+    }
+    if n_embd % n_heads != 0u32 {
+        fail GpuError { message: "q4_vision: n_embd ($n_embd) not divisible by n_heads ($n_heads)" }
+    }
+    let head_dim = n_embd / n_heads
+    if head_dim == 0u32 || head_dim % 4u32 != 0u32 {
+        fail GpuError { message: "q4_vision: head_dim ($head_dim) must be a positive multiple of 4" }
+    }
+    let norm_eps = gguf.get_f32(head, "clip.vision.attention.layer_norm_epsilon") ?? 0.000001f32
+    if !std.f32.is_finite(norm_eps) || norm_eps <= 0.0f32 {
+        fail GpuError { message: "q4_vision: invalid layer_norm_epsilon" }
+    }
+    let use_gelu = q4v_kv_bool(head, "clip.use_gelu") ?? true
+    if !use_gelu {
+        fail GpuError { message: "q4_vision: only GELU vision MLP is supported" }
+    }
+    let image_mean = q4v_read_f32_triplet(head, "clip.vision.image_mean", [0.5f32, 0.5f32, 0.5f32])?
+    let image_std = q4v_read_f32_triplet(head, "clip.vision.image_std", [0.5f32, 0.5f32, 0.5f32])?
+    for c in 0u64..3u64 {
+        if image_std[c] <= 0.0f32 { fail GpuError { message: "q4_vision: image_std[$c] must be > 0" } }
+    }
+
+    let z = q4_none_ref()
+    let w = Q4VisionWeights {
+        patch_embd_0: z, patch_embd_1: z, patch_embd_b: z, pos_embd: z,
+        layers: Vec.with_capacity<Q4VisionLayer>(n_layers.to_u64()),
+        post_ln_w: z, post_ln_b: z,
+        mm0_w: z, mm0_b: z,
+        mm2_w: z, mm2_b: z,
+    }
+    for _ in 0u32..n_layers { w.layers.push(q4v_empty_layer()) }
+
+    let merge_dim = n_embd * 4u32
+    let n_pos_per_side: u32 = 0u32
+    let it = gguf.TensorIter.new(info)
+    let seen: u32 = 0u32
+    while true {
+        let .Some(t) = it.next(head) else { break }
+        if t.offset > file_len - info.data_offset || t.byte_len > file_len - info.data_offset - t.offset {
+            fail GpuError { message: "q4_vision: tensor extends past end of file" }
+        }
+        let .Some(name) = t.name.to_str(head) else {
+            fail GpuError { message: "q4_vision: tensor name is not UTF-8" }
+        }
+        seen += 1u32
+        match name {
+            "v.patch_embd.weight" => w.patch_embd_0 = q4v_check_patch(t, info.data_offset, name, patch_size, n_embd)?
+            "v.patch_embd.weight.1" => w.patch_embd_1 = q4v_check_patch(t, info.data_offset, name, patch_size, n_embd)?
+            "v.patch_embd.bias" => w.patch_embd_b = q4v_check_1d(t, info.data_offset, name, n_embd)?
+            "v.position_embd.weight" => {
+                if t.n_dims != 2u32 || t.dims[0] != n_embd.to_u64() {
+                    fail GpuError { message: "q4_vision: v.position_embd.weight expected 2D [$n_embd, N]" }
+                }
+                let .Some(side) = q4v_isqrt_exact(t.dims[1]) else {
+                    fail GpuError { message: "q4_vision: position_embd rows (${t.dims[1]}) must be a perfect square" }
+                }
+                n_pos_per_side = side
+                w.pos_embd = q4v_make_ref(t, info.data_offset, n_embd, t.dims[1].to_u32(), true)?
+            }
+            "v.post_ln.weight" => w.post_ln_w = q4v_check_1d(t, info.data_offset, name, n_embd)?
+            "v.post_ln.bias" => w.post_ln_b = q4v_check_1d(t, info.data_offset, name, n_embd)?
+            "mm.0.weight" => w.mm0_w = q4v_check_2d(t, info.data_offset, name, merge_dim, merge_dim, true)?
+            "mm.0.bias" => w.mm0_b = q4v_check_1d(t, info.data_offset, name, merge_dim)?
+            "mm.2.weight" => w.mm2_w = q4v_check_2d(t, info.data_offset, name, merge_dim, projection_dim, true)?
+            "mm.2.bias" => w.mm2_b = q4v_check_1d(t, info.data_offset, name, projection_dim)?
+            _ => {
+                let .Some((bi, suffix)) = q4v_parse_blk(name) else {
+                    fail GpuError { message: "q4_vision: unexpected tensor '$name'" }
+                }
+                if bi >= n_layers {
+                    fail GpuError { message: "q4_vision: block index $bi out of range ($n_layers)" }
+                }
+                let idx = bi.to_u64()
+                match suffix {
+                    "ln1.weight" => w.layers[idx].ln1_w = q4v_check_1d(t, info.data_offset, name, n_embd)?
+                    "ln1.bias" => w.layers[idx].ln1_b = q4v_check_1d(t, info.data_offset, name, n_embd)?
+                    "attn_qkv.weight" => w.layers[idx].attn_qkv_w = q4v_check_2d(t, info.data_offset, name, n_embd, n_embd * 3u32, true)?
+                    "attn_qkv.bias" => w.layers[idx].attn_qkv_b = q4v_check_1d(t, info.data_offset, name, n_embd * 3u32)?
+                    "attn_out.weight" => w.layers[idx].attn_out_w = q4v_check_2d(t, info.data_offset, name, n_embd, n_embd, true)?
+                    "attn_out.bias" => w.layers[idx].attn_out_b = q4v_check_1d(t, info.data_offset, name, n_embd)?
+                    "ln2.weight" => w.layers[idx].ln2_w = q4v_check_1d(t, info.data_offset, name, n_embd)?
+                    "ln2.bias" => w.layers[idx].ln2_b = q4v_check_1d(t, info.data_offset, name, n_embd)?
+                    "ffn_up.weight" => w.layers[idx].ffn_up_w = q4v_check_2d(t, info.data_offset, name, n_embd, n_ff, true)?
+                    "ffn_up.bias" => w.layers[idx].ffn_up_b = q4v_check_1d(t, info.data_offset, name, n_ff)?
+                    "ffn_down.weight" => w.layers[idx].ffn_down_w = q4v_check_2d(t, info.data_offset, name, n_ff, n_embd, true)?
+                    "ffn_down.bias" => w.layers[idx].ffn_down_b = q4v_check_1d(t, info.data_offset, name, n_embd)?
+                    _ => fail GpuError { message: "q4_vision: unexpected block tensor '$name'" }
+                }
+            }
+        }
+    }
+
+    if n_pos_per_side == 0u32 {
+        fail GpuError { message: "q4_vision: missing v.position_embd.weight" }
+    }
+
+    let plans = q4v_plan_windows(info.data_offset, file_len, page, max_buf)?
+    q4v_assign_window(mut w.patch_embd_0, plans)?
+    q4v_assign_window(mut w.patch_embd_1, plans)?
+    q4v_assign_window(mut w.patch_embd_b, plans)?
+    q4v_assign_window(mut w.pos_embd, plans)?
+    q4v_assign_window(mut w.post_ln_w, plans)?
+    q4v_assign_window(mut w.post_ln_b, plans)?
+    q4v_assign_window(mut w.mm0_w, plans)?
+    q4v_assign_window(mut w.mm0_b, plans)?
+    q4v_assign_window(mut w.mm2_w, plans)?
+    q4v_assign_window(mut w.mm2_b, plans)?
+    for i in 0u64..w.layers.len() {
+        q4v_assign_window(mut w.layers[i].ln1_w, plans)?
+        q4v_assign_window(mut w.layers[i].ln1_b, plans)?
+        q4v_assign_window(mut w.layers[i].attn_qkv_w, plans)?
+        q4v_assign_window(mut w.layers[i].attn_qkv_b, plans)?
+        q4v_assign_window(mut w.layers[i].attn_out_w, plans)?
+        q4v_assign_window(mut w.layers[i].attn_out_b, plans)?
+        q4v_assign_window(mut w.layers[i].ln2_w, plans)?
+        q4v_assign_window(mut w.layers[i].ln2_b, plans)?
+        q4v_assign_window(mut w.layers[i].ffn_up_w, plans)?
+        q4v_assign_window(mut w.layers[i].ffn_up_b, plans)?
+        q4v_assign_window(mut w.layers[i].ffn_down_w, plans)?
+        q4v_assign_window(mut w.layers[i].ffn_down_b, plans)?
+    }
+
+    let cfg = Q4VisionConfig {
+        patch_size: patch_size,
+        image_size: image_size,
+        n_embd: n_embd,
+        n_ff: n_ff,
+        n_layers: n_layers,
+        n_heads: n_heads,
+        head_dim: head_dim,
+        merge_size: merge_size,
+        projection_dim: projection_dim,
+        norm_eps: norm_eps,
+        use_gelu: use_gelu,
+        image_mean: image_mean,
+        image_std: image_std,
+        min_tokens: 8u32,
+        max_tokens: 4096u32,
+        n_pos_per_side: n_pos_per_side,
+    }
+    Q4VisionMeta { config: cfg, weights: w, windows: plans, tensor_count: seen }
+}
+
+priv fn q4v_read_head(path: str) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { GpuError } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let r = try {
+            let file_len = std.sys.Fs.stat_fd(fd)?.len
+            let n = if file_len < 4_194_304u64 { file_len } else { 4_194_304u64 }
+            let out: Vec<u8> = []
+            while true {
+                let head = std.sys.Fs.read_exact_at(fd, 0, n)?
+                let info = gguf.inspect(head, file_len)
+                if info.status == gguf.Status.NeedMoreBytes && n < file_len {
+                    n = if n * 2u64 < file_len { n * 2u64 } else { file_len }
+                    continue
+                }
+                out = move head
+                break
+            }
+            (out, file_len)
+        }
+        std.sys.Fs.close_quiet(move fd)
+        r?
+    } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "q4_vision: cannot read $path" }
+    }
+}
+
+/// Opens a Qwen4 `mmproj` GGUF file on `g` using page-aligned zero-copy Metal mappings.
+pub fn Q4VisionModel.open(g: Gpu, path: str) -> Q4VisionModel needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let page = g.info(5)
+    let max_buf = g.info(0)
+    let (head, file_len) = q4v_read_head(path)?
+    let meta = parse_q4_vision_meta(head, file_len, page, max_buf)?
+    let windows: Vec<Q4Window> = Vec.with_capacity<Q4Window>(meta.windows.len())
+    let res = try {
+        for p in meta.windows {
+            let buf = g.map_file_range(path, p.file_off, p.len)?
+            windows.push(Q4Window { buf: buf, file_off: p.file_off, len: p.len })
+        }
+    }
+    if res is .Err(e) {
+        for w in windows { w.buf.release() }
+        fail e
+    }
+    Q4VisionModel {
+        config: meta.config,
+        weights: meta.weights,
+        windows: windows,
+        path: path.clone(),
+        file_len: file_len,
+        tensor_count: meta.tensor_count,
+    }
+}
+
+/// Releases all Metal window buffers owned by `m`.
+pub fn Q4VisionModel.close(m: Q4VisionModel) needs { GpuSys } {
+    for w in m.windows { w.buf.release() }
+}

@@ -1,0 +1,383 @@
+/// Kernel and graph parity tests for Qwen4 DFlash2 speculative drafting.
+namespace bcpp
+
+priv fn df_t_f32_to_bytes(vals: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(vals.len() * 4u64)
+    for v in vals { out.push_u32_le(v.to_bits()) }
+    out
+}
+
+priv fn df_t_bf16_to_bytes(vals: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(vals.len() * 2u64)
+    for v in vals {
+        let bf = (v.to_bits() >> 16u32).to_u16()
+        out.push((bf & 0xFFu16).to_u8())
+        out.push((bf >> 8u16).to_u8())
+    }
+    out
+}
+
+priv fn df_t_read_f32s(buf: Buf, n: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.filled(n * 4u64, 0u8)
+    buf.read(0u64, mut raw)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        out.push(f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64)))
+    }
+    out
+}
+
+priv fn df_t_f32_from_bf16(v: f32) -> f32 {
+    f32.from_bits((v.to_bits() >> 16u32) << 16u32)
+}
+
+priv fn df_t_abs(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+priv fn df_t_rmsnorm_cpu(x: [f32], w: [f32], n_rows: u64, dim: u64, eps: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(n_rows * dim, 0.0)
+    for r in 0u64..n_rows {
+        let sq = 0.0
+        for d in 0u64..dim {
+            let v = x[r * dim + d].to_f64()
+            sq += v * v
+        }
+        let inv = 1.0 / std.f64.sqrt(sq / dim.to_f64() + eps)
+        for d in 0u64..dim {
+            out[r * dim + d] = x[r * dim + d].to_f64() * inv * df_t_f32_from_bf16(w[d]).to_f64()
+        }
+    }
+    out
+}
+
+test "q4 dflash: grouped conv matches float64 reference on both sides and block boundaries" {
+    provide { GpuSys, std.sys.Host } {
+        let g = Gpu.open()?
+        let pipes = Q4DFlashPipes.open(g)?
+        let n_rows = 16u32
+        let hs = 32u32
+        let bs = 8u32
+        let gs = 16u32
+        let ng = hs / gs
+
+        let x: Vec<f32> = Vec.with_capacity<f32>(n_rows.to_u64() * hs.to_u64())
+        let delta: Vec<f32> = Vec.with_capacity<f32>(n_rows.to_u64() * 4u64 * ng.to_u64())
+        let base: Vec<f32> = Vec.with_capacity<f32>(4u64 * hs.to_u64())
+        for i in 0u64..(n_rows.to_u64() * hs.to_u64()) {
+            x.push(((i % 13u64).to_f32() - 6.0f32) * 0.1f32)
+        }
+        for i in 0u64..(n_rows.to_u64() * 4u64 * ng.to_u64()) {
+            delta.push(((i % 7u64).to_f32() - 3.0f32) * 0.05f32)
+        }
+        for i in 0u64..(4u64 * hs.to_u64()) {
+            base.push(0.5f32 + ((i % 5u64).to_f32() - 2.0f32) * 0.125f32)
+        }
+
+        let bx = g.buffer(x.len() * 4u64)?
+        let bd = g.buffer(delta.len() * 4u64)?
+        let bb = g.buffer(base.len() * 2u64)?
+        let bo = g.buffer(x.len() * 4u64)?
+        defer { bx.release(); bd.release(); bb.release(); bo.release() }
+        bx.write(0u64, df_t_f32_to_bytes(x))?
+        bd.write(0u64, df_t_f32_to_bytes(delta))?
+        bb.write(0u64, df_t_bf16_to_bytes(base))?
+
+        for side in 0u32..2u32 {
+            let e = g.begin()?
+            pipes.grouped_conv(e, q4df_at(bx, 0u64), q4df_at(bd, 0u64), q4df_at(bb, 0u64), q4df_at(bo, 0u64), n_rows, hs, bs, ng, gs, side)?
+            e.submit()?
+            let _ = e.wait()?
+            let got = df_t_read_f32s(bo, x.len())?
+            for r in 0u64..n_rows.to_u64() {
+                for d in 0u64..hs.to_u64() {
+                    let grp = d / gs.to_u64()
+                    let c0 = df_t_f32_from_bf16(base[(side.to_u64() * 2u64) * hs.to_u64() + d]).to_f64()
+                        + delta[((r * 2u64 + side.to_u64()) * 2u64) * ng.to_u64() + grp].to_f64()
+                    let want = c0 * x[r * hs.to_u64() + d].to_f64()
+                    if (r % bs.to_u64()) >= 1u64 {
+                        let c1 = df_t_f32_from_bf16(base[(side.to_u64() * 2u64 + 1u64) * hs.to_u64() + d]).to_f64()
+                            + delta[((r * 2u64 + side.to_u64()) * 2u64 + 1u64) * ng.to_u64() + grp].to_f64()
+                        want += c1 * x[(r - 1u64) * hs.to_u64() + d].to_f64()
+                    }
+                    assert df_t_abs(got[r * hs.to_u64() + d].to_f64() - want) < 0.0001
+                }
+            }
+        }
+    }
+}
+
+test "q4 dflash: gemv and gemm match float64 reference" {
+    provide { GpuSys, std.sys.Host } {
+        let g = Gpu.open()?
+        let pipes = Q4DFlashPipes.open(g)?
+        let n_in = 64u32
+        let n_out = 40u32
+        let n_rows_s = 7u32
+        let n_rows_l = 19u32
+
+        let w: Vec<f32> = Vec.with_capacity<f32>(n_out.to_u64() * n_in.to_u64())
+        for i in 0u64..(n_out.to_u64() * n_in.to_u64()) {
+            w.push(((i % 17u64).to_f32() - 8.0f32) * 0.0625f32)
+        }
+        let x: Vec<f32> = Vec.with_capacity<f32>(n_rows_l.to_u64() * n_in.to_u64())
+        for i in 0u64..(n_rows_l.to_u64() * n_in.to_u64()) {
+            x.push(((i % 11u64).to_f32() - 5.0f32) * 0.1f32)
+        }
+
+        let bw = g.buffer(w.len() * 2u64)?
+        let bx = g.buffer(x.len() * 4u64)?
+        let by = g.buffer(n_rows_l.to_u64() * n_out.to_u64() * 4u64)?
+        defer { bw.release(); bx.release(); by.release() }
+        bw.write(0u64, df_t_bf16_to_bytes(w))?
+        bx.write(0u64, df_t_f32_to_bytes(x))?
+
+        let es = g.begin()?
+        pipes.linear_bf16(es, q4df_at(bw, 0u64), q4df_at(bx, 0u64), q4df_at(by, 0u64), n_rows_s, n_in, n_out)?
+        es.submit()?
+        let _ = es.wait()?
+        let got_s = df_t_read_f32s(by, n_rows_s.to_u64() * n_out.to_u64())?
+
+        let el = g.begin()?
+        pipes.linear_bf16(el, q4df_at(bw, 0u64), q4df_at(bx, 0u64), q4df_at(by, 0u64), n_rows_l, n_in, n_out)?
+        el.submit()?
+        let _ = el.wait()?
+        let got_l = df_t_read_f32s(by, n_rows_l.to_u64() * n_out.to_u64())?
+
+        for r in 0u64..n_rows_l.to_u64() {
+            for o in 0u64..n_out.to_u64() {
+                let want = 0.0
+                for k in 0u64..n_in.to_u64() {
+                    want += x[r * n_in.to_u64() + k].to_f64() * df_t_f32_from_bf16(w[o * n_in.to_u64() + k]).to_f64()
+                }
+                assert df_t_abs(got_l[r * n_out.to_u64() + o].to_f64() - want) < 0.001
+                if r < n_rows_s.to_u64() {
+                    assert df_t_abs(got_s[r * n_out.to_u64() + o].to_f64() - want) < 0.001
+                }
+            }
+        }
+    }
+}
+
+test "q4 dflash: SWA GQA attention matches float64 reference with ring wraparound" {
+    provide { GpuSys, std.sys.Host } {
+        let g = Gpu.open()?
+        let pipes = Q4DFlashPipes.open(g)?
+        let qh = 4u32
+        let kvh = 2u32
+        let hd = 8u32
+        let win = 6u32
+        let ctx_len = 9u32 // wraps around ring cache (slots 3..8)
+        let n_blk = 4u32
+        let theta = 10_000_000.0f32
+        let eps = 0.000001f32
+
+        let q_n = (n_blk * qh * hd).to_u64()
+        let kb_n = (n_blk * kvh * hd).to_u64()
+        let kc_n = (ctx_len * kvh * hd).to_u64()
+        let q_in: Vec<f32> = Vec.with_capacity<f32>(q_n)
+        let kb_in: Vec<f32> = Vec.with_capacity<f32>(kb_n)
+        let vb_in: Vec<f32> = Vec.with_capacity<f32>(kb_n)
+        let kc_in: Vec<f32> = Vec.with_capacity<f32>(kc_n)
+        let vc_in: Vec<f32> = Vec.with_capacity<f32>(kc_n)
+        let qn: Vec<f32> = Vec.filled(hd.to_u64(), 1.0f32)
+        let kn: Vec<f32> = Vec.filled(hd.to_u64(), 1.0f32)
+        for i in 0u64..q_n { q_in.push(((i % 9u64).to_f32() - 4.0f32) * 0.2f32) }
+        for i in 0u64..kb_n { kb_in.push(((i % 7u64).to_f32() - 3.0f32) * 0.2f32) }
+        for i in 0u64..kb_n { vb_in.push(((i % 11u64).to_f32() - 5.0f32) * 0.15f32) }
+        for i in 0u64..kc_n { kc_in.push(((i % 13u64).to_f32() - 6.0f32) * 0.15f32) }
+        for i in 0u64..kc_n { vc_in.push(((i % 5u64).to_f32() - 2.0f32) * 0.3f32) }
+
+        let bq = g.buffer(q_in.len() * 4u64)?
+        let bkb = g.buffer(kb_in.len() * 4u64)?
+        let bvb = g.buffer(vb_in.len() * 4u64)?
+        let bkc_in = g.buffer(kc_in.len() * 4u64)?
+        let bvc_in = g.buffer(vc_in.len() * 4u64)?
+        let bqn = g.buffer(hd.to_u64() * 2u64)?
+        let bkn = g.buffer(hd.to_u64() * 2u64)?
+        let k_cache = g.buffer((win * kvh * hd).to_u64() * 2u64)?
+        let v_cache = g.buffer((win * kvh * hd).to_u64() * 2u64)?
+        let bout = g.buffer(q_in.len() * 4u64)?
+        defer {
+            bq.release(); bkb.release(); bvb.release(); bkc_in.release(); bvc_in.release()
+            bqn.release(); bkn.release(); k_cache.release(); v_cache.release(); bout.release()
+        }
+        bq.write(0u64, df_t_f32_to_bytes(q_in))?
+        bkb.write(0u64, df_t_f32_to_bytes(kb_in))?
+        bvb.write(0u64, df_t_f32_to_bytes(vb_in))?
+        bkc_in.write(0u64, df_t_f32_to_bytes(kc_in))?
+        bvc_in.write(0u64, df_t_f32_to_bytes(vc_in))?
+        bqn.write(0u64, df_t_bf16_to_bytes(qn))?
+        bkn.write(0u64, df_t_bf16_to_bytes(kn))?
+
+        let e = g.begin()?
+        pipes.ctx_kv_norm_rope(e, q4df_at(bkc_in, 0u64), q4df_at(bvc_in, 0u64), q4df_at(bkn, 0u64), k_cache, v_cache, ctx_len, qh, kvh, hd, 0u32, win, theta, eps)?
+        e.barrier()?
+        pipes.block_qk_norm_rope(e, q4df_at(bq, 0u64), q4df_at(bkb, 0u64), q4df_at(bqn, 0u64), q4df_at(bkn, 0u64), n_blk, qh, kvh, hd, ctx_len, win, theta, eps)?
+        e.barrier()?
+        pipes.swa_gqa_attn(e, q4df_at(bq, 0u64), q4df_at(bkb, 0u64), q4df_at(bvb, 0u64), k_cache, v_cache, q4df_at(bout, 0u64), qh, kvh, hd, ctx_len, n_blk, win)?
+        e.submit()?
+        let _ = e.wait()?
+
+        let got = df_t_read_f32s(bout, q_in.len())?
+        let q_rot = df_t_read_f32s(bq, q_in.len())?
+        let kb_rot = df_t_read_f32s(bkb, kb_in.len())?
+        let kc_raw: Vec<u8> = Vec.filled((win * kvh * hd).to_u64() * 2u64, 0u8)
+        let vc_raw: Vec<u8> = Vec.filled((win * kvh * hd).to_u64() * 2u64, 0u8)
+        k_cache.read(0u64, mut kc_raw)?
+        v_cache.read(0u64, mut vc_raw)?
+
+        let scale = 1.0 / std.f64.sqrt(hd.to_f64())
+        let gsz = qh / kvh
+        for r in 0u32..n_blk {
+            let pos_q = ctx_len + r
+            let ctx_start = if pos_q + 1u32 > win { pos_q + 1u32 - win } else { 0u32 }
+            for h in 0u32..qh {
+                let kh = h / gsz
+                let scores: Vec<f64> = []
+                let max_s = -1e30
+                // Context keys
+                for p in ctx_start..ctx_len {
+                    let slot = p % win
+                    let dot = 0.0
+                    for d in 0u32..hd {
+                        let qv = q_rot[((r * qh + h) * hd + d).to_u64()].to_f64()
+                        let kv_off = ((slot * kvh + kh) * hd + d).to_u64() * 2u64
+                        let kv = f32.from_bits(std.bytes.load_u16_le(kc_raw, kv_off).to_u32() << 16u32).to_f64()
+                        dot += qv * kv
+                    }
+                    let s = dot * scale
+                    if s > max_s { max_s = s }
+                    scores.push(s)
+                }
+                // Ephemeral block keys [0..=r]
+                for b in 0u32..(r + 1u32) {
+                    let dot = 0.0
+                    for d in 0u32..hd {
+                        let qv = q_rot[((r * qh + h) * hd + d).to_u64()].to_f64()
+                        let kv = kb_rot[((b * kvh + kh) * hd + d).to_u64()].to_f64()
+                        dot += qv * kv
+                    }
+                    let s = dot * scale
+                    if s > max_s { max_s = s }
+                    scores.push(s)
+                }
+                let sum_e = 0.0
+                for s in scores { sum_e += std.f64.exp(s - max_s) }
+                for d in 0u32..hd {
+                    let acc = 0.0
+                    let idx = 0u64
+                    for p in ctx_start..ctx_len {
+                        let slot = p % win
+                        let v_off = ((slot * kvh + kh) * hd + d).to_u64() * 2u64
+                        let vv = f32.from_bits(std.bytes.load_u16_le(vc_raw, v_off).to_u32() << 16u32).to_f64()
+                        acc += std.f64.exp(scores[idx] - max_s) / sum_e * vv
+                        idx += 1u64
+                    }
+                    for b in 0u32..(r + 1u32) {
+                        let vv = vb_in[((b * kvh + kh) * hd + d).to_u64()].to_f64()
+                        acc += std.f64.exp(scores[idx] - max_s) / sum_e * vv
+                        idx += 1u64
+                    }
+                    let gval = got[((r * qh + h) * hd + d).to_u64()].to_f64()
+                    assert df_t_abs(gval - acc) < 0.0005
+                }
+            }
+        }
+    }
+}
+
+test "q4 dflash: topk16 matches exact CPU sort with deterministic tie breaking" {
+    provide { GpuSys, std.sys.Host } {
+        let g = Gpu.open()?
+        let pipes = Q4DFlashPipes.open(g)?
+        let nv = 5000u32
+        let n_rows = 3u32
+        let k = 16u32
+
+        let logits: Vec<f32> = Vec.with_capacity<f32>((n_rows * nv).to_u64())
+        for r in 0u32..n_rows {
+            for i in 0u32..nv {
+                // Inject deterministic ties and clear peaks.
+                let v = if i == 100u32 || i == 4000u32 { 9.5f32 + r.to_f32() }
+                    else if i == 2500u32 { 12.0f32 + r.to_f32() }
+                    else { ((i * 37u32 + r * 13u32) % 97u32).to_f32() * 0.05f32 }
+                logits.push(v)
+            }
+        }
+
+        let bl = g.buffer(logits.len() * 4u64)?
+        let bpv = g.buffer((n_rows * 64u32 * k).to_u64() * 4u64)?
+        let bpi = g.buffer((n_rows * 64u32 * k).to_u64() * 4u64)?
+        let boi = g.buffer((n_rows * k).to_u64() * 4u64)?
+        let bov = g.buffer((n_rows * k).to_u64() * 4u64)?
+        defer { bl.release(); bpv.release(); bpi.release(); boi.release(); bov.release() }
+        bl.write(0u64, df_t_f32_to_bytes(logits))?
+
+        let e = g.begin()?
+        pipes.topk(e, q4df_at(bl, 0u64), bpv, bpi, boi, bov, nv, n_rows, k)?
+        e.submit()?
+        let _ = e.wait()?
+
+        let iraw: Vec<u8> = Vec.filled((n_rows * k).to_u64() * 4u64, 0u8)
+        let vraw: Vec<u8> = Vec.filled((n_rows * k).to_u64() * 4u64, 0u8)
+        boi.read(0u64, mut iraw)?
+        bov.read(0u64, mut vraw)?
+
+        for r in 0u32..n_rows {
+            // Check exact top 3: 2500 (12+r), then 100 (9.5+r), then 4000 (9.5+r).
+            let id0 = std.bytes.load_u32_le(iraw, (r * k).to_u64() * 4u64)
+            let id1 = std.bytes.load_u32_le(iraw, (r * k + 1u32).to_u64() * 4u64)
+            let id2 = std.bytes.load_u32_le(iraw, (r * k + 2u32).to_u64() * 4u64)
+            assert id0 == 2500u32
+            assert id1 == 100u32
+            assert id2 == 4000u32
+            // Verify strictly sorted descending (ties broken by lower ID).
+            for j in 0u32..(k - 1u32) {
+                let ia = std.bytes.load_u32_le(iraw, (r * k + j).to_u64() * 4u64)
+                let ib = std.bytes.load_u32_le(iraw, (r * k + j + 1u32).to_u64() * 4u64)
+                let va = f32.from_bits(std.bytes.load_u32_le(vraw, (r * k + j).to_u64() * 4u64))
+                let vb = f32.from_bits(std.bytes.load_u32_le(vraw, (r * k + j + 1u32).to_u64() * 4u64))
+                assert va > vb || (va == vb && ia < ib)
+            }
+        }
+    }
+}
+
+test "q4 dflash: real Qwen4-35B-A3B-Dflash2 graph runs append_context and forward_raw cleanly" {
+    provide { GpuSys, std.sys.Host } {
+        let dir = "models/Qwen4-35B-A3B-Dflash2"
+        let exists = try { std.sys.Fs.exists("$dir/model.safetensors")? } catch { _ => false }
+        if !exists { return }
+        let g = Gpu.open()?
+        let m = Q4DFlashModel.open(g, dir)?
+        let df = Q4DFlashGraph.open(g, move m, 16u32)?
+        defer { df.close() }
+
+        let hs = df.model.config.hidden_size.to_u64()
+        let fc_in = df.model.config.target_layer_ids.len() * hs
+        let aux_rows = 4u64
+        let aux_vals: Vec<f32> = Vec.with_capacity<f32>(aux_rows * fc_in)
+        for i in 0u64..(aux_rows * fc_in) {
+            aux_vals.push(((i % 19u64).to_f32() - 9.0f32) * 0.01f32)
+        }
+        let aux_buf = g.buffer(aux_vals.len() * 4u64)?
+        defer { aux_buf.release() }
+        aux_buf.write(0u64, df_t_f32_to_bytes(aux_vals))?
+
+        df.append_context(aux_buf, 0u32, aux_rows.to_u32())?
+        assert df.ctx_len == 4u32
+
+        let bs = df.model.config.block_size.to_u64()
+        let emb: Vec<f32> = Vec.with_capacity<f32>(bs * hs)
+        for i in 0u64..(bs * hs) {
+            emb.push(((i % 23u64).to_f32() - 11.0f32) * 0.01f32)
+        }
+        let out = df.forward_raw(emb, df.ctx_len)?
+        assert out.len() == bs * hs
+        let non_zero = 0u64
+        for v in out {
+            assert std.f32.is_finite(v)
+            if v != 0.0f32 { non_zero += 1u64 }
+        }
+        assert non_zero > 0u64
+    }
+}

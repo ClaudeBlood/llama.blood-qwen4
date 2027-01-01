@@ -1,0 +1,175 @@
+/// Pipeline bundle and encoders for Qwen4 DFlash2 Metal kernels.
+namespace bcpp
+
+@derive(Copy)
+pub struct Q4DFlashPipes {
+    priv rmsnorm: Pipe
+    priv gemv_bf16: Pipe
+    priv gemm_bf16: Pipe
+    priv grouped_conv: Pipe
+    priv qk_norm_rope: Pipe
+    priv swa_gqa_attn: Pipe
+    priv swiglu: Pipe
+    priv topk_part: Pipe
+    priv topk_final: Pipe
+}
+
+pub fn Q4DFlashPipes.open(g: Gpu) -> Q4DFlashPipes needs { GpuSys } fails { GpuError } {
+    let empty: [u32] = []
+    Q4DFlashPipes {
+        rmsnorm: g.pipeline("q4df_rmsnorm_bf16", empty)?,
+        gemv_bf16: g.pipeline("q4df_gemv_bf16", empty)?,
+        gemm_bf16: g.pipeline("q4df_gemm_bf16", empty)?,
+        grouped_conv: g.pipeline("q4df_grouped_conv", empty)?,
+        qk_norm_rope: g.pipeline("q4df_qk_norm_rope", empty)?,
+        swa_gqa_attn: g.pipeline("q4df_swa_gqa_attn", empty)?,
+        swiglu: g.pipeline("q4df_swiglu", empty)?,
+        topk_part: g.pipeline("q4df_topk16_part", empty)?,
+        topk_final: g.pipeline("q4df_topk16_final", empty)?,
+    }
+}
+
+priv fn q4df_at(buf: Buf, off: u64) -> At { At { buf: buf, off: off } }
+
+priv fn q4df_ref_at(r: Q4TensorRef, windows: [Q4Window]) -> At fails { GpuError } {
+    r.at(windows)?
+}
+
+pub fn Q4DFlashPipes.rmsnorm(
+    p: Q4DFlashPipes, e: Enc,
+    x: At, w: At, res: At, y: At,
+    n_rows: u32, dim: u32, eps: f32, add_res: bool,
+) needs { GpuSys } fails { GpuError } {
+    let flag = if add_res { 1u32 } else { 0u32 }
+    e.pipe(p.rmsnorm)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, w.buf, w.off)?
+    e.buf(2, res.buf, res.off)?
+    e.buf(3, y.buf, y.off)?
+    e.params(4, [n_rows, dim, eps.to_bits(), flag])?
+    e.dispatch([n_rows, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+pub fn Q4DFlashPipes.linear_bf16(
+    p: Q4DFlashPipes, e: Enc,
+    w: At, x: At, y: At,
+    n_rows: u32, n_in: u32, n_out: u32,
+) needs { GpuSys } fails { GpuError } {
+    if n_rows <= 8u32 {
+        e.pipe(p.gemv_bf16)?
+        e.buf(0, w.buf, w.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, y.buf, y.off)?
+        e.params(3, [n_rows, n_in, n_out])?
+        e.dispatch([(n_out + 3u32) / 4u32, 1u32, 1u32], [128u32, 1u32, 1u32])?
+    } else {
+        e.pipe(p.gemm_bf16)?
+        e.buf(0, w.buf, w.off)?
+        e.buf(1, x.buf, x.off)?
+        e.buf(2, y.buf, y.off)?
+        e.params(3, [n_rows, n_in, n_out])?
+        e.dispatch([(n_out + 15u32) / 16u32, (n_rows + 15u32) / 16u32, 1u32], [16u32, 16u32, 1u32])?
+    }
+}
+
+pub fn Q4DFlashPipes.grouped_conv(
+    p: Q4DFlashPipes, e: Enc,
+    x: At, delta: At, base_k: At, out: At,
+    n_rows: u32, hidden_size: u32, block_size: u32, num_groups: u32, group_size: u32, side: u32,
+) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.grouped_conv)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, delta.buf, delta.off)?
+    e.buf(2, base_k.buf, base_k.off)?
+    e.buf(3, out.buf, out.off)?
+    e.params(4, [n_rows, hidden_size, block_size, num_groups, group_size, side])?
+    e.dispatch([(hidden_size + 63u32) / 64u32, n_rows, 1u32], [64u32, 1u32, 1u32])?
+}
+
+pub fn Q4DFlashPipes.ctx_kv_norm_rope(
+    p: Q4DFlashPipes, e: Enc,
+    k_in: At, v_in: At, k_norm: At, k_cache: Buf, v_cache: Buf,
+    n_rows: u32, q_heads: u32, kv_heads: u32, head_dim: u32,
+    pos0: u32, window: u32, rope_theta: f32, eps: f32,
+) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.qk_norm_rope)?
+    e.buf(0, k_in.buf, k_in.off)?
+    e.buf(1, k_in.buf, k_in.off)?
+    e.buf(2, v_in.buf, v_in.off)?
+    e.buf(3, k_norm.buf, k_norm.off)?
+    e.buf(4, k_norm.buf, k_norm.off)?
+    e.buf(5, k_cache, 0u64)?
+    e.buf(6, v_cache, 0u64)?
+    e.params(7, [n_rows, q_heads, kv_heads, head_dim, pos0, window, rope_theta.to_bits(), eps.to_bits(), 0u32])?
+    e.dispatch([kv_heads, n_rows, 1u32], [32u32, 1u32, 1u32])?
+}
+
+pub fn Q4DFlashPipes.block_qk_norm_rope(
+    p: Q4DFlashPipes, e: Enc,
+    q_buf: At, k_buf: At, q_norm: At, k_norm: At,
+    n_rows: u32, q_heads: u32, kv_heads: u32, head_dim: u32,
+    pos0: u32, window: u32, rope_theta: f32, eps: f32,
+) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.qk_norm_rope)?
+    e.buf(0, q_buf.buf, q_buf.off)?
+    e.buf(1, k_buf.buf, k_buf.off)?
+    e.buf(2, k_buf.buf, k_buf.off)?
+    e.buf(3, q_norm.buf, q_norm.off)?
+    e.buf(4, k_norm.buf, k_norm.off)?
+    e.buf(5, q_buf.buf, q_buf.off)?
+    e.buf(6, k_buf.buf, k_buf.off)?
+    e.params(7, [n_rows, q_heads, kv_heads, head_dim, pos0, window, rope_theta.to_bits(), eps.to_bits(), 1u32])?
+    e.dispatch([q_heads + kv_heads, n_rows, 1u32], [32u32, 1u32, 1u32])?
+}
+
+pub fn Q4DFlashPipes.swa_gqa_attn(
+    p: Q4DFlashPipes, e: Enc,
+    q_blk: At, k_blk: At, v_blk: At, k_cache: Buf, v_cache: Buf, out: At,
+    q_heads: u32, kv_heads: u32, head_dim: u32, ctx_len: u32, n_block: u32, window: u32,
+) needs { GpuSys } fails { GpuError } {
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    e.pipe(p.swa_gqa_attn)?
+    e.buf(0, q_blk.buf, q_blk.off)?
+    e.buf(1, k_blk.buf, k_blk.off)?
+    e.buf(2, v_blk.buf, v_blk.off)?
+    e.buf(3, k_cache, 0u64)?
+    e.buf(4, v_cache, 0u64)?
+    e.buf(5, out.buf, out.off)?
+    e.params(6, [q_heads, kv_heads, head_dim, ctx_len, n_block, window, scale.to_bits()])?
+    e.dispatch([q_heads, n_block, 1u32], [128u32, 1u32, 1u32])?
+}
+
+pub fn Q4DFlashPipes.swiglu(
+    p: Q4DFlashPipes, e: Enc,
+    gate: At, up: At, out: At, n_elem: u32,
+) needs { GpuSys } fails { GpuError } {
+    let n4 = n_elem / 4u32
+    e.pipe(p.swiglu)?
+    e.buf(0, gate.buf, gate.off)?
+    e.buf(1, up.buf, up.off)?
+    e.buf(2, out.buf, out.off)?
+    e.params(3, [n4])?
+    e.dispatch([(n4 + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+pub fn Q4DFlashPipes.topk(
+    p: Q4DFlashPipes, e: Enc,
+    logits: At, part_val: Buf, part_idx: Buf, out_idx: Buf, out_val: Buf,
+    n_vocab: u32, n_rows: u32, k: u32,
+) needs { GpuSys } fails { GpuError } {
+    let n_parts = 64u32
+    e.pipe(p.topk_part)?
+    e.buf(0, logits.buf, logits.off)?
+    e.buf(1, part_val, 0u64)?
+    e.buf(2, part_idx, 0u64)?
+    e.params(3, [n_vocab, n_parts, n_rows, k])?
+    e.dispatch([n_parts, n_rows, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+    e.pipe(p.topk_final)?
+    e.buf(0, part_val, 0u64)?
+    e.buf(1, part_idx, 0u64)?
+    e.buf(2, out_idx, 0u64)?
+    e.buf(3, out_val, 0u64)?
+    e.params(4, [n_vocab, n_parts, n_rows, k])?
+    e.dispatch([1u32, n_rows, 1u32], [256u32, 1u32, 1u32])?
+}

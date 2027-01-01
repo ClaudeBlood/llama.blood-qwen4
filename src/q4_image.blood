@@ -1,0 +1,349 @@
+/// Qwen4 image decoding (ImageIO bridge on macOS), smart resize, antialiased bicubic resize,
+/// and CHW normalization for the Qwen3-VL vision encoder.
+/// Resize math ported from `llama.cpp/tools/mtmd/mtmd-image.cpp` (MIT).
+namespace bcpp
+
+/// Decoded RGB8 image in row-major `[height, width, 3]` order.
+pub struct Q4ImageRgb {
+    pub width: u32
+    pub height: u32
+    pub rgb: Vec<u8>
+}
+
+/// Preprocessed image ready for the Qwen4 ViT (`pixels_chw` is planar `[3, height, width]` f32).
+pub struct Q4VisionImage {
+    pub width: u32
+    pub height: u32
+    pub nx: u32
+    pub ny: u32
+    pub n_patches: u32
+    pub n_tokens: u32
+    pub pixels_chw: Vec<f32>
+    pub digest: [u8; 32]
+}
+
+priv fn q4_round_by_factor(x: f64, factor: u32) -> u32 {
+    let f = factor.to_f64()
+    let r = std.f64.round_ties_even(x / f)
+    if r < 1.0 { return factor }
+    r.to_u32() * factor
+}
+
+priv fn q4_floor_by_factor(x: f64, factor: u32) -> u32 {
+    let f = factor.to_f64()
+    let r = std.f64.floor(x / f)
+    if r < 1.0 { return factor }
+    r.to_u32() * factor
+}
+
+priv fn q4_ceil_by_factor(x: f64, factor: u32) -> u32 {
+    let f = factor.to_f64()
+    let r = std.f64.ceil(x / f)
+    if r < 1.0 { return factor }
+    r.to_u32() * factor
+}
+
+/// Preserves aspect ratio while aligning dimensions to `factor = patch_size * merge_size`
+/// and clamping total pixels to `[min_tokens * factor^2, max_tokens * factor^2]`.
+/// Matches `llama.cpp`'s `calc_size_preserved_ratio` with banker's rounding (`round_ties_even`).
+pub fn q4_smart_resize(
+    w: u32,
+    h: u32,
+    patch_size: u32,
+    merge_size: u32,
+    min_tokens: u32,
+    max_tokens: u32,
+) -> (u32, u32) fails { GpuError } {
+    if w == 0u32 || h == 0u32 {
+        fail GpuError { message: "q4_image: image dimensions must be > 0" }
+    }
+    if patch_size == 0u32 || merge_size == 0u32 {
+        fail GpuError { message: "q4_image: patch_size and merge_size must be > 0" }
+    }
+    let factor = patch_size * merge_size
+    let factor_sq = factor.to_u64() * factor.to_u64()
+    let min_pixels = min_tokens.to_u64() * factor_sq
+    let max_pixels = max_tokens.to_u64() * factor_sq
+    if max_pixels > 0u64 && min_pixels > max_pixels {
+        fail GpuError { message: "q4_image: min_tokens ($min_tokens) > max_tokens ($max_tokens)" }
+    }
+
+    let w_bar = q4_round_by_factor(w.to_f64(), factor)
+    let h_bar = q4_round_by_factor(h.to_f64(), factor)
+    if w_bar < factor { w_bar = factor }
+    if h_bar < factor { h_bar = factor }
+
+    let area_bar = w_bar.to_u64() * h_bar.to_u64()
+    let area_in = w.to_f64() * h.to_f64()
+    if max_pixels > 0u64 && area_bar > max_pixels {
+        let beta = std.f64.pow(area_in / max_pixels.to_f64(), 0.5)
+        w_bar = q4_floor_by_factor(w.to_f64() / beta, factor)
+        h_bar = q4_floor_by_factor(h.to_f64() / beta, factor)
+    } else if min_pixels > 0u64 && area_bar < min_pixels {
+        let beta = std.f64.pow(min_pixels.to_f64() / area_in, 0.5)
+        w_bar = q4_ceil_by_factor(w.to_f64() * beta, factor)
+        h_bar = q4_ceil_by_factor(h.to_f64() * beta, factor)
+    }
+    (w_bar, h_bar)
+}
+
+priv fn q4_bicubic_kernel(dist: f64) -> f64 {
+    let x = std.f64.abs(dist)
+    // Pillow / PyTorch antialiased Catmull-Rom cubic kernel (a = -0.5).
+    let a = -0.5
+    if x < 1.0 {
+        return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
+    }
+    if x < 2.0 {
+        return (((x - 5.0) * x + 8.0) * x - 4.0) * a
+    }
+    0.0
+}
+
+priv struct Q4FilterTap {
+    start: u32
+    weights: Vec<f64>
+}
+
+priv fn q4_build_bicubic_taps(in_size: u32, out_size: u32) -> Vec<Q4FilterTap> {
+    let scale = in_size.to_f64() / out_size.to_f64()
+    let filter_scale = if scale > 1.0 { scale } else { 1.0 }
+    let support = 2.0 * filter_scale
+    let taps: Vec<Q4FilterTap> = Vec.with_capacity<Q4FilterTap>(out_size.to_u64())
+    for i in 0u32..out_size {
+        let center = (i.to_f64() + 0.5) * scale
+        let lo_f = std.f64.floor(center - support + 0.5)
+        let hi_f = std.f64.floor(center + support + 0.5)
+        let lo = if lo_f < 0.0 { 0i32 } else { lo_f.to_i32() }
+        let hi = if hi_f > in_size.to_f64() { in_size.to_i32() } else { hi_f.to_i32() }
+        if hi <= lo {
+            let clamped = if lo >= in_size.to_i32() { in_size - 1u32 } else { lo.to_u32() }
+            taps.push(Q4FilterTap { start: clamped, weights: [1.0] })
+        } else {
+            let ws: Vec<f64> = Vec.with_capacity<f64>((hi - lo).to_u64())
+            let wsum: f64 = 0.0
+            for j in lo..hi {
+                let d = (j.to_f64() + 0.5 - center) / filter_scale
+                let w = q4_bicubic_kernel(d)
+                ws.push(w)
+                wsum += w
+            }
+            if wsum != 0.0 {
+                let inv = 1.0 / wsum
+                for k in 0u64..ws.len() {
+                    ws[k] = ws[k] * inv
+                }
+            }
+            taps.push(Q4FilterTap { start: lo.to_u32(), weights: ws })
+        }
+    }
+    taps
+}
+
+priv fn q4_clamp_u8(v: f64) -> u8 {
+    let r = std.f64.round(v)
+    if r <= 0.0 { return 0u8 }
+    if r >= 255.0 { return 255u8 }
+    r.to_u8()
+}
+
+/// Separable antialiased bicubic resize (Pillow `Image.BICUBIC`, `a = -0.5`) on RGB8 images.
+pub fn q4_resize_bicubic_rgb(img: Q4ImageRgb, dst_w: u32, dst_h: u32) -> Q4ImageRgb fails { GpuError } {
+    if img.width == 0u32 || img.height == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+        fail GpuError { message: "q4_image: resize dimensions must be > 0" }
+    }
+    let want_src = img.width.to_u64() * img.height.to_u64() * 3u64
+    if img.rgb.len() != want_src {
+        fail GpuError { message: "q4_image: expected $want_src RGB bytes, got ${img.rgb.len()}" }
+    }
+    if img.width == dst_w && img.height == dst_h {
+        return Q4ImageRgb { width: dst_w, height: dst_h, rgb: img.rgb.clone() }
+    }
+
+    let x_taps = q4_build_bicubic_taps(img.width, dst_w)
+    let y_taps = q4_build_bicubic_taps(img.height, dst_h)
+
+    // Horizontal pass into f32 scratch [src_h, dst_w, 3].
+    let tmp: Vec<f32> = Vec.with_capacity<f32>(img.height.to_u64() * dst_w.to_u64() * 3u64)
+    let src_stride = img.width.to_u64() * 3u64
+    for y in 0u64..img.height.to_u64() {
+        let row_base = y * src_stride
+        for x in 0u64..dst_w.to_u64() {
+            let tap = x_taps[x]
+            let r: f64 = 0.0
+            let g: f64 = 0.0
+            let b: f64 = 0.0
+            for k in 0u64..tap.weights.len() {
+                let w = tap.weights[k]
+                let si = row_base + (tap.start.to_u64() + k) * 3u64
+                r += img.rgb[si].to_f64() * w
+                g += img.rgb[si + 1u64].to_f64() * w
+                b += img.rgb[si + 2u64].to_f64() * w
+            }
+            tmp.push(r.to_f32())
+            tmp.push(g.to_f32())
+            tmp.push(b.to_f32())
+        }
+    }
+
+    // Vertical pass into u8 RGB [dst_h, dst_w, 3].
+    let out: Vec<u8> = Vec.with_capacity<u8>(dst_h.to_u64() * dst_w.to_u64() * 3u64)
+    let tmp_stride = dst_w.to_u64() * 3u64
+    for y in 0u64..dst_h.to_u64() {
+        let tap = y_taps[y]
+        for x in 0u64..dst_w.to_u64() {
+            let r: f64 = 0.0
+            let g: f64 = 0.0
+            let b: f64 = 0.0
+            for k in 0u64..tap.weights.len() {
+                let w = tap.weights[k]
+                let ti = (tap.start.to_u64() + k) * tmp_stride + x * 3u64
+                r += tmp[ti].to_f64() * w
+                g += tmp[ti + 1u64].to_f64() * w
+                b += tmp[ti + 2u64].to_f64() * w
+            }
+            out.push(q4_clamp_u8(r))
+            out.push(q4_clamp_u8(g))
+            out.push(q4_clamp_u8(b))
+        }
+    }
+    Q4ImageRgb { width: dst_w, height: dst_h, rgb: out }
+}
+
+/// Resizes and normalizes an RGB8 image into planar CHW `[3, H, W]` f32 for Qwen4 ViT.
+pub fn q4_preprocess_image(
+    img: Q4ImageRgb,
+    patch_size: u32,
+    merge_size: u32,
+    min_tokens: u32,
+    max_tokens: u32,
+    mean: [f32; 3],
+    std_vals: [f32; 3],
+) -> Q4VisionImage fails { GpuError } {
+    for c in 0u64..3u64 {
+        if std_vals[c] <= 0.0f32 {
+            fail GpuError { message: "q4_image: image_std[$c] must be > 0" }
+        }
+    }
+    let (dst_w, dst_h) = q4_smart_resize(img.width, img.height, patch_size, merge_size, min_tokens, max_tokens)?
+    let resized = q4_resize_bicubic_rgb(img, dst_w, dst_h)?
+    let factor = patch_size * merge_size
+    let nx = dst_w / factor
+    let ny = dst_h / factor
+    let n_patches = (dst_w / patch_size) * (dst_h / patch_size)
+    let n_tokens = nx * ny
+    let n_px = dst_w.to_u64() * dst_h.to_u64()
+    let pixels: Vec<f32> = Vec.with_capacity<f32>(n_px * 3u64)
+
+    for c in 0u64..3u64 {
+        let m = mean[c].to_f64()
+        let inv_s = 1.0 / std_vals[c].to_f64()
+        for i in 0u64..n_px {
+            let v = (resized.rgb[i * 3u64 + c].to_f64() / 255.0 - m) * inv_s
+            pixels.push(v.to_f32())
+        }
+    }
+
+    let hash_in: Vec<u8> = Vec.with_capacity<u8>(16u64 + resized.rgb.len())
+    hash_in.push_u32_le(dst_w)
+    hash_in.push_u32_le(dst_h)
+    hash_in.push_u32_le(patch_size)
+    hash_in.push_u32_le(merge_size)
+    for b in resized.rgb { hash_in.push(b) }
+    let digest = std.hash.blake3(hash_in)
+
+    Q4VisionImage {
+        width: dst_w,
+        height: dst_h,
+        nx: nx,
+        ny: ny,
+        n_patches: n_patches,
+        n_tokens: n_tokens,
+        pixels_chw: pixels,
+        digest: digest,
+    }
+}
+
+/// Decodes encoded image bytes (PNG, JPEG, WebP, HEIC, etc.) to RGB8 using macOS ImageIO.
+pub fn q4_load_image_bytes(raw: [u8]) -> Q4ImageRgb needs { GpuSys } fails { GpuError } {
+    if raw.is_empty() { fail GpuError { message: "q4_image: empty image buffer" } }
+    let (w, h) = gpu_image_probe(raw)?
+    let byte_len = w.to_u64() * h.to_u64() * 3u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(byte_len)
+    for _ in 0u64..byte_len { buf.push(0u8) }
+    let (dw, dh) = gpu_image_decode_rgb(raw, mut buf)?
+    if dw != w || dh != h {
+        fail GpuError { message: "q4_image: decoded size ${dw}x${dh} != probed ${w}x${h}" }
+    }
+    Q4ImageRgb { width: dw, height: dh, rgb: buf }
+}
+
+/// Reads and decodes an image file to RGB8 using macOS ImageIO.
+pub fn q4_load_image_file(path: str) -> Q4ImageRgb needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "q4_image: cannot read $path" }
+    }
+    q4_load_image_bytes(raw)?
+}
+
+priv fn q4_b64_val(c: u8) -> i32 {
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_i32() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_i32() + 26i32 }
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() + 52i32 }
+    if c == '+' { return 62i32 }
+    if c == '/' { return 63i32 }
+    -1i32
+}
+
+/// Decodes RFC 4648 standard base64, ignoring ASCII whitespace and rejecting invalid characters or lengths.
+pub fn q4_base64_decode(s: str) -> Vec<u8> fails { GpuError } {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity<u8>((raw.len() / 4u64) * 3u64 + 3u64)
+    let buf: [u32; 4] = [0u32; 4]
+    let n: u64 = 0u64
+    let pad: u32 = 0u32
+    let saw_pad = false
+    for b in raw {
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { continue }
+        if b == '=' {
+            if n < 2u64 || pad >= 2u32 { fail GpuError { message: "q4_image: invalid base64 padding" } }
+            saw_pad = true
+            buf[n] = 0u32
+            n += 1u64
+            pad += 1u32
+        } else {
+            if saw_pad { fail GpuError { message: "q4_image: data after base64 padding" } }
+            let v = q4_b64_val(b)
+            if v < 0i32 { fail GpuError { message: "q4_image: invalid base64 character" } }
+            buf[n] = v.to_u32()
+            n += 1u64
+        }
+        if n == 4u64 {
+            let triple = (buf[0] << 18) | (buf[1] << 12) | (buf[2] << 6) | buf[3]
+            out.push(((triple >> 16) & 0xFFu32).to_u8())
+            if pad < 2u32 { out.push(((triple >> 8) & 0xFFu32).to_u8()) }
+            if pad < 1u32 { out.push((triple & 0xFFu32).to_u8()) }
+            n = 0u64
+            pad = 0u32
+        }
+    }
+    if n != 0u64 {
+        fail GpuError { message: "q4_image: truncated base64 payload" }
+    }
+    out
+}
+
+/// Decodes a `data:image/<subtype>;base64,<payload>` URL into raw image bytes.
+pub fn q4_parse_data_url_bytes(url: str) -> Vec<u8> fails { GpuError } {
+    if !url.starts_with("data:image/") {
+        fail GpuError { message: "q4_image: only data:image/...;base64,... URLs are supported" }
+    }
+    let comma = std.text.find(url, ",") catch {
+        std.NotFound { .. } => fail GpuError { message: "q4_image: malformed image data URL (missing comma)" }
+    }
+    let header = url[0..comma].clone()
+    if !header.ends_with(";base64") {
+        fail GpuError { message: "q4_image: image data URL must be base64-encoded" }
+    }
+    q4_base64_decode(url[(comma + 1u64)..url.len()].clone())?
+}

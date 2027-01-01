@@ -12,6 +12,9 @@ static inline void q4_sb_dot4(float4 w, const device float *x, uint n_in, uint k
     if (Q4_NR > 2) s[2] += dot(w, float4(*(const device packed_float4 *)(x + 2UL * n_in + k)));
     if (Q4_NR > 3) s[3] += dot(w, float4(*(const device packed_float4 *)(x + 3UL * n_in + k)));
     if (Q4_NR > 4) s[4] += dot(w, float4(*(const device packed_float4 *)(x + 4UL * n_in + k)));
+    if (Q4_NR > 5) s[5] += dot(w, float4(*(const device packed_float4 *)(x + 5UL * n_in + k)));
+    if (Q4_NR > 6) s[6] += dot(w, float4(*(const device packed_float4 *)(x + 6UL * n_in + k)));
+    if (Q4_NR > 7) s[7] += dot(w, float4(*(const device packed_float4 *)(x + 7UL * n_in + k)));
 }
 
 // Helper: dot one unpacked float4 weight vector against Q4_NR rows staged in threadgroup memory.
@@ -115,7 +118,7 @@ kernel void q4_mm_sb_q4_K(
     }
 }
 
-// Q4_K small-batch GEMM for NR = 4, 5: 2-simdgroup split-K (64 threads/TG, zero inner TG barriers)
+// Q4_K small-batch GEMM for NR = 4..8: 2-simdgroup split-K (64 threads/TG, zero inner TG barriers)
 // simdgroup_float8x8 tile O=8, R=8 (padded), K=32. Grid: [(n_out+7)/8, 1, 1].
 // Uses 4.5 KB smem, 57-64 regs, 0 spills, 4x SGs on n_out=2048/512 vs O=16 NSG=1.
 template <uint Q4_NR>
@@ -179,8 +182,9 @@ kernel void q4_mm_sb_mma_q4_K(
             const uint k0 = ib * 256u + sp * 64u;
 
             *(threadgroup float4 *)(xs + xr0 * 36u + xc) = float4(*(const device packed_float4 *)(xrow0 + k0));
-            if (Q4_NR > 4u) {
-                xs[4u * 36u + lane] = x[4UL * p.n_in + k0 + lane];
+            if (Q4_NR > 4u && (xr0 + 4u) < Q4_NR) {
+                *(threadgroup float4 *)(xs + (xr0 + 4u) * 36u + xc) =
+                    float4(*(const device packed_float4 *)(x + ulong(xr0 + 4u) * p.n_in + k0 + xc));
             }
             {
                 const float ds = d * float(sv & 0xFFu), ms = dm * float(mv & 0xFFu);
@@ -199,8 +203,9 @@ kernel void q4_mm_sb_mma_q4_K(
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
             *(threadgroup float4 *)(xs + xr0 * 36u + xc) = float4(*(const device packed_float4 *)(xrow0 + k0 + 32u));
-            if (Q4_NR > 4u) {
-                xs[4u * 36u + lane] = x[4UL * p.n_in + k0 + 32u + lane];
+            if (Q4_NR > 4u && (xr0 + 4u) < Q4_NR) {
+                *(threadgroup float4 *)(xs + (xr0 + 4u) * 36u + xc) =
+                    float4(*(const device packed_float4 *)(x + ulong(xr0 + 4u) * p.n_in + k0 + 32u + xc));
             }
             {
                 const float ds = d * float(sv >> 8), ms = dm * float(mv >> 8);
@@ -392,8 +397,9 @@ kernel void q4_mm_sb_q4_K_hc_mix(
         if (Q4_NR >= 4u || xr < Q4_NR) {
             *(threadgroup float4 *)(xs + xr * 36u + xc) = float4(*(const device packed_float4 *)(hc_lo + ulong(xr) * p.n_in + k0 + xc));
         }
-        if (Q4_NR > 4u) {
-            xs[4u * 36u + lane] = hc_lo[4UL * p.n_in + k0 + lane];
+        if (Q4_NR > 4u && (xr + 4u) < Q4_NR) {
+            *(threadgroup float4 *)(xs + (xr + 4u) * 36u + xc) =
+                float4(*(const device packed_float4 *)(hc_lo + ulong(xr + 4u) * p.n_in + k0 + xc));
         }
         {
             const float ds = d * float(sv & 0xFFu), ms = dm * float(mv & 0xFFu);
@@ -415,8 +421,9 @@ kernel void q4_mm_sb_q4_K_hc_mix(
         if (Q4_NR >= 4u || xr < Q4_NR) {
             *(threadgroup float4 *)(xs + xr * 36u + xc) = float4(*(const device packed_float4 *)(hc_lo + ulong(xr) * p.n_in + k0 + 32u + xc));
         }
-        if (Q4_NR > 4u) {
-            xs[4u * 36u + lane] = hc_lo[4UL * p.n_in + k0 + 32u + lane];
+        if (Q4_NR > 4u && (xr + 4u) < Q4_NR) {
+            *(threadgroup float4 *)(xs + (xr + 4u) * 36u + xc) =
+                float4(*(const device packed_float4 *)(hc_lo + ulong(xr + 4u) * p.n_in + k0 + 32u + xc));
         }
         {
             const float ds = d * float(sv >> 8), ms = dm * float(mv >> 8);
@@ -620,8 +627,9 @@ kernel void q4_mm_sb_mma_q5_K(
             const uint k0 = ib * 256u + sp * 64u;
 
             *(threadgroup float4 *)(xs + xr0 * 36u + xc) = float4(*(const device packed_float4 *)(xrow0 + k0));
-            if (Q4_NR > 4u) {
-                xs[4u * 36u + lane] = x[4UL * p.n_in + k0 + lane];
+            if (Q4_NR > 4u && (xr0 + 4u) < Q4_NR) {
+                *(threadgroup float4 *)(xs + (xr0 + 4u) * 36u + xc) =
+                    float4(*(const device packed_float4 *)(x + ulong(xr0 + 4u) * p.n_in + k0 + xc));
             }
             {
                 const float ds = d * float(sv & 0xFFu), ms = dm * float(mv & 0xFFu);
@@ -640,8 +648,9 @@ kernel void q4_mm_sb_mma_q5_K(
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
             *(threadgroup float4 *)(xs + xr0 * 36u + xc) = float4(*(const device packed_float4 *)(xrow0 + k0 + 32u));
-            if (Q4_NR > 4u) {
-                xs[4u * 36u + lane] = x[4UL * p.n_in + k0 + 32u + lane];
+            if (Q4_NR > 4u && (xr0 + 4u) < Q4_NR) {
+                *(threadgroup float4 *)(xs + (xr0 + 4u) * 36u + xc) =
+                    float4(*(const device packed_float4 *)(x + ulong(xr0 + 4u) * p.n_in + k0 + 32u + xc));
             }
             {
                 const float ds = d * float(sv >> 8), ms = dm * float(mv >> 8);
@@ -736,6 +745,9 @@ kernel void q4_mm_sb_f32(
         if (Q4_NR > 2) s[2] += dot(wv, x4[2UL * n4 + i]);
         if (Q4_NR > 3) s[3] += dot(wv, x4[3UL * n4 + i]);
         if (Q4_NR > 4) s[4] += dot(wv, x4[4UL * n4 + i]);
+        if (Q4_NR > 5) s[5] += dot(wv, x4[5UL * n4 + i]);
+        if (Q4_NR > 6) s[6] += dot(wv, x4[6UL * n4 + i]);
+        if (Q4_NR > 7) s[7] += dot(wv, x4[7UL * n4 + i]);
     }
     threadgroup float sh[Q4_NR][4];
     #pragma clang loop unroll(full)
@@ -771,6 +783,9 @@ Q4_MM_SB_INST_LO(2)
 Q4_MM_SB_INST_LO(3)
 Q4_MM_SB_INST_HI(4)
 Q4_MM_SB_INST_HI(5)
+Q4_MM_SB_INST_HI(6)
+Q4_MM_SB_INST_HI(7)
+Q4_MM_SB_INST_HI(8)
 #undef Q4_MM_SB_INST_LO
 #undef Q4_MM_SB_INST_HI
 
@@ -1456,8 +1471,8 @@ kernel void q4_moe_topk_group_sb(
 {
     threadgroup uint cnt[1024];
     threadgroup uint pos[1024];
-    threadgroup uint all_ids[80];
-    threadgroup uint uniq[80];
+    threadgroup uint all_ids[128];
+    threadgroup uint uniq[128];
     threadgroup uint tg_top_id[8][16];
     threadgroup float tg_top_w[8][16];
 

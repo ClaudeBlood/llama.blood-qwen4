@@ -1,0 +1,144 @@
+namespace bcpp
+
+test "q4 image: smart_resize aligns to factor, clamps tokens, and uses banker rounding" {
+    // Already aligned square within [8, 4096] tokens.
+    let (w1, h1) = q4_smart_resize(512, 512, 16, 2, 8, 4096)?
+    assert w1 == 512 && h1 == 512
+
+    // Banker rounding ties (factor = 32): 48 -> 1.5 -> 2 (64); 80 -> 2.5 -> 2 (64).
+    let (w2, h2) = q4_smart_resize(144, 144, 16, 2, 8, 4096)?
+    assert w2 == 128 && h2 == 128
+    let (w3, h3) = q4_smart_resize(176, 176, 16, 2, 8, 4096)?
+    assert w3 == 192 && h3 == 192
+
+    // Tiny image upscales to meet min_tokens (8 * 32^2 = 8192 pixels).
+    let (w4, h4) = q4_smart_resize(32, 32, 16, 2, 8, 4096)?
+    assert w4 % 32 == 0 && h4 % 32 == 0
+    assert (w4 / 32) * (h4 / 32) >= 8
+
+    // Huge image downscales to fit max_tokens (4096 * 32^2 = 4,194,304 pixels).
+    let (w5, h5) = q4_smart_resize(4096, 2048, 16, 2, 8, 4096)?
+    assert w5 % 32 == 0 && h5 % 32 == 0
+    assert (w5 / 32) * (h5 / 32) <= 4096
+    assert w5 > h5
+
+    // Rejects zero dimensions.
+    let e = try { let _ = q4_smart_resize(0, 64, 16, 2, 8, 4096)?; "none" } catch { GpuError { message } => message }
+    assert e.contains("> 0")
+}
+
+test "q4 image: bicubic resize handles identity, solid color, upscale, and downscale" {
+    // Solid color stays exact across upscale and downscale.
+    let src: Vec<u8> = []
+    for _ in 0u64..(16u64 * 12u64) {
+        src.push(123u8); src.push(45u8); src.push(210u8)
+    }
+    let solid = Q4ImageRgb { width: 16, height: 12, rgb: src }
+    let same = q4_resize_bicubic_rgb(solid.clone(), 16, 12)?
+    assert same.width == 16 && same.height == 12 && same.rgb == solid.rgb
+
+    let up = q4_resize_bicubic_rgb(solid.clone(), 32, 24)?
+    assert up.width == 32 && up.height == 24 && up.rgb.len() == 32u64 * 24u64 * 3u64
+    for i in 0u64..(32u64 * 24u64) {
+        assert up.rgb[i * 3u64] == 123u8
+        assert up.rgb[i * 3u64 + 1u64] == 45u8
+        assert up.rgb[i * 3u64 + 2u64] == 210u8
+    }
+
+    let down = q4_resize_bicubic_rgb(solid, 8, 6)?
+    assert down.width == 8 && down.height == 6 && down.rgb.len() == 8u64 * 6u64 * 3u64
+    assert down.rgb[0] == 123u8 && down.rgb[1] == 45u8 && down.rgb[2] == 210u8
+
+    // Horizontal gradient remains monotonic when resized.
+    let grad: Vec<u8> = []
+    for _y in 0u32..8u32 {
+        for x in 0u32..16u32 {
+            let v = (x * 17u32).to_u8()
+            grad.push(v); grad.push(v); grad.push(v)
+        }
+    }
+    let gi = Q4ImageRgb { width: 16, height: 8, rgb: grad }
+    let gr = q4_resize_bicubic_rgb(gi, 32, 16)?
+    assert gr.rgb[0] < gr.rgb[(31u64) * 3u64]
+    assert gr.rgb[0] <= 10u8 && gr.rgb[31u64 * 3u64] >= 245u8
+}
+
+test "q4 image: preprocess normalizes planar CHW and computes patch/token counts" {
+    let w: u32 = 96
+    let h: u32 = 64
+    let rgb: Vec<u8> = []
+    for _ in 0u64..(w.to_u64() * h.to_u64()) {
+        rgb.push(0u8); rgb.push(127u8); rgb.push(255u8)
+    }
+    let img = Q4ImageRgb { width: w, height: h, rgb: rgb }
+    let out = q4_preprocess_image(img, 16, 2, 8, 4096, [0.5f32, 0.5, 0.5], [0.5f32, 0.5, 0.5])?
+    // With 96x64, factor=32, tokens = 3*2 = 6 < 8 -> upscaled to meet min_tokens=8.
+    assert out.width % 32 == 0 && out.height % 32 == 0
+    assert out.n_tokens == out.nx * out.ny
+    assert out.n_tokens >= 8
+    assert out.n_patches == out.n_tokens * 4
+    let n_px = out.width.to_u64() * out.height.to_u64()
+    assert out.pixels_chw.len() == n_px * 3u64
+    let r0 = out.pixels_chw[0].to_f64()
+    let g0 = out.pixels_chw[n_px].to_f64()
+    let b0 = out.pixels_chw[2u64 * n_px].to_f64()
+    assert std.f64.abs(r0 - (-1.0)) < 0.01
+    assert std.f64.abs(g0 - (-0.00392)) < 0.01
+    assert std.f64.abs(b0 - 1.0) < 0.01
+
+    // Exact aligned image with min_tokens=4 keeps 96x64.
+    let exact = q4_preprocess_image(Q4ImageRgb { width: 96, height: 64, rgb: out_rgb_solid(96, 64, 0, 127, 255) }, 16, 2, 4, 4096, [0.5f32, 0.5, 0.5], [0.5f32, 0.5, 0.5])?
+    assert exact.width == 96 && exact.height == 64 && exact.nx == 3 && exact.ny == 2
+    assert exact.n_tokens == 6 && exact.n_patches == 24
+}
+
+priv fn out_rgb_solid(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0u64..(w.to_u64() * h.to_u64()) { v.push(r); v.push(g); v.push(b) }
+    v
+}
+
+test "q4 image: ImageIO decodes minimal 2x2 RGB PNG" {
+    provide { GpuSys } {
+        let png: [u8; 77] = [
+            137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+            0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 8u8, 2u8, 0u8, 0u8, 0u8, 253u8, 212u8, 154u8,
+            115u8, 0u8, 0u8, 0u8, 20u8, 73u8, 68u8, 65u8, 84u8, 120u8, 156u8, 99u8, 248u8, 207u8, 192u8, 192u8,
+            0u8, 194u8, 12u8, 255u8, 255u8, 255u8, 103u8, 0u8, 0u8, 30u8, 239u8, 4u8, 252u8, 163u8, 200u8, 180u8,
+            247u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8, 78u8, 68u8, 174u8, 66u8, 96u8, 130u8,
+        ]
+        let img = q4_load_image_bytes(png)?
+        assert img.width == 2 && img.height == 2 && img.rgb.len() == 12
+        // Top-left red, top-right green, bottom-left blue, bottom-right yellow.
+        assert img.rgb[0] == 255u8 && img.rgb[1] == 0u8 && img.rgb[2] == 0u8
+        assert img.rgb[3] == 0u8 && img.rgb[4] == 255u8 && img.rgb[5] == 0u8
+        assert img.rgb[6] == 0u8 && img.rgb[7] == 0u8 && img.rgb[8] == 255u8
+        assert img.rgb[9] == 255u8 && img.rgb[10] == 255u8 && img.rgb[11] == 0u8
+
+        // Corrupt bytes fail cleanly.
+        let bad = try { let _ = q4_load_image_bytes([1u8, 2u8, 3u8, 4u8])?; "none" } catch { GpuError { message } => message }
+        assert !bad.is_empty() && bad != "none"
+    }
+}
+
+test "q4 image: base64 and data URL decoding round-trips PNG and rejects invalid input" {
+    provide { GpuSys } {
+        assert q4_base64_decode("")? == []
+        assert std.text.from_utf8_lossy(q4_base64_decode("Zm9v\n")?) == "foo"
+        assert std.text.from_utf8_lossy(q4_base64_decode("Zm9vYg==")?) == "foob"
+        assert std.text.from_utf8_lossy(q4_base64_decode("Zm9vYmE=")?) == "fooba"
+
+        // Minimal 2x2 PNG encoded as data URL.
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFElEQVR4nGP4z8DAAMIM//+fZwAAHu8E/KPItPcAAAAASUVORK5CYII="
+        let raw = q4_parse_data_url_bytes(url)?
+        let img = q4_load_image_bytes(raw)?
+        assert img.width == 2 && img.height == 2
+        assert img.rgb[0] == 255u8 && img.rgb[1] == 0u8 && img.rgb[2] == 0u8
+
+        assert (try q4_base64_decode("abc")) is .Err(_)
+        assert (try q4_base64_decode("@@@@")) is .Err(_)
+        assert (try q4_parse_data_url_bytes("https://example.com/a.png")) is .Err(_)
+        assert (try q4_parse_data_url_bytes("data:text/plain;base64,Zm9v")) is .Err(_)
+        assert (try q4_parse_data_url_bytes("data:image/png,raw")) is .Err(_)
+    }
+}

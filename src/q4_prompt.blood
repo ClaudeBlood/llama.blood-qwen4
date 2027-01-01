@@ -1,0 +1,189 @@
+/// Qwen4 prompt plans: text/image token ids, 4-D M-RoPE positions, and image embedding rows.
+namespace bcpp
+
+/// One Qwen4 M-RoPE position. Text tokens use the same value in all four fields;
+/// image tokens use `(p0, p0 + row, p0 + col, 0)`.
+@derive(Copy, Eq)
+pub struct Q4Pos4 {
+    pub t: i32
+    pub y: i32
+    pub x: i32
+    pub z: i32
+}
+
+/// One image inside a prompt. `tok_start` indexes the first expanded `<|image_pad|>`
+/// token in `Q4PromptPlan.ids`.
+@derive(Copy, Eq)
+pub struct Q4ImageSlot {
+    pub tok_start: u64
+    pub n_tokens: u32
+    pub nx: u32
+    pub ny: u32
+    pub digest: [u8; 32]
+}
+
+/// Token ids (including one `<|image_pad|>` per merged image token) and image slots.
+pub struct Q4PromptPlan {
+    pub ids: Vec<u32>
+    pub slots: Vec<Q4ImageSlot>
+}
+
+/// Image embeddings for one image, as returned by the vision tower.
+pub struct Q4ImageEmbs {
+    pub n_tokens: u32
+    pub dim: u32
+    pub data: Vec<f32>
+}
+
+/// Input to the mixed (text + image) Qwen4 graph. Token ids are kept for PLE hashing and
+/// EOG checks; image token rows carry precomputed embeddings in `img_emb`.
+pub struct Q4PromptInput {
+    pub ids: Vec<u32>
+    /// One 4-D position per token, including the `<|vision_start|>`/`<|vision_end|>` tokens.
+    pub pos: Vec<Q4Pos4>
+    /// `-1` for a token-embedding row, or the row index in `img_emb`.
+    pub img_row: Vec<i32>
+    /// Concatenated image embeddings `[total_image_tokens, n_embd]`, row-major.
+    pub img_emb: Vec<f32>
+    pub slots: Vec<Q4ImageSlot>
+    /// `0` for text rows, a hash of the image digest for image rows. Used for cache identity.
+    pub row_key: Vec<u64>
+    /// Hash of ids + image digests.
+    pub digest: [u8; 32]
+    /// Next scalar M-RoPE position for text after this prompt.
+    pub cursor_after: u32
+}
+
+pub fn q4_pos_text(p: u32) -> Q4Pos4 {
+    let v = p.to_i32()
+    Q4Pos4 { t: v, y: v, x: v, z: v }
+}
+
+pub fn Q4PromptInput.has_images(p: Q4PromptInput) -> bool { !p.slots.is_empty() }
+
+pub fn q4_prompt_digest(ids: [u32], slots: [Q4ImageSlot]) -> [u8; 32] {
+    let b: Vec<u8> = []
+    b.push_u64_le(ids.len())
+    for t in ids { b.push_u32_le(t) }
+    b.push_u64_le(slots.len())
+    for s in slots {
+        b.push_u64_le(s.tok_start)
+        b.push_u32_le(s.n_tokens)
+        b.push_u32_le(s.nx)
+        b.push_u32_le(s.ny)
+        for x in s.digest { b.push(x) }
+    }
+    std.hash.blake3(b)
+}
+
+priv fn q4_slot_key(s: Q4ImageSlot) -> u64 {
+    let d: [u8; 8] = [s.digest[0], s.digest[1], s.digest[2], s.digest[3],
+                      s.digest[4], s.digest[5], s.digest[6], s.digest[7]]
+    std.bytes.load_u64_le(d, 0)
+}
+
+/// Builds the mixed prompt input from a token plan and per-image embeddings.
+/// Image positions follow Qwen4 M-RoPE: `t = p0`, `y = p0 + row`, `x = p0 + col`, `z = 0`;
+/// the sequence cursor advances by `max(nx, ny)` per image, not by `n_tokens`.
+pub fn q4_prompt_build(
+    plan: Q4PromptPlan,
+    embs: [Q4ImageEmbs],
+    n_embd: u32,
+    start_pos: u32,
+) -> Q4PromptInput fails { GpuError } {
+    if n_embd == 0u32 { fail GpuError { message: "q4_prompt: n_embd must be > 0" } }
+    let ids = plan.ids.clone()
+    let slots = plan.slots.clone()
+    if slots.len() != embs.len() {
+        fail GpuError { message: "q4_prompt: ${embs.len()} embedding blocks for ${slots.len()} image slots" }
+    }
+    let pos: Vec<Q4Pos4> = Vec.with_capacity<Q4Pos4>(ids.len())
+    let img_row: Vec<i32> = Vec.with_capacity<i32>(ids.len())
+    let row_key: Vec<u64> = Vec.with_capacity<u64>(ids.len())
+    let img_emb: Vec<f32> = []
+
+    let ti: u64 = 0u64
+    let si: u64 = 0u64
+    let img_base: u64 = 0u64
+    let cur: u32 = start_pos
+    while ti < ids.len() {
+        if si < slots.len() && slots[si].tok_start == ti {
+            let s = slots[si]
+            if s.n_tokens == 0u32 || s.nx == 0u32 || s.ny == 0u32 {
+                fail GpuError { message: "q4_prompt: image slot $si has an empty grid" }
+            }
+            let want_tokens = s.nx.to_u64() * s.ny.to_u64()
+            if want_tokens != s.n_tokens.to_u64() {
+                fail GpuError { message: "q4_prompt: image slot $si n_tokens (${s.n_tokens}) != nx * ny (${s.nx} * ${s.ny})" }
+            }
+            if ti + want_tokens > ids.len() {
+                fail GpuError { message: "q4_prompt: image slot $si runs past the prompt" }
+            }
+            let e = embs[si]
+            if e.n_tokens != s.n_tokens || e.dim != n_embd {
+                fail GpuError { message: "q4_prompt: image slot $si expects ${s.n_tokens}x$n_embd embeddings, got ${e.n_tokens}x${e.dim}" }
+            }
+            if e.data.len() != want_tokens * n_embd.to_u64() {
+                fail GpuError { message: "q4_prompt: image slot $si embedding data has ${e.data.len()} values, want ${want_tokens * n_embd.to_u64()}" }
+            }
+            let key = q4_slot_key(s)
+            for j in 0u64..want_tokens {
+                let row = cur + (j / s.nx.to_u64()).to_u32()
+                let col = cur + (j % s.nx.to_u64()).to_u32()
+                pos.push(Q4Pos4 { t: cur.to_i32(), y: row.to_i32(), x: col.to_i32(), z: 0i32 })
+                img_row.push((img_base + j).to_i32())
+                row_key.push(key)
+            }
+            for v in e.data { img_emb.push(v) }
+            let advance = if s.nx > s.ny { s.nx } else { s.ny }
+            cur += advance
+            img_base += want_tokens
+            ti += want_tokens
+            si += 1u64
+        } else {
+            pos.push(q4_pos_text(cur))
+            img_row.push(-1i32)
+            row_key.push(0u64)
+            cur += 1u32
+            ti += 1u64
+        }
+    }
+    if si != slots.len() {
+        fail GpuError { message: "q4_prompt: image slot $si is out of order, overlapping, or past the prompt" }
+    }
+    let digest = q4_prompt_digest(ids.view_of(), slots.view_of())
+    Q4PromptInput {
+        ids: ids,
+        pos: pos,
+        img_row: img_row,
+        img_emb: img_emb,
+        slots: slots,
+        row_key: row_key,
+        digest: digest,
+        cursor_after: cur,
+    }
+}
+
+pub fn q4_prompt_text(tokens: [u32], start_pos: u32) -> Q4PromptInput {
+    let ids: Vec<u32> = tokens.to_vec()
+    let pos: Vec<Q4Pos4> = Vec.with_capacity<Q4Pos4>(ids.len())
+    let img_row: Vec<i32> = Vec.with_capacity<i32>(ids.len())
+    let row_key: Vec<u64> = Vec.with_capacity<u64>(ids.len())
+    for t in 0u64..ids.len() {
+        pos.push(q4_pos_text(start_pos + t.to_u32()))
+        img_row.push(-1i32)
+        row_key.push(0u64)
+    }
+    let no_slots: Vec<Q4ImageSlot> = []
+    let digest = q4_prompt_digest(ids.view_of(), no_slots.view_of())
+    Q4PromptInput {
+        ids: ids,
+        pos: pos,
+        img_row: img_row,
+        img_emb: [],
+        slots: no_slots,
+        row_key: row_key,
+        digest: digest,
+        cursor_after: start_pos + tokens.len().to_u32(),
+    }
+}

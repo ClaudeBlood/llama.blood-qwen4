@@ -1,0 +1,411 @@
+/// Qwen4 DFlash2 speculative draft graph: sliding-window ring KV cache, parallel block forward,
+/// target `output.weight` top-k candidate selection, and CPU `pread` bilinear selector walk.
+namespace bcpp
+
+pub struct Q4DFlashGraph {
+    pub model: Q4DFlashModel
+    pub ctx_len: u32
+    pub max_chunk: u32
+    priv g: Gpu
+    priv pipes: Q4DFlashPipes
+    /// Per-layer BF16 ring KV caches `[sliding_window, kv_heads * head_dim]`.
+    priv k_caches: Vec<Buf>
+    priv v_caches: Vec<Buf>
+    /// Context injection scratch (`max_chunk` rows).
+    priv ctx_h: Buf
+    priv ctx_k: Buf
+    priv ctx_v: Buf
+    /// Draft block scratch (`block_size` rows).
+    priv x_buf: Buf
+    priv xn_buf: Buf
+    priv conv_delta: Buf
+    priv h_conv: Buf
+    priv q_buf: Buf
+    priv k_buf: Buf
+    priv v_buf: Buf
+    priv attn_out: Buf
+    priv o_proj_out: Buf
+    priv mlp_gate: Buf
+    priv mlp_up: Buf
+    priv mlp_out: Buf
+    priv h_proj: Buf
+    /// Top-k scratch (`block_size - 1` prediction rows, `n_parts = 64`, `k <= 16`).
+    priv topk_part_val: Buf
+    priv topk_part_idx: Buf
+    priv topk_ids: Buf
+    priv topk_vals: Buf
+    priv host_io: Vec<u8>
+}
+
+pub fn Q4DFlashGraph.open(g: Gpu, move model: Q4DFlashModel, max_chunk: u32) -> Q4DFlashGraph needs { GpuSys } fails { GpuError } {
+    let pipes = match try Q4DFlashPipes.open(g) {
+        .Ok(p) => p
+        .Err(err) => { model.close(); fail err }
+    }
+    let c = model.config
+    let mc = if max_chunk == 0u32 { Q4_PREFILL_CHUNK } else { max_chunk }
+    let hs = c.hidden_size.to_u64()
+    let nf = c.intermediate_size.to_u64()
+    let q_dim = c.num_attention_heads.to_u64() * c.head_dim.to_u64()
+    let kv_dim = c.num_key_value_heads.to_u64() * c.head_dim.to_u64()
+    let bs = c.block_size.to_u64()
+    let n_pred = bs - 1u64
+    let conv_out = 2u64 * c.conv_kernel_size.to_u64() * c.conv_num_groups.to_u64()
+    let win = c.sliding_window.to_u64()
+    let sr = c.selector_rank.to_u64()
+    let tk = c.selector_top_k.to_u64()
+    let kv_cache_bytes = win * kv_dim * 2u64
+
+    let alloc_res = try {
+        let k_caches: Vec<Buf> = Vec.with_capacity<Buf>(c.num_hidden_layers.to_u64())
+        let v_caches: Vec<Buf> = Vec.with_capacity<Buf>(c.num_hidden_layers.to_u64())
+        for _ in 0u32..c.num_hidden_layers {
+            k_caches.push(g.buffer(kv_cache_bytes)?)
+            v_caches.push(g.buffer(kv_cache_bytes)?)
+        }
+        let ctx_h = g.buffer(mc.to_u64() * hs * 4u64)?
+        let ctx_k = g.buffer(mc.to_u64() * kv_dim * 4u64)?
+        let ctx_v = g.buffer(mc.to_u64() * kv_dim * 4u64)?
+        let x_buf = g.buffer(bs * hs * 4u64)?
+        let xn_buf = g.buffer(bs * hs * 4u64)?
+        let conv_delta = g.buffer(bs * conv_out * 4u64)?
+        let h_conv = g.buffer(bs * q4_max_u64(hs, nf) * 4u64)?
+        let q_buf = g.buffer(bs * q_dim * 4u64)?
+        let k_buf = g.buffer(bs * kv_dim * 4u64)?
+        let v_buf = g.buffer(bs * kv_dim * 4u64)?
+        let attn_out = g.buffer(bs * q_dim * 4u64)?
+        let o_proj_out = g.buffer(bs * hs * 4u64)?
+        let mlp_gate = g.buffer(bs * nf * 4u64)?
+        let mlp_up = g.buffer(bs * nf * 4u64)?
+        let mlp_out = g.buffer(bs * hs * 4u64)?
+        let h_proj = g.buffer(n_pred * sr * 4u64)?
+        let topk_part_val = g.buffer(n_pred * 64u64 * tk * 4u64)?
+        let topk_part_idx = g.buffer(n_pred * 64u64 * tk * 4u64)?
+        let topk_ids = g.buffer(n_pred * tk * 4u64)?
+        let topk_vals = g.buffer(n_pred * tk * 4u64)?
+        (k_caches, v_caches, ctx_h, ctx_k, ctx_v, x_buf, xn_buf, conv_delta, h_conv,
+         q_buf, k_buf, v_buf, attn_out, o_proj_out, mlp_gate, mlp_up, mlp_out, h_proj,
+         topk_part_val, topk_part_idx, topk_ids, topk_vals)
+    }
+    let (k_caches, v_caches, ctx_h, ctx_k, ctx_v, x_buf, xn_buf, conv_delta, h_conv,
+         q_buf, k_buf, v_buf, attn_out, o_proj_out, mlp_gate, mlp_up, mlp_out, h_proj,
+         topk_part_val, topk_part_idx, topk_ids, topk_vals) = match move alloc_res {
+        .Ok(v) => v
+        .Err(err) => { model.close(); fail err }
+    }
+
+    Q4DFlashGraph {
+        model: move model,
+        ctx_len: 0u32,
+        max_chunk: mc,
+        g: g,
+        pipes: pipes,
+        k_caches: move k_caches,
+        v_caches: move v_caches,
+        ctx_h: ctx_h,
+        ctx_k: ctx_k,
+        ctx_v: ctx_v,
+        x_buf: x_buf,
+        xn_buf: xn_buf,
+        conv_delta: conv_delta,
+        h_conv: h_conv,
+        q_buf: q_buf,
+        k_buf: k_buf,
+        v_buf: v_buf,
+        attn_out: attn_out,
+        o_proj_out: o_proj_out,
+        mlp_gate: mlp_gate,
+        mlp_up: mlp_up,
+        mlp_out: mlp_out,
+        h_proj: h_proj,
+        topk_part_val: topk_part_val,
+        topk_part_idx: topk_part_idx,
+        topk_ids: topk_ids,
+        topk_vals: topk_vals,
+        host_io: [],
+    }
+}
+
+pub fn Q4DFlashGraph.reset(mut df: Q4DFlashGraph) {
+    df.ctx_len = 0u32
+}
+
+/// Projects `n` target aux hidden-state rows from `aux_buf` (`[n, n_taps * hidden_size]`, `f32`)
+/// through `fc` + `hidden_norm`, then writes per-layer BF16 K/V into the sliding-window ring cache
+/// at 1-D positions `pos0 .. pos0 + n`.
+pub fn Q4DFlashGraph.append_context(
+    mut df: Q4DFlashGraph,
+    aux_buf: Buf,
+    pos0: u32,
+    n: u32,
+) needs { GpuSys } fails { GpuError } {
+    if n == 0u32 { return }
+    let c = df.model.config
+    let hs = c.hidden_size
+    let n_taps = c.target_layer_ids.len().to_u32()
+    let fc_in = n_taps * hs
+    let kv_dim = c.num_key_value_heads * c.head_dim
+    let wins = df.model.windows
+    let w = df.model.weights
+    let p = df.pipes
+
+    let off: u32 = 0u32
+    while off < n {
+        let step = if n - off < df.max_chunk { n - off } else { df.max_chunk }
+        let src_off = off.to_u64() * fc_in.to_u64() * 4u64
+        let e = df.g.begin()?
+        p.linear_bf16(e, q4df_ref_at(w.fc, wins)?, q4df_at(aux_buf, src_off), q4df_at(df.ctx_h, 0u64), step, fc_in, hs)?
+        e.barrier()?
+        p.rmsnorm(e, q4df_at(df.ctx_h, 0u64), q4df_ref_at(w.hidden_norm, wins)?, q4df_at(df.ctx_h, 0u64), q4df_at(df.ctx_h, 0u64), step, hs, c.rms_norm_eps, false)?
+        e.barrier()?
+
+        for li in 0u64..w.layers.len() {
+            let ly = w.layers[li]
+            p.linear_bf16(e, q4df_ref_at(ly.k_proj, wins)?, q4df_at(df.ctx_h, 0u64), q4df_at(df.ctx_k, 0u64), step, hs, kv_dim)?
+            p.linear_bf16(e, q4df_ref_at(ly.v_proj, wins)?, q4df_at(df.ctx_h, 0u64), q4df_at(df.ctx_v, 0u64), step, hs, kv_dim)?
+            e.barrier()?
+            p.ctx_kv_norm_rope(
+                e,
+                q4df_at(df.ctx_k, 0u64), q4df_at(df.ctx_v, 0u64), q4df_ref_at(ly.k_norm, wins)?,
+                df.k_caches[li], df.v_caches[li],
+                step, c.num_attention_heads, c.num_key_value_heads, c.head_dim,
+                pos0 + off, c.sliding_window, c.rope_theta, c.rms_norm_eps,
+            )?
+            e.barrier()?
+        }
+        e.submit()?
+        let _ = e.wait()?
+        off += step
+    }
+    df.ctx_len = pos0 + n
+}
+
+priv fn Q4DFlashGraph.encode_backbone(df: Q4DFlashGraph, e: Enc, pos0: u32) needs { GpuSys } fails { GpuError } {
+    let c = df.model.config
+    let hs = c.hidden_size
+    let nf = c.intermediate_size
+    let q_dim = c.num_attention_heads * c.head_dim
+    let kv_dim = c.num_key_value_heads * c.head_dim
+    let bs = c.block_size
+    let conv_out = 2u32 * c.conv_kernel_size * c.conv_num_groups
+    let wins = df.model.windows
+    let w = df.model.weights
+    let p = df.pipes
+
+    if w.layers.is_empty() { return }
+    p.rmsnorm(e, q4df_at(df.x_buf, 0u64), q4df_ref_at(w.layers[0].input_layernorm, wins)?, q4df_at(df.x_buf, 0u64), q4df_at(df.xn_buf, 0u64), bs, hs, c.rms_norm_eps, false)?
+    e.barrier()?
+
+    for li in 0u64..w.layers.len() {
+        let ly = w.layers[li]
+        // 1. attention_conv.prepare
+        p.linear_bf16(e, q4df_ref_at(ly.attn_conv_proj, wins)?, q4df_at(df.xn_buf, 0u64), q4df_at(df.conv_delta, 0u64), bs, hs, conv_out)?
+        e.barrier()?
+        p.grouped_conv(e, q4df_at(df.xn_buf, 0u64), q4df_at(df.conv_delta, 0u64), q4df_ref_at(ly.attn_conv_base, wins)?, q4df_at(df.h_conv, 0u64), bs, hs, bs, c.conv_num_groups, c.conv_group_size, 0u32)?
+        e.barrier()?
+
+        // 2. QKV projections + QK-Norm + NeoX RoPE + causal sliding-window GQA
+        p.linear_bf16(e, q4df_ref_at(ly.q_proj, wins)?, q4df_at(df.h_conv, 0u64), q4df_at(df.q_buf, 0u64), bs, hs, q_dim)?
+        p.linear_bf16(e, q4df_ref_at(ly.k_proj, wins)?, q4df_at(df.h_conv, 0u64), q4df_at(df.k_buf, 0u64), bs, hs, kv_dim)?
+        p.linear_bf16(e, q4df_ref_at(ly.v_proj, wins)?, q4df_at(df.h_conv, 0u64), q4df_at(df.v_buf, 0u64), bs, hs, kv_dim)?
+        e.barrier()?
+        p.block_qk_norm_rope(
+            e, q4df_at(df.q_buf, 0u64), q4df_at(df.k_buf, 0u64),
+            q4df_ref_at(ly.q_norm, wins)?, q4df_ref_at(ly.k_norm, wins)?,
+            bs, c.num_attention_heads, c.num_key_value_heads, c.head_dim,
+            pos0, c.sliding_window, c.rope_theta, c.rms_norm_eps,
+        )?
+        e.barrier()?
+        p.swa_gqa_attn(
+            e, q4df_at(df.q_buf, 0u64), q4df_at(df.k_buf, 0u64), q4df_at(df.v_buf, 0u64),
+            df.k_caches[li], df.v_caches[li], q4df_at(df.attn_out, 0u64),
+            c.num_attention_heads, c.num_key_value_heads, c.head_dim, pos0, bs, c.sliding_window,
+        )?
+        e.barrier()?
+
+        // 3. o_proj + attention_conv.finish + fused residual add + post_attention_layernorm
+        p.linear_bf16(e, q4df_ref_at(ly.o_proj, wins)?, q4df_at(df.attn_out, 0u64), q4df_at(df.o_proj_out, 0u64), bs, q_dim, hs)?
+        e.barrier()?
+        p.grouped_conv(e, q4df_at(df.o_proj_out, 0u64), q4df_at(df.conv_delta, 0u64), q4df_ref_at(ly.attn_conv_base, wins)?, q4df_at(df.h_conv, 0u64), bs, hs, bs, c.conv_num_groups, c.conv_group_size, 1u32)?
+        e.barrier()?
+        p.rmsnorm(e, q4df_at(df.h_conv, 0u64), q4df_ref_at(ly.post_attention_layernorm, wins)?, q4df_at(df.x_buf, 0u64), q4df_at(df.xn_buf, 0u64), bs, hs, c.rms_norm_eps, true)?
+        e.barrier()?
+
+        // 4. mlp_conv.prepare + SwiGLU MLP + mlp_conv.finish
+        p.linear_bf16(e, q4df_ref_at(ly.mlp_conv_proj, wins)?, q4df_at(df.xn_buf, 0u64), q4df_at(df.conv_delta, 0u64), bs, hs, conv_out)?
+        e.barrier()?
+        p.grouped_conv(e, q4df_at(df.xn_buf, 0u64), q4df_at(df.conv_delta, 0u64), q4df_ref_at(ly.mlp_conv_base, wins)?, q4df_at(df.h_conv, 0u64), bs, hs, bs, c.conv_num_groups, c.conv_group_size, 0u32)?
+        e.barrier()?
+        p.linear_bf16(e, q4df_ref_at(ly.gate_proj, wins)?, q4df_at(df.h_conv, 0u64), q4df_at(df.mlp_gate, 0u64), bs, hs, nf)?
+        p.linear_bf16(e, q4df_ref_at(ly.up_proj, wins)?, q4df_at(df.h_conv, 0u64), q4df_at(df.mlp_up, 0u64), bs, hs, nf)?
+        e.barrier()?
+        p.swiglu(e, q4df_at(df.mlp_gate, 0u64), q4df_at(df.mlp_up, 0u64), q4df_at(df.h_conv, 0u64), bs * nf)?
+        e.barrier()?
+        p.linear_bf16(e, q4df_ref_at(ly.down_proj, wins)?, q4df_at(df.h_conv, 0u64), q4df_at(df.mlp_out, 0u64), bs, nf, hs)?
+        e.barrier()?
+        p.grouped_conv(e, q4df_at(df.mlp_out, 0u64), q4df_at(df.conv_delta, 0u64), q4df_ref_at(ly.mlp_conv_base, wins)?, q4df_at(df.h_conv, 0u64), bs, hs, bs, c.conv_num_groups, c.conv_group_size, 1u32)?
+        e.barrier()?
+
+        // 5. Fused residual add into x_buf + next layer input_layernorm (or final norm).
+        if li + 1u64 < w.layers.len() {
+            p.rmsnorm(e, q4df_at(df.h_conv, 0u64), q4df_ref_at(w.layers[li + 1u64].input_layernorm, wins)?, q4df_at(df.x_buf, 0u64), q4df_at(df.xn_buf, 0u64), bs, hs, c.rms_norm_eps, true)?
+            e.barrier()?
+        } else {
+            p.rmsnorm(e, q4df_at(df.h_conv, 0u64), q4df_ref_at(w.norm, wins)?, q4df_at(df.x_buf, 0u64), q4df_at(df.xn_buf, 0u64), bs, hs, c.rms_norm_eps, true)?
+            e.barrier()?
+        }
+    }
+}
+
+/// Runs the DFlash2 draft backbone + target `output.weight` top-k + greedy candidate selector walk
+/// in ONE GPU command buffer and returns `[anchor_tok, d_1, ..., d_{block_size - 1}]` plus GPU ns.
+pub fn Q4DFlashGraph.draft_block(
+    mut df: Q4DFlashGraph,
+    gr: Q4Graph,
+    anchor_tok: u32,
+) -> (Vec<u32>, u64) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let c = df.model.config
+    let bs = c.block_size
+    let n_pred = bs - 1u32
+    let hs = c.hidden_size
+    let tk = c.selector_top_k
+    let sr = c.selector_rank
+    let mult = c.output_multiplier
+
+    let block_ids: Vec<u32> = Vec.with_capacity<u32>(bs.to_u64())
+    block_ids.push(anchor_tok)
+    for _ in 1u32..bs { block_ids.push(c.mask_token_id) }
+
+    let emb = gr.read_token_embeds(block_ids)?
+    df.host_io.clear()
+    let need = emb.len() * 4u64
+    if df.host_io.cap() < need { df.host_io = Vec.with_capacity<u8>(need) }
+    for v in emb { df.host_io.push_u32_le(v.to_bits()) }
+    df.x_buf.write(0u64, df.host_io)?
+
+    let e = df.g.begin()?
+    df.encode_backbone(e, df.ctx_len)?
+
+    // Prediction rows are `draft_hidden[1..block_size]` stored in `df.xn_buf`.
+    let pred_off = hs.to_u64() * 4u64
+    let logits_at = gr.project_lm_head(e, q4df_at(df.xn_buf, pred_off), n_pred)?
+    df.pipes.linear_bf16(
+        e, q4df_ref_at(df.model.weights.selector_hidden_proj, df.model.windows)?,
+        q4df_at(df.xn_buf, pred_off), q4df_at(df.h_proj, 0u64),
+        n_pred, hs, sr,
+    )?
+    e.barrier()?
+    df.pipes.topk(
+        e, logits_at, df.topk_part_val, df.topk_part_idx,
+        df.topk_ids, df.topk_vals,
+        gr.config.n_vocab, n_pred, tk,
+    )?
+    e.submit()?
+    let sp = e.wait()?
+    let gpu_ns = sp.end_ns - sp.start_ns
+
+    // Read top-k ids, unary logits, and projected hidden states (~8 KiB total).
+    let n_cand = n_pred.to_u64() * tk.to_u64()
+    let ids_raw: Vec<u8> = Vec.filled(n_cand * 4u64, 0u8)
+    let vals_raw: Vec<u8> = Vec.filled(n_cand * 4u64, 0u8)
+    let hproj_raw: Vec<u8> = Vec.filled(n_pred.to_u64() * sr.to_u64() * 4u64, 0u8)
+    df.topk_ids.read(0u64, mut ids_raw)?
+    df.topk_vals.read(0u64, mut vals_raw)?
+    df.h_proj.read(0u64, mut hproj_raw)?
+
+    // Greedy sequential candidate selector walk using ONE open fd for CPU `pread` on the BF16 codebooks.
+    let cb_fd = try { std.sys.Fs.open(df.model.st_path, .Read)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "q4_dflash: cannot open ${df.model.st_path} for selector walk" }
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(bs.to_u64())
+    out.push(anchor_tok)
+    let walk_res = try {
+        let pred_tok = anchor_tok
+        let cand_row: Vec<u32> = Vec.filled(tk.to_u64(), 0u32)
+        let pred_arr: [u32; 1] = [0u32]
+        for slot in 0u64..n_pred.to_u64() {
+            for ci in 0u64..tk.to_u64() {
+                cand_row[ci] = std.bytes.load_u32_le(ids_raw, (slot * tk.to_u64() + ci) * 4u64)
+            }
+            pred_arr[0] = pred_tok
+            let a_row = df.model.read_codebook_rows_fd(cb_fd, true, pred_arr)?
+            let b_rows = df.model.read_codebook_rows_fd(cb_fd, false, cand_row)?
+            let h_base = slot * sr.to_u64()
+            let best_c = 0u64
+            let best_s = f32.from_bits(0xFF80_0000u32)
+            for ci in 0u64..tk.to_u64() {
+                let unary = f32.from_bits(std.bytes.load_u32_le(vals_raw, (slot * tk.to_u64() + ci) * 4u64)) * mult
+                let dot = 0.0f32
+                let b_base = ci * sr.to_u64()
+                for r in 0u64..sr.to_u64() {
+                    let hr = f32.from_bits(std.bytes.load_u32_le(hproj_raw, (h_base + r) * 4u64))
+                    dot += a_row[r] * hr * b_rows[b_base + r]
+                }
+                let score = unary + dot
+                if ci == 0u64 || score > best_s {
+                    best_s = score
+                    best_c = ci
+                }
+            }
+            let chosen = cand_row[best_c]
+            out.push(chosen)
+            pred_tok = chosen
+        }
+    }
+    std.sys.Fs.close_quiet(move cb_fd)
+    walk_res?
+    (out, gpu_ns)
+}
+
+/// Runs the backbone on caller-supplied block embeddings (`[block_size, hidden_size]`, `f32`)
+/// and returns the final hidden states (`[block_size, hidden_size]`, `f32`). Used for parity tests.
+pub fn Q4DFlashGraph.forward_raw(
+    df: Q4DFlashGraph,
+    block_emb: [f32],
+    pos0: u32,
+) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let want = df.model.config.block_size.to_u64() * df.model.config.hidden_size.to_u64()
+    if block_emb.len() != want {
+        fail GpuError { message: "q4_dflash: forward_raw embedding length ${block_emb.len()} != $want" }
+    }
+    let raw: Vec<u8> = Vec.with_capacity<u8>(want * 4u64)
+    for v in block_emb { raw.push_u32_le(v.to_bits()) }
+    df.x_buf.write(0u64, raw)?
+    let e = df.g.begin()?
+    df.encode_backbone(e, pos0)?
+    e.submit()?
+    let _ = e.wait()?
+    let out_raw: Vec<u8> = Vec.filled(want * 4u64, 0u8)
+    df.xn_buf.read(0u64, mut out_raw)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(want)
+    for i in 0u64..want {
+        out.push(f32.from_bits(std.bytes.load_u32_le(out_raw, i * 4u64)))
+    }
+    out
+}
+
+pub fn Q4DFlashGraph.close(df: Q4DFlashGraph) needs { GpuSys } {
+    for b in df.k_caches { b.release() }
+    for b in df.v_caches { b.release() }
+    df.ctx_h.release()
+    df.ctx_k.release()
+    df.ctx_v.release()
+    df.x_buf.release()
+    df.xn_buf.release()
+    df.conv_delta.release()
+    df.h_conv.release()
+    df.q_buf.release()
+    df.k_buf.release()
+    df.v_buf.release()
+    df.attn_out.release()
+    df.o_proj_out.release()
+    df.mlp_gate.release()
+    df.mlp_up.release()
+    df.mlp_out.release()
+    df.h_proj.release()
+    df.topk_part_val.release()
+    df.topk_part_idx.release()
+    df.topk_ids.release()
+    df.topk_vals.release()
+    df.model.close()
+}

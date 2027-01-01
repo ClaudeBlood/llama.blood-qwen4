@@ -121,3 +121,50 @@ test "q4 server: tools, a call and its result become the template's text" {
         assert off.tools == ToolStyle.Off && off.prompt.len() < one.prompt.len()
     }
 }
+
+test "q4 server: OpenAI image_url and Anthropic base64 image parsing" {
+    provide { std.sys.Host } {
+        let no_vis = q4s_host(true)?
+        let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFElEQVR4nGP4z8DAAMIM//+fZwAAHu8E/KPItPcAAAAASUVORK5CYII="
+        let oa_body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"See:\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$b64\"}}]}]}"
+        let an_body = "{\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"$b64\"}},{\"type\":\"text\",\"text\":\"What?\"}]}]}"
+
+        // Rejected cleanly when server has no --mmproj.
+        assert (try openai_ask(no_vis, parse_body(std.bytes.of_str(oa_body))?, 1)) is .Err(_)
+        assert (try anthropic_ask(no_vis, parse_body(std.bytes.of_str(an_body))?, 1, false)) is .Err(_)
+
+        let vis = q4s_host(true)?
+        vis.vision_cfg = .Some(bcpp.Q4VisionConfig {
+            patch_size: 16u32, image_size: 768u32, n_embd: 1152u32, n_ff: 4304u32,
+            n_layers: 27u32, n_heads: 16u32, head_dim: 72u32, merge_size: 2u32,
+            projection_dim: 2048u32, norm_eps: 0.000001f32, use_gelu: true,
+            image_mean: [0.5f32, 0.5, 0.5], image_std: [0.5f32, 0.5, 0.5],
+            min_tokens: 8u32, max_tokens: 4096u32, n_pos_per_side: 48u32,
+        })
+        vis.n_embd = 2048u32
+
+        let oa = openai_ask(vis, parse_body(std.bytes.of_str(oa_body))?, 1)?
+        let .Some(pv_oa) = oa.vision else { assert false; return }
+        assert pv_oa.raw_images.len() == 1 && pv_oa.raw_images[0].len() == 77
+        assert pv_oa.msgs[0].parts.len() == 2
+
+        let an = anthropic_ask(vis, parse_body(std.bytes.of_str(an_body))?, 1, false)?
+        let .Some(pv_an) = an.vision else { assert false; return }
+        assert pv_an.raw_images.len() == 1 && pv_an.raw_images[0].len() == 77
+        assert pv_an.msgs[0].parts.len() == 2
+
+        // Rejects non-data URL and invalid base64.
+        let bad_url = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.com/a.png\"}}]}]}"
+        assert (try openai_ask(vis, parse_body(std.bytes.of_str(bad_url))?, 1)) is .Err(_)
+        let bad_b64 = "{\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"data\":\"@@@\"}}]}]}"
+        assert (try anthropic_ask(vis, parse_body(std.bytes.of_str(bad_b64))?, 1, false)) is .Err(_)
+    }
+}
+
+test "q4 server: --dflash flag parses cleanly" {
+    let f = parse_flags(["m.gguf", "--dflash", "models/Qwen4-35B-A3B-Dflash2", "--ctx", "4096"])?
+    assert f.dflash == "models/Qwen4-35B-A3B-Dflash2"
+    assert f.ctx == 4096u32
+    let f_off = parse_flags(["m.gguf"])?
+    assert f_off.dflash == ""
+}

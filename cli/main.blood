@@ -1,0 +1,7 @@
+namespace blood_cpp
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Signals } {
+    provide { bcpp.GpuSys, std.os.Libc, std.tasks.PoolTasks } {
+        bcpp.run_cli(std.os.args())
+    }
+}

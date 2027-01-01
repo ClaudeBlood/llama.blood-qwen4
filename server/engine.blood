@@ -35,6 +35,8 @@ pub struct Gen {
     pub filter: Filter
     /// Qwen4: the reply starts inside the thinking part.
     pub thinks: bool = false
+    /// Qwen4: encoded mixed (text + image) prompt input when request has images.
+    pub mixed: Option<bcpp.Q4PromptInput> = .None
     pub reply: Reply
     /// Bytes of `reply.out` already sent.
     pub sent: u64
@@ -150,8 +152,21 @@ pub fn Engine.add(mut en: Engine, id: u64, api: Api, move a: Ask, created: i64) 
         limit: limit,
         prompt: a.prompt.clone(),
         arrived: std.perf.now_ns(), slot: 0, fed: 0, last: 0, sampler: move sampler, dec: bcpp.Utf8Decoder.new(),
-        filter: move filter, thinks: a.thinks, reply: move reply, sent: 0, seen: 0,
+        filter: move filter, thinks: a.thinks, mixed: move a.mixed, reply: move reply, sent: 0, seen: 0,
     })
+}
+
+/// Encodes any deferred image payloads on `a` using Qwen4's loaded vision tower.
+pub fn Engine.prepare_vision(mut en: Engine, mut a: Ask) needs { bcpp.GpuSys } fails { Refused } {
+    let .Some(pv) = std.mem.take(mut a.vision) else { return }
+    let .Some(q) = std.mem.take(mut en.q4) else { fail bad("images require a Qwen4 model started with --mmproj FILE") }
+    let enc_res = try {
+        q.encode_vision(en.host, pv)?
+    }
+    en.q4 = .Some(move q)
+    let mixed = enc_res?
+    a.prompt = mixed.ids.clone()
+    a.mixed = .Some(move mixed)
 }
 
 /// Forgets a request, whatever it was doing. Its row is free for the next step.

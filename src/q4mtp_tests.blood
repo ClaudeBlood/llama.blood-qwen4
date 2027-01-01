@@ -958,3 +958,179 @@ test "q4 mtp: adaptive controller 128-token parity and CLI --draft flags" {
         assert !sp_temp.is_plain_greedy()
     }
 }
+
+test "q4 mtp: mixed image prompt MTP drafting matches plain greedy and reuses checkpoint" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-mtp-mixed")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        defer { m.release() }
+        let gr = Q4Graph.open(g, m, 64u32)?
+        defer { gr.release() }
+        assert gr.has_mtp
+
+        let dim = m.config.n_embd
+        // 2x2 image slot (4 pads) surrounded by text tokens.
+        let ids: Vec<u32> = [3u32, 11, 9, 9, 9, 9, 5, 19, 7, 2]
+        let slots: Vec<Q4ImageSlot> = [Q4ImageSlot {
+            tok_start: 2u64, n_tokens: 4u32, nx: 2u32, ny: 2u32, digest: [9u8; 32],
+        }]
+        let emb_data = Vec.filled(4u64 * dim.to_u64(), 0.2f32)
+        let embs: Vec<Q4ImageEmbs> = [Q4ImageEmbs { n_tokens: 4u32, dim: dim, data: emb_data }]
+        let inp = q4_prompt_build(Q4PromptPlan { ids: ids, slots: slots }, embs.view_of(), dim, 0u32)?
+
+        // 1. Plain (non-MTP) baseline: 12 greedy tokens.
+        let (_, _, f0) = gr.prefill_mixed(inp, 0u32, true)?
+        let plain: Vec<u32> = [f0]
+        let cur = f0
+        for _ in 0u32..11u32 {
+            cur = gr.step_ex(cur, true)?
+            plain.push(cur)
+        }
+
+        // 2. MTP-enabled mixed prefill + adaptive drafting: must match plain 100%.
+        let (_, _, m0) = gr.prefill_mixed_mtp(inp, true)?
+        assert m0 == f0 && gr.mtp_ready
+        let ctrl = Q4DraftCtrl.new(4u32)
+        let spec: Vec<u32> = [m0]
+        let next_tok = m0
+        while spec.len() < plain.len() {
+            let rem = (plain.len() - spec.len()).to_u32()
+            let (emitted, _) = ctrl.step_round(mut gr, next_tok, rem, true)?
+            for t in emitted {
+                spec.push(t)
+                if spec.len() >= plain.len() { break }
+            }
+            next_tok = spec[spec.len() - 1u64]
+        }
+        assert spec == plain
+
+        // 3. Checkpoint reuse on the same mixed prompt restores `mtp_ready` and matches `f0`.
+        assert gr.turn_begin_mixed(inp)? == inp.ids.len()
+        assert gr.turn_first() == f0 && gr.mtp_ready
+    }
+}
+
+test "q4 dflash: forward_verify B=8 matches sequential step for every acceptance length 0..7" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-verify8")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        defer { m.release() }
+        let gr = Q4Graph.open(g, m, 64u32)?
+        defer { gr.release() }
+
+        let prompt: [u32; 5] = [3u32, 11, 5, 19, 7]
+        let nv = m.config.n_vocab
+
+        // Compute true greedy continuation for 9 steps past prompt.
+        let (_, _, f0) = gr.prefill_prompt(prompt)?
+        let truth: Vec<u32> = [f0]
+        let cur = f0
+        for _ in 0u32..8u32 {
+            cur = gr.step_ex(cur, true)?
+            truth.push(cur)
+        }
+
+        // For every target acceptance length `want_acc` in 0..=7, corrupt draft slot `want_acc + 1`
+        // (when `< 8`) so `forward_verify` accepts exactly `want_acc` drafts and rolls back `keep = want_acc + 1`.
+        for want_acc in 0u32..8u32 {
+            let _ = gr.prefill_prompt(prompt)?
+            let batch: Vec<u32> = []
+            for j in 0u32..8u32 {
+                let t = truth[j.to_u64()]
+                if j == want_acc + 1u32 {
+                    batch.push((t + 1u32) % nv)
+                } else {
+                    batch.push(t)
+                }
+            }
+            let vr = gr.forward_verify(batch, true)?
+            assert vr.accepted == want_acc
+            assert vr.tokens.len() == (want_acc + 1u32).to_u64()
+            for j in 0u64..vr.tokens.len() {
+                assert vr.tokens[j] == truth[j + 1u64]
+            }
+            assert gr.pos == 5u32 + want_acc + 1u32
+            // Continue 2 more sequential steps to prove GDN/PLE/QSA states rolled back cleanly.
+            let c1 = gr.step_ex(vr.tokens[vr.tokens.len() - 1u64], true)?
+            let c2 = gr.step_ex(c1, true)?
+            let ref_idx = (want_acc + 1u32).to_u64()
+            if ref_idx + 1u64 < truth.len() {
+                assert c1 == truth[ref_idx + 1u64]
+            }
+            if ref_idx + 2u64 < truth.len() {
+                assert c2 == truth[ref_idx + 2u64]
+            }
+        }
+    }
+}
+
+test "q4 dflash: enable_dflash_aux captures matching tap rows across prefill and verify" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-aux-tap")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        defer { m.release() }
+        let gr = Q4Graph.open(g, m, 64u32)?
+        defer { gr.release() }
+
+        let target_ids: [u32; 2] = [0u32, 2u32]
+        gr.enable_dflash_aux(target_ids)?
+        let aux_buf = gr.dflash_aux_buf_ref()?
+        let row_floats = 2u64 * m.config.n_embd.to_u64()
+        let prompt: [u32; 6] = [3u32, 11, 5, 19, 7, 2]
+
+        // 1. Chunked text prefill (2 chunks of 3 rows).
+        gr.reset()?
+        let (e1, _) = gr.forward_text_chunk(prompt, 0u64, 3u32, false)?
+        assert e1 == 3u64
+        let raw_c1: Vec<u8> = Vec.filled(3u64 * row_floats * 4u64, 0u8)
+        aux_buf.read(0, mut raw_c1)?
+        let (e2, _) = gr.forward_text_chunk(prompt, 3u64, 3u32, true)?
+        assert e2 == 6u64
+        let raw_c2: Vec<u8> = Vec.filled(3u64 * row_floats * 4u64, 0u8)
+        aux_buf.read(0, mut raw_c2)?
+
+        // 2. Single-pass verify on same 6 tokens (after reset) must match chunked taps.
+        gr.reset()?
+        let _ = gr.forward_verify(prompt, true)?
+        let raw_v: Vec<u8> = Vec.filled(6u64 * row_floats * 4u64, 0u8)
+        aux_buf.read(0, mut raw_v)?
+
+        let max_diff = 0.0f32
+        for i in 0u64..(3u64 * row_floats) {
+            let a = f32.from_bits(std.bytes.load_u32_le(raw_c1, i * 4u64))
+            let b = f32.from_bits(std.bytes.load_u32_le(raw_v, i * 4u64))
+            assert std.f32.is_finite(a) && std.f32.is_finite(b)
+            let d = if a > b { a - b } else { b - a }
+            if d > max_diff { max_diff = d }
+        }
+        for i in 0u64..(3u64 * row_floats) {
+            let a = f32.from_bits(std.bytes.load_u32_le(raw_c2, i * 4u64))
+            let b = f32.from_bits(std.bytes.load_u32_le(raw_v, (3u64 * row_floats + i) * 4u64))
+            assert std.f32.is_finite(a) && std.f32.is_finite(b)
+            let d = if a > b { a - b } else { b - a }
+            if d > max_diff { max_diff = d }
+        }
+        assert max_diff < 0.001f32
+    }
+}

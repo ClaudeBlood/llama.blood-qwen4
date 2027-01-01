@@ -114,6 +114,12 @@ pub struct ChatCall {
     pub id: str = ""
 }
 
+/// One part of a multimodal chat message (`Image` indexes the request's image list).
+pub enum ChatPart {
+    Text(str)
+    Image(u64)
+}
+
 pub struct ChatMsg {
     pub role: ChatRole
     pub text: str
@@ -121,6 +127,8 @@ pub struct ChatMsg {
     pub reasoning: str = ""
     pub tool_call_id: str = ""
     pub name: str = ""
+    /// Optional ordered text/image parts. When non-empty, `chat_encode_qwen4_plan` uses `parts` instead of `text`.
+    pub parts: Vec<ChatPart> = []
 }
 
 /// What `--chat-template` accepts.
@@ -517,11 +525,26 @@ priv fn q4_push_tool_call(mut b: ChatBuf, tok: Tokenizer, c: ChatCall) fails { G
     b.mark(tok, "</tool_call>")?
 }
 
-/// Encodes a Qwen4 conversation per `tests/inkling/ref/chat_template.jinja` with thinking on/off, reasoning effort,
-/// and XML `<function=...><parameter=...>` tool calls. Payload text is encoded with `encode_text` (anti-injection).
-pub fn chat_encode_qwen4(tok: Tokenizer, msgs: [ChatMsg], tools: [str], opts: Q4ChatOptions) -> Vec<u32> fails { GpuError } {
+/// Encodes a Qwen4 conversation into a `Q4PromptPlan` (token ids + expanded `<|image_pad|>` slots).
+/// Keeps input message order whenever `img_grids` is non-empty, matching `chat_template.jinja`.
+pub fn chat_encode_qwen4_plan(
+    tok: Tokenizer,
+    msgs: [ChatMsg],
+    tools: [str],
+    opts: Q4ChatOptions,
+    img_grids: [(u32, u32, [u8; 32])],
+) -> Q4PromptPlan fails { GpuError } {
     let effort = q4_resolve_effort(opts)?
     let b = ChatBuf { ids: [], plain: "" }
+    let slots: Vec<Q4ImageSlot> = []
+    let pad_id: Option<u32> = if !img_grids.is_empty() {
+        let .Some(pid) = tok.special_id("<|image_pad|>") else {
+            fail GpuError { message: "this vocabulary has no special token <|image_pad|>" }
+        }
+        .Some(pid)
+    } else {
+        .None
+    }
     b.mark(tok, "<|im_start|>")?
     b.text("system\nReasoning effort is set to ")
     b.text(effort.as_str())
@@ -540,7 +563,13 @@ pub fn chat_encode_qwen4(tok: Tokenizer, msgs: [ChatMsg], tools: [str], opts: Q4
     b.mark(tok, "<|im_end|>")?
     b.text("\n")
 
-    let order = q4_reorder_msgs(msgs)
+    let order: Vec<u64> = if img_grids.is_empty() {
+        q4_reorder_msgs(msgs)
+    } else {
+        let seq: Vec<u64> = Vec.with_capacity<u64>(msgs.len())
+        for i in 0u64..msgs.len() { seq.push(i) }
+        seq
+    }
     let last_user: i64 = -1
     if !opts.preserve_thinking {
         for idx in 0u64..order.len() {
@@ -554,21 +583,20 @@ pub fn chat_encode_qwen4(tok: Tokenizer, msgs: [ChatMsg], tools: [str], opts: Q4
             .System => {
                 b.mark(tok, "<|im_start|>")?
                 b.text("system\n")
-                b.text(m.text)
+                q4_push_msg_content(mut b, tok, m, img_grids, pad_id, mut slots)?
                 b.mark(tok, "<|im_end|>")?
                 b.text("\n")
             }
             .User => {
                 b.mark(tok, "<|im_start|>")?
                 b.text("user\n")
-                b.text(m.text)
+                q4_push_msg_content(mut b, tok, m, img_grids, pad_id, mut slots)?
                 b.mark(tok, "<|im_end|>")?
                 b.text("\n")
             }
             .Assistant => {
                 let keep = opts.preserve_thinking || ord.to_i64() >= last_user
                 let reason = if keep { m.reasoning.trim() } else { "" }
-                let content = m.text.trim()
                 b.mark(tok, "<|im_start|>")?
                 b.text("assistant\n")
                 b.mark(tok, "<think>")?
@@ -576,7 +604,11 @@ pub fn chat_encode_qwen4(tok: Tokenizer, msgs: [ChatMsg], tools: [str], opts: Q4
                     b.text(reason)
                 }
                 b.mark(tok, "</think>")?
-                b.text(content)
+                if m.parts.is_empty() {
+                    b.text(m.text.trim())
+                } else {
+                    q4_push_msg_content(mut b, tok, m, img_grids, pad_id, mut slots)?
+                }
                 for c in m.calls {
                     q4_push_tool_call(mut b, tok, c)?
                 }
@@ -586,7 +618,7 @@ pub fn chat_encode_qwen4(tok: Tokenizer, msgs: [ChatMsg], tools: [str], opts: Q4
             .Tool => {
                 b.mark(tok, "<|im_start|>")?
                 b.text("tool\n")
-                b.text(m.text)
+                q4_push_msg_content(mut b, tok, m, img_grids, pad_id, mut slots)?
                 b.text("\n")
                 b.mark(tok, "<|im_end|>")?
                 b.text("\n")
@@ -603,7 +635,57 @@ pub fn chat_encode_qwen4(tok: Tokenizer, msgs: [ChatMsg], tools: [str], opts: Q4
         }
     }
     b.flush(tok)
-    b.ids
+    Q4PromptPlan { ids: b.ids, slots: slots }
+}
+
+priv fn q4_push_msg_content(
+    mut b: ChatBuf,
+    tok: Tokenizer,
+    m: ChatMsg,
+    img_grids: [(u32, u32, [u8; 32])],
+    pad_id: Option<u32>,
+    mut slots: Vec<Q4ImageSlot>,
+) fails { GpuError } {
+    if m.parts.is_empty() {
+        b.text(m.text)
+        return
+    }
+    for part in m.parts {
+        match part {
+            .Text(s) => b.text(s)
+            .Image(idx) => {
+                if idx >= img_grids.len() {
+                    fail GpuError { message: "q4_chat: image index $idx out of range (${img_grids.len()})" }
+                }
+                let .Some(pid) = pad_id else {
+                    fail GpuError { message: "q4_chat: missing <|image_pad|> token" }
+                }
+                let (nx, ny, digest) = img_grids[idx]
+                let n_tokens = nx * ny
+                if n_tokens == 0u32 {
+                    fail GpuError { message: "q4_chat: image $idx has empty grid ${nx}x${ny}" }
+                }
+                b.mark(tok, "<|vision_start|>")?
+                let tok_start = b.ids.len()
+                for _ in 0u32..n_tokens { b.ids.push(pid) }
+                slots.push(Q4ImageSlot {
+                    tok_start: tok_start,
+                    n_tokens: n_tokens,
+                    nx: nx,
+                    ny: ny,
+                    digest: digest,
+                })
+                b.mark(tok, "<|vision_end|>")?
+            }
+        }
+    }
+}
+
+/// Encodes a Qwen4 conversation per `tests/qwen4/ref/chat_template.jinja` with thinking on/off, reasoning effort,
+/// and XML `<function=...><parameter=...>` tool calls. Payload text is encoded with `encode_text` (anti-injection).
+pub fn chat_encode_qwen4(tok: Tokenizer, msgs: [ChatMsg], tools: [str], opts: Q4ChatOptions) -> Vec<u32> fails { GpuError } {
+    let empty: [(u32, u32, [u8; 32])] = []
+    chat_encode_qwen4_plan(tok, msgs, tools, opts, empty)?.ids
 }
 
 priv fn ink_json_push(v: std.json.Value, sort_keys: bool, mut out: str) {

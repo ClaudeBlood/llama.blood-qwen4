@@ -1,0 +1,452 @@
+namespace bcpp
+
+priv fn q4vt_f64_tanh(x: f64) -> f64 {
+    if x > 20.0 { return 1.0 }
+    if x < -20.0 { return -1.0 }
+    let e2 = std.f64.exp(2.0 * x)
+    (e2 - 1.0) / (e2 + 1.0)
+}
+
+priv fn q4vt_f64_gelu(x: f64) -> f64 {
+    let u = 0.7978845608028654 * (x + 0.044715 * x * x * x)
+    0.5 * x * (1.0 + q4vt_f64_tanh(u))
+}
+
+priv fn q4vt_f32_to_bf16_u16(x: f32) -> u16 {
+    let bits = std.f32.to_bits(x)
+    let lsb = (bits >> 16) & 1u32
+    let rounded = bits + 0x7FFFu32 + lsb
+    (rounded >> 16).to_u16()
+}
+
+priv fn q4vt_bf16_to_f32(u: u16) -> f32 {
+    std.f32.from_bits(u.to_u32() << 16)
+}
+
+priv fn q4vt_encode_weights(vals: [f32], ggml_type: u32) -> (Vec<u8>, Vec<f64>) {
+    let raw: Vec<u8> = []
+    let ref_vals: Vec<f64> = []
+    for x in vals {
+        match ggml_type {
+            0 => {
+                raw.push_u32_le(std.f32.to_bits(x))
+                ref_vals.push(x.to_f64())
+            }
+            30 => {
+                let u = q4vt_f32_to_bf16_u16(x)
+                raw.push((u & 0xFFu16).to_u8())
+                raw.push((u >> 8).to_u8())
+                ref_vals.push(q4vt_bf16_to_f32(u).to_f64())
+            }
+            _ => {
+                raw.push_u32_le(std.f32.to_bits(x))
+                ref_vals.push(x.to_f64())
+            }
+        }
+    }
+    (raw, ref_vals)
+}
+
+priv fn q4vt_rel_l2(a: [f32], b: [f64]) -> f64 {
+    assert a.len() == b.len()
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    for i in 0u64..a.len() {
+        let d = a[i].to_f64() - b[i]
+        num += d * d
+        den += b[i] * b[i]
+    }
+    std.f64.pow(num, 0.5) / std.f64.pow(if den > 1e-18 { den } else { 1e-18 }, 0.5)
+}
+
+@overflow(wrap)
+priv fn q4vt_rng(mut seed: u64, scale: f64) -> f32 {
+    seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+    let u = ((seed >> 33) & 0x7FFFFFFFu64).to_f64() / 2147483648.0
+    ((u * 2.0 - 1.0) * scale).to_f32()
+}
+
+priv fn q4vt_vec_rng(mut seed: u64, n: u64, scale: f64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0u64..n { v.push(q4vt_rng(mut seed, scale)) }
+    v
+}
+
+priv fn q4vt_vec_one(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0u64..n { v.push(1.0f32) }
+    v
+}
+
+priv fn q4vt_append_tensor(mut buf: Vec<u8>, data: [u8], ggml_type: u32, n_in: u32, n_out: u32) -> Q4TensorRef {
+    while buf.len() % 16u64 != 0u64 { buf.push(0u8) }
+    let off = buf.len()
+    for x in data { buf.push(x) }
+    let rb = (data.len() / n_out.to_u64()).to_u32()
+    Q4TensorRef {
+        win: 0u32, off: off, file_off: off, byte_len: data.len(),
+        ggml_type: ggml_type, n_in: n_in, n_out: n_out, n_exps: 1u32,
+        row_bytes: rb, exp_bytes: data.len(),
+    }
+}
+
+priv fn q4vt_ln_f64(x: [f64], w: [f64], b: [f64], n_rows: u64, dim: u64, eps: f64) -> Vec<f64> {
+    let y: Vec<f64> = Vec.with_capacity<f64>(n_rows * dim)
+    for r in 0u64..n_rows {
+        let base = r * dim
+        let mean: f64 = 0.0
+        for i in 0u64..dim { mean += x[base + i] }
+        mean = mean / dim.to_f64()
+        let var: f64 = 0.0
+        for i in 0u64..dim {
+            let d = x[base + i] - mean
+            var += d * d
+        }
+        let inv = 1.0 / std.f64.pow(var / dim.to_f64() + eps, 0.5)
+        for i in 0u64..dim {
+            y.push((x[base + i] - mean) * inv * w[i] + b[i])
+        }
+    }
+    y
+}
+
+priv fn q4vt_mm_f64(x: [f64], w: [f64], b: [f64], n_rows: u64, n_in: u64, n_out: u64, gelu: bool, res: [f64], use_res: bool) -> Vec<f64> {
+    let y: Vec<f64> = Vec.with_capacity<f64>(n_rows * n_out)
+    for r in 0u64..n_rows {
+        for o in 0u64..n_out {
+            let acc = b[o]
+            for k in 0u64..n_in { acc += x[r * n_in + k] * w[o * n_in + k] }
+            if gelu { acc = q4vt_f64_gelu(acc) }
+            if use_res { acc += res[r * n_out + o] }
+            y.push(acc)
+        }
+    }
+    y
+}
+
+priv fn q4vt_run_parity(w_type: u32, nx: u32, ny: u32, p: u32, n_heads: u32, head_dim: u32, n_ff: u32, proj_dim: u32, side: u32, tol: f64) needs { GpuSys } fails { GpuError } {
+    let g = Gpu.open()?
+    let n_embd = n_heads * head_dim
+    let merge_dim = n_embd * 4u32
+    let n_pos = nx * ny * 4u32
+    let n_tokens = nx * ny
+    let k_patch = p * p * 3u32
+    let eps: f32 = 0.000001f32
+    let seed: u64 = 1234567u64 + w_type.to_u64() * 99u64
+
+    let pix = q4vt_vec_rng(mut seed, (nx * 2u32 * p).to_u64() * (ny * 2u32 * p).to_u64() * 3u64, 0.8)
+    let w0_f = q4vt_vec_rng(mut seed, k_patch.to_u64() * n_embd.to_u64(), 0.25)
+    let w1_f = q4vt_vec_rng(mut seed, k_patch.to_u64() * n_embd.to_u64(), 0.25)
+    let pb_f = q4vt_vec_rng(mut seed, n_embd.to_u64(), 0.1)
+    let pe_f = q4vt_vec_rng(mut seed, side.to_u64() * side.to_u64() * n_embd.to_u64(), 0.1)
+
+    let ln1w_f = q4vt_vec_one(n_embd.to_u64())
+    let ln1b_f = q4vt_vec_rng(mut seed, n_embd.to_u64(), 0.05)
+    let qkv_w_f = q4vt_vec_rng(mut seed, n_embd.to_u64() * n_embd.to_u64() * 3u64, 0.2)
+    let qkv_b_f = q4vt_vec_rng(mut seed, n_embd.to_u64() * 3u64, 0.05)
+    let ao_w_f = q4vt_vec_rng(mut seed, n_embd.to_u64() * n_embd.to_u64(), 0.2)
+    let ao_b_f = q4vt_vec_rng(mut seed, n_embd.to_u64(), 0.05)
+    let ln2w_f = q4vt_vec_one(n_embd.to_u64())
+    let ln2b_f = q4vt_vec_rng(mut seed, n_embd.to_u64(), 0.05)
+    let fu_w_f = q4vt_vec_rng(mut seed, n_embd.to_u64() * n_ff.to_u64(), 0.2)
+    let fu_b_f = q4vt_vec_rng(mut seed, n_ff.to_u64(), 0.05)
+    let fd_w_f = q4vt_vec_rng(mut seed, n_ff.to_u64() * n_embd.to_u64(), 0.2)
+    let fd_b_f = q4vt_vec_rng(mut seed, n_embd.to_u64(), 0.05)
+
+    let plnw_f = q4vt_vec_one(n_embd.to_u64())
+    let plnb_f = q4vt_vec_rng(mut seed, n_embd.to_u64(), 0.05)
+    let m0w_f = q4vt_vec_rng(mut seed, merge_dim.to_u64() * merge_dim.to_u64(), 0.1)
+    let m0b_f = q4vt_vec_rng(mut seed, merge_dim.to_u64(), 0.05)
+    let m2w_f = q4vt_vec_rng(mut seed, merge_dim.to_u64() * proj_dim.to_u64(), 0.1)
+    let m2b_f = q4vt_vec_rng(mut seed, proj_dim.to_u64(), 0.05)
+
+    let (w0_b, w0_r) = q4vt_encode_weights(w0_f, w_type)
+    let (w1_b, w1_r) = q4vt_encode_weights(w1_f, w_type)
+    let (pb_b, pb_r) = q4vt_encode_weights(pb_f, 0u32)
+    let (pe_b, pe_r) = q4vt_encode_weights(pe_f, w_type)
+    let (ln1w_b, ln1w_r) = q4vt_encode_weights(ln1w_f, 0u32)
+    let (ln1b_b, ln1b_r) = q4vt_encode_weights(ln1b_f, 0u32)
+    let (qkv_w_b, qkv_w_r) = q4vt_encode_weights(qkv_w_f, w_type)
+    let (qkv_b_b, qkv_b_r) = q4vt_encode_weights(qkv_b_f, 0u32)
+    let (ao_w_b, ao_w_r) = q4vt_encode_weights(ao_w_f, w_type)
+    let (ao_b_b, ao_b_r) = q4vt_encode_weights(ao_b_f, 0u32)
+    let (ln2w_b, ln2w_r) = q4vt_encode_weights(ln2w_f, 0u32)
+    let (ln2b_b, ln2b_r) = q4vt_encode_weights(ln2b_f, 0u32)
+    let (fu_w_b, fu_w_r) = q4vt_encode_weights(fu_w_f, w_type)
+    let (fu_b_b, fu_b_r) = q4vt_encode_weights(fu_b_f, 0u32)
+    let (fd_w_b, fd_w_r) = q4vt_encode_weights(fd_w_f, w_type)
+    let (fd_b_b, fd_b_r) = q4vt_encode_weights(fd_b_f, 0u32)
+    let (plnw_b, plnw_r) = q4vt_encode_weights(plnw_f, 0u32)
+    let (plnb_b, plnb_r) = q4vt_encode_weights(plnb_f, 0u32)
+    let (m0w_b, m0w_r) = q4vt_encode_weights(m0w_f, w_type)
+    let (m0b_b, m0b_r) = q4vt_encode_weights(m0b_f, 0u32)
+    let (m2w_b, m2w_r) = q4vt_encode_weights(m2w_f, w_type)
+    let (m2b_b, m2b_r) = q4vt_encode_weights(m2b_f, 0u32)
+
+    let blob: Vec<u8> = []
+    let r_w0 = q4vt_append_tensor(mut blob, w0_b, w_type, k_patch, n_embd)
+    let r_w1 = q4vt_append_tensor(mut blob, w1_b, w_type, k_patch, n_embd)
+    let r_pb = q4vt_append_tensor(mut blob, pb_b, 0u32, n_embd, 1u32)
+    let r_pe = q4vt_append_tensor(mut blob, pe_b, w_type, n_embd, side * side)
+    let r_ln1w = q4vt_append_tensor(mut blob, ln1w_b, 0u32, n_embd, 1u32)
+    let r_ln1b = q4vt_append_tensor(mut blob, ln1b_b, 0u32, n_embd, 1u32)
+    let r_qkvw = q4vt_append_tensor(mut blob, qkv_w_b, w_type, n_embd, n_embd * 3u32)
+    let r_qkvb = q4vt_append_tensor(mut blob, qkv_b_b, 0u32, n_embd * 3u32, 1u32)
+    let r_aow = q4vt_append_tensor(mut blob, ao_w_b, w_type, n_embd, n_embd)
+    let r_aob = q4vt_append_tensor(mut blob, ao_b_b, 0u32, n_embd, 1u32)
+    let r_ln2w = q4vt_append_tensor(mut blob, ln2w_b, 0u32, n_embd, 1u32)
+    let r_ln2b = q4vt_append_tensor(mut blob, ln2b_b, 0u32, n_embd, 1u32)
+    let r_fuw = q4vt_append_tensor(mut blob, fu_w_b, w_type, n_embd, n_ff)
+    let r_fub = q4vt_append_tensor(mut blob, fu_b_b, 0u32, n_ff, 1u32)
+    let r_fdw = q4vt_append_tensor(mut blob, fd_w_b, w_type, n_ff, n_embd)
+    let r_fdb = q4vt_append_tensor(mut blob, fd_b_b, 0u32, n_embd, 1u32)
+    let r_plnw = q4vt_append_tensor(mut blob, plnw_b, 0u32, n_embd, 1u32)
+    let r_plnb = q4vt_append_tensor(mut blob, plnb_b, 0u32, n_embd, 1u32)
+    let r_m0w = q4vt_append_tensor(mut blob, m0w_b, w_type, merge_dim, merge_dim)
+    let r_m0b = q4vt_append_tensor(mut blob, m0b_b, 0u32, merge_dim, 1u32)
+    let r_m2w = q4vt_append_tensor(mut blob, m2w_b, w_type, merge_dim, proj_dim)
+    let r_m2b = q4vt_append_tensor(mut blob, m2b_b, 0u32, proj_dim, 1u32)
+
+    let wbuf = g.buffer(blob.len())?
+    wbuf.write(0u64, blob)?
+    let cfg = Q4VisionConfig {
+        patch_size: p, image_size: side * p, n_embd: n_embd, n_ff: n_ff,
+        n_layers: 1u32, n_heads: n_heads, head_dim: head_dim, merge_size: 2u32,
+        projection_dim: proj_dim, norm_eps: eps, use_gelu: true,
+        image_mean: [0.5f32, 0.5, 0.5], image_std: [0.5f32, 0.5, 0.5],
+        min_tokens: 1u32, max_tokens: 4096u32, n_pos_per_side: side,
+    }
+    let layer = Q4VisionLayer {
+        ln1_w: r_ln1w, ln1_b: r_ln1b, attn_qkv_w: r_qkvw, attn_qkv_b: r_qkvb,
+        attn_out_w: r_aow, attn_out_b: r_aob, ln2_w: r_ln2w, ln2_b: r_ln2b,
+        ffn_up_w: r_fuw, ffn_up_b: r_fub, ffn_down_w: r_fdw, ffn_down_b: r_fdb,
+    }
+    let model = Q4VisionModel {
+        config: cfg,
+        weights: Q4VisionWeights {
+            patch_embd_0: r_w0, patch_embd_1: r_w1, patch_embd_b: r_pb, pos_embd: r_pe,
+            layers: [layer], post_ln_w: r_plnw, post_ln_b: r_plnb,
+            mm0_w: r_m0w, mm0_b: r_m0b, mm2_w: r_m2w, mm2_b: r_m2b,
+        },
+        windows: [Q4Window { buf: wbuf, file_off: 0u64, len: blob.len() }],
+        path: "synthetic", file_len: blob.len(), tensor_count: 22u32,
+    }
+    let vg = Q4VisionGraph.open(g, move model)?
+    defer { vg.close(); vg.model.close() }
+
+    let img = Q4VisionImage {
+        width: nx * 2u32 * p, height: ny * 2u32 * p, nx: nx, ny: ny,
+        n_patches: n_pos, n_tokens: n_tokens, pixels_chw: pix.clone(), digest: [0u8; 32],
+    }
+    let got = vg.encode(img)?
+    assert got.n_tokens == n_tokens && got.dim == proj_dim
+
+    // Pure float64 reference forward pass.
+    let gw = (nx * 2u32).to_u64()
+    let gh = (ny * 2u32).to_u64()
+    let pu = p.to_u64()
+    let W = gw * pu
+    let H = gh * pu
+    let eu = n_embd.to_u64()
+    let su = side.to_u64()
+    let x: Vec<f64> = Vec.with_capacity<f64>(n_pos.to_u64() * eu)
+    for row in 0u64..n_pos.to_u64() {
+        let dx = row & 1u64
+        let dy = (row >> 1u64) & 1u64
+        let blk = row >> 2u64
+        let tx = blk % nx.to_u64()
+        let ty = blk / nx.to_u64()
+        let gx = tx * 2u64 + dx
+        let gy = ty * 2u64 + dy
+        for o in 0u64..eu {
+            let acc = pb_r[o]
+            for c in 0u64..3u64 {
+                for py in 0u64..pu {
+                    for px in 0u64..pu {
+                        let xv = pix[(c * H + gy * pu + py) * W + gx * pu + px].to_f64()
+                        let wi = ((o * 3u64 + c) * pu + py) * pu + px
+                        acc += xv * (w0_r[wi] + w1_r[wi])
+                    }
+                }
+            }
+            let pe: f64 = if gw == su && gh == su {
+                pe_r[(gy * su + gx) * eu + o]
+            } else {
+                let sx = if gw > 1u64 { gx.to_f64() * (su - 1u64).to_f64() / (gw - 1u64).to_f64() } else { 0.0 }
+                let sy = if gh > 1u64 { gy.to_f64() * (su - 1u64).to_f64() / (gh - 1u64).to_f64() } else { 0.0 }
+                let x0 = if sx.to_u64() < su { sx.to_u64() } else { su - 1u64 }
+                let x1 = if x0 + 1u64 < su { x0 + 1u64 } else { su - 1u64 }
+                let y0 = if sy.to_u64() < su { sy.to_u64() } else { su - 1u64 }
+                let y1 = if y0 + 1u64 < su { y0 + 1u64 } else { su - 1u64 }
+                let fx = sx - x0.to_f64()
+                let fy = sy - y0.to_f64()
+                let v00 = pe_r[(y0 * su + x0) * eu + o]
+                let v01 = pe_r[(y0 * su + x1) * eu + o]
+                let v10 = pe_r[(y1 * su + x0) * eu + o]
+                let v11 = pe_r[(y1 * su + x1) * eu + o]
+                (v00 * (1.0 - fx) + v01 * fx) * (1.0 - fy) + (v10 * (1.0 - fx) + v11 * fx) * fy
+            }
+            x.push(acc + pe)
+        }
+    }
+
+    let empty_r: Vec<f64> = []
+    let n1 = q4vt_ln_f64(x, ln1w_r, ln1b_r, n_pos.to_u64(), eu, eps.to_f64())
+    let qkv = q4vt_mm_f64(n1, qkv_w_r, qkv_b_r, n_pos.to_u64(), eu, eu * 3u64, false, empty_r, false)
+
+    let hu = n_heads.to_u64()
+    let du = head_dim.to_u64()
+    let half_d = du / 2u64
+    let quarter_d = du / 4u64
+    let npu = n_pos.to_u64()
+    let q_buf: Vec<f64> = []
+    let k_buf: Vec<f64> = []
+    let v_buf: Vec<f64> = []
+    for _ in 0u64..(hu * npu * du) { q_buf.push(0.0); k_buf.push(0.0); v_buf.push(0.0) }
+    for h in 0u64..hu {
+        for row in 0u64..npu {
+            let dx = row & 1u64
+            let dy = (row >> 1u64) & 1u64
+            let blk = row >> 2u64
+            let tx = blk % nx.to_u64()
+            let ty = blk / nx.to_u64()
+            let xc = (tx * 2u64 + dx).to_f64()
+            let yc = (ty * 2u64 + dy).to_f64()
+            let src = row * (3u64 * eu) + h * du
+            let dst = (h * npu + row) * du
+            for ic in 0u64..half_d {
+                let si = if ic < quarter_d { ic } else { ic - quarter_d }
+                let pv = if ic < quarter_d { yc } else { xc }
+                let ang = pv * std.f64.pow(10000.0, -2.0 * si.to_f64() / half_d.to_f64())
+                let cs = std.f64.cos(ang)
+                let sn = std.f64.sin(ang)
+                let q0 = qkv[src + ic]
+                let q1 = qkv[src + ic + half_d]
+                q_buf[dst + ic] = q0 * cs - q1 * sn
+                q_buf[dst + ic + half_d] = q0 * sn + q1 * cs
+                let k0 = qkv[src + eu + ic]
+                let k1 = qkv[src + eu + ic + half_d]
+                k_buf[dst + ic] = k0 * cs - k1 * sn
+                k_buf[dst + ic + half_d] = k0 * sn + k1 * cs
+                v_buf[dst + ic] = qkv[src + 2u64 * eu + ic]
+                v_buf[dst + ic + half_d] = qkv[src + 2u64 * eu + ic + half_d]
+            }
+        }
+    }
+
+    let attn_out: Vec<f64> = []
+    for _ in 0u64..(npu * eu) { attn_out.push(0.0) }
+    let scale = 1.0 / std.f64.pow(du.to_f64(), 0.5)
+    for h in 0u64..hu {
+        for r in 0u64..npu {
+            let scores: Vec<f64> = Vec.with_capacity<f64>(npu)
+            let mx: f64 = -1e30
+            for j in 0u64..npu {
+                let dt: f64 = 0.0
+                for d in 0u64..du { dt += q_buf[(h * npu + r) * du + d] * k_buf[(h * npu + j) * du + d] }
+                let sc = dt * scale
+                if sc > mx { mx = sc }
+                scores.push(sc)
+            }
+            let sum_e: f64 = 0.0
+            for j in 0u64..npu {
+                let ew = std.f64.exp(scores[j] - mx)
+                scores[j] = ew
+                sum_e += ew
+            }
+            for d in 0u64..du {
+                let acc: f64 = 0.0
+                for j in 0u64..npu { acc += scores[j] * v_buf[(h * npu + j) * du + d] }
+                attn_out[r * eu + h * du + d] = acc / sum_e
+            }
+        }
+    }
+
+    let x_a = q4vt_mm_f64(attn_out, ao_w_r, ao_b_r, npu, eu, eu, false, x, true)
+    let n2 = q4vt_ln_f64(x_a, ln2w_r, ln2b_r, npu, eu, eps.to_f64())
+    let ffn = q4vt_mm_f64(n2, fu_w_r, fu_b_r, npu, eu, n_ff.to_u64(), true, empty_r, false)
+    let x_b = q4vt_mm_f64(ffn, fd_w_r, fd_b_r, npu, n_ff.to_u64(), eu, false, x_a, true)
+
+    let pn = q4vt_ln_f64(x_b, plnw_r, plnb_r, npu, eu, eps.to_f64())
+    let mg = q4vt_mm_f64(pn, m0w_r, m0b_r, n_tokens.to_u64(), merge_dim.to_u64(), merge_dim.to_u64(), true, empty_r, false)
+    let want = q4vt_mm_f64(mg, m2w_r, m2b_r, n_tokens.to_u64(), merge_dim.to_u64(), proj_dim.to_u64(), false, empty_r, false)
+
+    let err = q4vt_rel_l2(got.data, want)
+    assert err < tol
+}
+
+test "q4 vision: F32 non-square non-power-of-2 ViT matches float64 reference" {
+    provide { GpuSys } {
+        q4vt_run_parity(0u32, 3u32, 2u32, 2u32, 2u32, 12u32, 48u32, 20u32, 4u32, 0.0001)?
+    }
+}
+
+test "q4 vision: BF16 head_dim=72 non-32-aligned FFN matches float64 reference" {
+    provide { GpuSys } {
+        q4vt_run_parity(30u32, 2u32, 2u32, 2u32, 1u32, 72u32, 80u32, 40u32, 3u32, 0.002)?
+    }
+}
+
+test "q4 vision: real models/mmproj-BF16.gguf encodes synthetic image end-to-end" {
+    provide { GpuSys, std.sys.Host } {
+        let path = "models/mmproj-BF16.gguf"
+        if !(std.sys.Fs.exists(path) ?? false) {
+            std.sys.Stdio.eprintln("SKIP q4 vision real: $path not found")
+            return
+        }
+        let g = Gpu.open()?
+        let m = Q4VisionModel.open(g, path)?
+        let c = m.config
+        let vg = Q4VisionGraph.open(g, move m)?
+        defer { vg.close(); vg.model.close() }
+
+        let w: u32 = 256u32
+        let h: u32 = 192u32
+        let rgb: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+        for y in 0u32..h {
+            for x in 0u32..w {
+                rgb.push((x & 255u32).to_u8())
+                rgb.push((y & 255u32).to_u8())
+                rgb.push(((x + y) & 255u32).to_u8())
+            }
+        }
+        let img = q4_preprocess_image(Q4ImageRgb { width: w, height: h, rgb: rgb }, c.patch_size, c.merge_size, c.min_tokens, c.max_tokens, c.image_mean, c.image_std)?
+        assert img.nx == 8u32 && img.ny == 6u32 && img.n_tokens == 48u32
+
+        let e1 = vg.encode(img)?
+        let t1_ms = vg.last_gpu_ns.to_f64() / 1_000_000.0
+        assert e1.n_tokens == 48u32 && e1.dim == 2048u32
+        assert e1.data.len() == 48u64 * 2048u64
+        let min_v: f64 = 1e30
+        let max_v: f64 = -1e30
+        for x in e1.data {
+            assert std.f32.is_finite(x)
+            let xf = x.to_f64()
+            if xf < min_v { min_v = xf }
+            if xf > max_v { max_v = xf }
+        }
+        assert max_v - min_v > 0.01
+
+        // Deterministic repeat run.
+        let e2 = vg.encode(img)?
+        let t2_ms = vg.last_gpu_ns.to_f64() / 1_000_000.0
+        let max_diff: f64 = 0.0
+        for i in 0u64..e1.data.len() {
+            let d = std.f64.abs(e1.data[i].to_f64() - e2.data[i].to_f64())
+            if d > max_diff { max_diff = d }
+        }
+        assert max_diff < 0.0001
+
+        // Verify direct compatibility with q4_prompt_build (Phase 1 -> Phase 2 bridge).
+        let ids: Vec<u32> = [10u32, 20u32]
+        for _ in 0u32..48u32 { ids.push(248056u32) }
+        ids.push(30u32)
+        let slot = Q4ImageSlot { tok_start: 2u64, n_tokens: 48u32, nx: 8u32, ny: 6u32, digest: img.digest }
+        let pi = q4_prompt_build(Q4PromptPlan { ids: ids, slots: [slot] }, [e1], 2048u32, 0u32)?
+        assert pi.has_images() && pi.cursor_after == 11u32
+        assert pi.pos[2] == Q4Pos4 { t: 2, y: 2, x: 2, z: 0 }
+        assert pi.pos[50] == Q4Pos4 { t: 10, y: 10, x: 10, z: 10 }
+
+        std.sys.Stdio.eprintln("REAL MMPROJ ENCODE OK: 256x192 -> 48x2048 | range=[$min_v, $max_v] | run1=${t1_ms} ms run2=${t2_ms} ms")
+    }
+}

@@ -1,0 +1,204 @@
+/// Metal execution graph for the Qwen4 / Qwen3-VL vision encoder (ViT + 2x2 merger MLP).
+namespace bcpp
+
+priv struct Q4VisionScratch {
+    cap_patches: u32
+    pixels: Buf
+    x0: Buf
+    x1: Buf
+    norm: Buf
+    qkv: Buf
+    q: Buf
+    k: Buf
+    v: Buf
+    attn_out: Buf
+    ffn: Buf
+    merge: Buf
+    out: Buf
+}
+
+pub struct Q4VisionGraph {
+    priv g: Gpu
+    priv pipes: Q4VisionPipes
+    priv model: Q4VisionModel
+    priv scratch: Option<Q4VisionScratch>
+    pub last_gpu_ns: u64
+}
+
+pub fn Q4VisionGraph.open(g: Gpu, move model: Q4VisionModel) -> Q4VisionGraph needs { GpuSys } fails { GpuError } {
+    let c = model.config
+    if c.head_dim > 128u32 {
+        fail GpuError { message: "q4_vision: head_dim ${c.head_dim} exceeds kernel limit 128" }
+    }
+    let pipes = Q4VisionPipes.open(g)?
+    Q4VisionGraph { g: g, pipes: pipes, model: model, scratch: .None, last_gpu_ns: 0u64 }
+}
+
+priv fn q4v_free_scratch(s: Q4VisionScratch) needs { GpuSys } {
+    s.pixels.release()
+    s.x0.release()
+    s.x1.release()
+    s.norm.release()
+    s.qkv.release()
+    s.q.release()
+    s.k.release()
+    s.v.release()
+    s.attn_out.release()
+    s.ffn.release()
+    s.merge.release()
+    s.out.release()
+}
+
+pub fn Q4VisionGraph.close(mut vg: Q4VisionGraph) needs { GpuSys } {
+    if vg.scratch is .Some(s) {
+        q4v_free_scratch(s)
+        vg.scratch = .None
+    }
+}
+
+/// Releases both scratch buffers and the underlying `Q4VisionModel` mappings.
+pub fn Q4VisionGraph.release(mut vg: Q4VisionGraph) needs { GpuSys } {
+    vg.close()
+    vg.model.close()
+}
+
+pub fn Q4VisionGraph.config(vg: Q4VisionGraph) -> Q4VisionConfig { vg.model.config }
+
+priv fn q4v_alloc_scratch(g: Gpu, c: Q4VisionConfig, n_patches: u32) -> Q4VisionScratch needs { GpuSys } fails { GpuError } {
+    let p = n_patches.to_u64()
+    let n_tokens = p / 4u64
+    let embd = c.n_embd.to_u64()
+    let pix_bytes = p * c.patch_size.to_u64() * c.patch_size.to_u64() * 3u64 * 4u64
+    let hidden_bytes = p * embd * 4u64
+    let qkv_bytes = hidden_bytes * 3u64
+    let ffn_bytes = p * c.n_ff.to_u64() * 4u64
+    let merge_bytes = n_tokens * embd * 4u64 * 4u64
+    let out_bytes = n_tokens * c.projection_dim.to_u64() * 4u64
+    Q4VisionScratch {
+        cap_patches: n_patches,
+        pixels: g.buffer(pix_bytes)?,
+        x0: g.buffer(hidden_bytes)?,
+        x1: g.buffer(hidden_bytes)?,
+        norm: g.buffer(hidden_bytes)?,
+        qkv: g.buffer(qkv_bytes)?,
+        q: g.buffer(hidden_bytes)?,
+        k: g.buffer(hidden_bytes)?,
+        v: g.buffer(hidden_bytes)?,
+        attn_out: g.buffer(hidden_bytes)?,
+        ffn: g.buffer(ffn_bytes)?,
+        merge: g.buffer(merge_bytes)?,
+        out: g.buffer(out_bytes)?,
+    }
+}
+
+priv fn q4v_f32s_to_bytes(vals: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(vals.len() * 4u64)
+    for x in vals { out.push_u32_le(std.f32.to_bits(x)) }
+    out
+}
+
+priv fn q4v_bytes_to_f32s(raw: [u8]) -> Vec<f32> {
+    let n = raw.len() / 4u64
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64)))
+    }
+    out
+}
+
+/// Runs a preprocessed `Q4VisionImage` through the Metal ViT and returns merged LLM-space embeddings.
+pub fn Q4VisionGraph.encode(mut vg: Q4VisionGraph, img: Q4VisionImage) -> Q4ImageEmbs needs { GpuSys } fails { GpuError } {
+    let c = vg.model.config
+    if img.nx == 0u32 || img.ny == 0u32 || img.n_patches != img.nx * img.ny * 4u32 {
+        fail GpuError { message: "q4_vision: invalid image grid ${img.nx}x${img.ny}" }
+    }
+    let want_w = img.nx * 2u32 * c.patch_size
+    let want_h = img.ny * 2u32 * c.patch_size
+    if img.width != want_w || img.height != want_h {
+        fail GpuError { message: "q4_vision: image size ${img.width}x${img.height} != expected ${want_w}x${want_h}" }
+    }
+    let want_pix = want_w.to_u64() * want_h.to_u64() * 3u64
+    if img.pixels_chw.len() != want_pix {
+        fail GpuError { message: "q4_vision: pixel count ${img.pixels_chw.len()} != expected $want_pix" }
+    }
+
+    let need_alloc = match vg.scratch {
+        .None => true,
+        .Some(s) => s.cap_patches < img.n_patches,
+    }
+    if need_alloc {
+        if vg.scratch is .Some(old) { q4v_free_scratch(old) }
+        vg.scratch = .Some(q4v_alloc_scratch(vg.g, c, img.n_patches)?)
+    }
+    let .Some(s) = vg.scratch else { fail GpuError { message: "q4_vision: internal scratch error" } }
+
+    let pix_bytes = q4v_f32s_to_bytes(img.pixels_chw)
+    s.pixels.write(0u64, pix_bytes)?
+
+    let wins = vg.model.windows
+    let mw = vg.model.weights
+    let pipes = vg.pipes
+    let e = vg.g.begin()?
+
+    pipes.patch_embed_pos(
+        e, s.pixels,
+        mw.patch_embd_0.at(wins)?, mw.patch_embd_1.at(wins)?,
+        mw.patch_embd_b.at(wins)?, mw.pos_embd.at(wins)?,
+        s.x0,
+        c.patch_size, img.nx, img.ny, c.n_embd, c.n_pos_per_side,
+        mw.patch_embd_0.ggml_type, mw.patch_embd_1.ggml_type, mw.pos_embd.ggml_type,
+    )?
+    e.barrier()?
+
+    let x_cur = s.x0
+    let x_nxt = s.x1
+    let n_pos = img.n_patches
+    for li in 0u64..mw.layers.len() {
+        let l = mw.layers[li]
+        pipes.layernorm(e, x_cur, l.ln1_w.at(wins)?, l.ln1_b.at(wins)?, s.norm, n_pos, c.n_embd, c.norm_eps)?
+        e.barrier()?
+        pipes.gemm(e, s.norm, l.attn_qkv_w.at(wins)?, l.attn_qkv_w.ggml_type, l.attn_qkv_b.at(wins)?, s.qkv, s.qkv, n_pos, c.n_embd, c.n_embd * 3u32, false, false)?
+        e.barrier()?
+        pipes.qkv_rope_split(e, s.qkv, s.q, s.k, s.v, img.nx, img.ny, c.n_heads, c.head_dim)?
+        e.barrier()?
+        pipes.full_attn(e, s.q, s.k, s.v, s.attn_out, n_pos, c.n_heads, c.head_dim)?
+        e.barrier()?
+        pipes.gemm(e, s.attn_out, l.attn_out_w.at(wins)?, l.attn_out_w.ggml_type, l.attn_out_b.at(wins)?, x_cur, x_nxt, n_pos, c.n_embd, c.n_embd, false, true)?
+        e.barrier()?
+        let tmp_swap = x_cur
+        x_cur = x_nxt
+        x_nxt = tmp_swap
+
+        pipes.layernorm(e, x_cur, l.ln2_w.at(wins)?, l.ln2_b.at(wins)?, s.norm, n_pos, c.n_embd, c.norm_eps)?
+        e.barrier()?
+        pipes.gemm(e, s.norm, l.ffn_up_w.at(wins)?, l.ffn_up_w.ggml_type, l.ffn_up_b.at(wins)?, s.ffn, s.ffn, n_pos, c.n_embd, c.n_ff, true, false)?
+        e.barrier()?
+        pipes.gemm(e, s.ffn, l.ffn_down_w.at(wins)?, l.ffn_down_w.ggml_type, l.ffn_down_b.at(wins)?, x_cur, x_nxt, n_pos, c.n_ff, c.n_embd, false, true)?
+        e.barrier()?
+        let tmp_swap2 = x_cur
+        x_cur = x_nxt
+        x_nxt = tmp_swap2
+    }
+
+    // post_ln -> already in 2x2 merge-block order so [n_pos, n_embd] == [n_tokens, 4*n_embd].
+    pipes.layernorm(e, x_cur, mw.post_ln_w.at(wins)?, mw.post_ln_b.at(wins)?, s.norm, n_pos, c.n_embd, c.norm_eps)?
+    e.barrier()?
+    let merge_dim = c.n_embd * 4u32
+    pipes.gemm(e, s.norm, mw.mm0_w.at(wins)?, mw.mm0_w.ggml_type, mw.mm0_b.at(wins)?, s.merge, s.merge, img.n_tokens, merge_dim, merge_dim, true, false)?
+    e.barrier()?
+    pipes.gemm(e, s.merge, mw.mm2_w.at(wins)?, mw.mm2_w.ggml_type, mw.mm2_b.at(wins)?, s.out, s.out, img.n_tokens, merge_dim, c.projection_dim, false, false)?
+
+    e.submit()?
+    let span = e.wait()?
+    vg.last_gpu_ns = span.end_ns - span.start_ns
+
+    let out_bytes_len = img.n_tokens.to_u64() * c.projection_dim.to_u64() * 4u64
+    let raw: Vec<u8> = Vec.with_capacity<u8>(out_bytes_len)
+    for _ in 0u64..out_bytes_len { raw.push(0u8) }
+    s.out.read(0u64, mut raw)?
+    Q4ImageEmbs {
+        n_tokens: img.n_tokens,
+        dim: c.projection_dim,
+        data: q4v_bytes_to_f32s(raw),
+    }
+}

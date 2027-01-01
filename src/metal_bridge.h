@@ -28,3 +28,5 @@ int32_t  bc_enc_barrier(uint64_t enc);
 int32_t  bc_cb_commit(uint64_t cb, uint64_t enc);
 int32_t  bc_cb_wait(uint64_t cb, uint64_t *out_gpu_start_ns, uint64_t *out_gpu_end_ns);
 void     bc_release(uint64_t handle);
+int32_t  bc_image_probe(const uint8_t *data, size_t len, uint32_t *out_w, uint32_t *out_h);
+int32_t  bc_image_decode_rgb(const uint8_t *data, size_t len, uint8_t *out_rgb, size_t out_cap, uint32_t *out_w, uint32_t *out_h);

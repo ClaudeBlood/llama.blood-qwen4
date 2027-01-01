@@ -1,6 +1,8 @@
 // Owned Metal bridge. Derived in part from blood-metal (MIT); see THIRD_PARTY.md.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
 #include <fcntl.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -29,6 +31,10 @@ static const char bc_msl[] = {
 #embed "kernels/q4_attn.metal"
     ,
 #embed "kernels/q4_mtp.metal"
+    ,
+#embed "kernels/q4_vision.metal"
+    ,
+#embed "kernels/q4_dflash.metal"
     ,
 #embed "kernels/ink_quants.metal"
     ,
@@ -262,3 +268,128 @@ int32_t bc_cb_wait(uint64_t cb, uint64_t *t0, uint64_t *t1) {
     }
 }
 void bc_release(uint64_t h) { if (h) { id o = (__bridge_transfer id)(void *)(uintptr_t)h; (void)o; } }
+
+static uint32_t bc_image_orientation(CGImageSourceRef src) {
+    uint32_t orient = 1;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+    if (props) {
+        CFTypeRef val = CFDictionaryGetValue(props, kCGImagePropertyOrientation);
+        if (val && CFGetTypeID(val) == CFNumberGetTypeID()) {
+            int32_t o = 1;
+            if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt32Type, &o) && o >= 1 && o <= 8) {
+                orient = (uint32_t)o;
+            }
+        }
+        CFRelease(props);
+    }
+    return orient;
+}
+
+int32_t bc_image_probe(const uint8_t *data, size_t len, uint32_t *out_w, uint32_t *out_h) {
+    @autoreleasepool {
+        if (!data || len == 0 || !out_w || !out_h) return bc_fail("invalid image probe arguments");
+        CFDataRef cf = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, data, (CFIndex)len, kCFAllocatorNull);
+        if (!cf) return bc_fail("failed to wrap image bytes");
+        CGImageSourceRef src = CGImageSourceCreateWithData(cf, NULL);
+        CFRelease(cf);
+        if (!src) return bc_fail("unsupported or corrupt image data");
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+        if (!props) { CFRelease(src); return bc_fail("cannot read image properties"); }
+        int64_t w = 0, h = 0;
+        CFTypeRef vw = CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+        CFTypeRef vh = CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+        if (vw && CFGetTypeID(vw) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)vw, kCFNumberSInt64Type, &w);
+        if (vh && CFGetTypeID(vh) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)vh, kCFNumberSInt64Type, &h);
+        CFRelease(props);
+        uint32_t orient = bc_image_orientation(src);
+        CFRelease(src);
+        if (w <= 0 || h <= 0 || w > 65536 || h > 65536) return bc_fail("invalid image dimensions");
+        if (orient >= 5 && orient <= 8) { int64_t tmp = w; w = h; h = tmp; }
+        *out_w = (uint32_t)w;
+        *out_h = (uint32_t)h;
+        return 0;
+    }
+}
+
+int32_t bc_image_decode_rgb(const uint8_t *data, size_t len, uint8_t *out_rgb, size_t out_cap, uint32_t *out_w, uint32_t *out_h) {
+    @autoreleasepool {
+        if (!data || len == 0 || !out_rgb || !out_w || !out_h) return bc_fail("invalid image decode arguments");
+        CFDataRef cf = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, data, (CFIndex)len, kCFAllocatorNull);
+        if (!cf) return bc_fail("failed to wrap image bytes");
+        CGImageSourceRef src = CGImageSourceCreateWithData(cf, NULL);
+        CFRelease(cf);
+        if (!src) return bc_fail("unsupported or corrupt image data");
+        uint32_t orient = bc_image_orientation(src);
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+        CFRelease(src);
+        if (!img) return bc_fail("cannot decode image frame");
+        size_t raw_w = CGImageGetWidth(img);
+        size_t raw_h = CGImageGetHeight(img);
+        if (raw_w == 0 || raw_h == 0 || raw_w > 65536 || raw_h > 65536) {
+            CGImageRelease(img);
+            return bc_fail("invalid decoded image dimensions");
+        }
+        bool swapped = (orient >= 5 && orient <= 8);
+        size_t dst_w = swapped ? raw_h : raw_w;
+        size_t dst_h = swapped ? raw_w : raw_h;
+        if (dst_w > SIZE_MAX / dst_h || (dst_w * dst_h) > SIZE_MAX / 4) {
+            CGImageRelease(img);
+            return bc_fail("image buffer size overflow");
+        }
+        size_t rgb_bytes = dst_w * dst_h * 3;
+        if (rgb_bytes > out_cap) {
+            CGImageRelease(img);
+            return bc_fail("image RGB output buffer too small");
+        }
+        size_t rgba_bytes = dst_w * dst_h * 4;
+        uint8_t *rgba = (uint8_t *)malloc(rgba_bytes);
+        if (!rgba) {
+            CGImageRelease(img);
+            return bc_fail("out of memory decoding image");
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) {
+            free(rgba);
+            CGImageRelease(img);
+            return bc_fail("cannot create sRGB colorspace");
+        }
+        CGContextRef ctx = CGBitmapContextCreate(rgba, dst_w, dst_h, 8, dst_w * 4, cs,
+            (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (!ctx) {
+            free(rgba);
+            CGImageRelease(img);
+            return bc_fail("cannot create bitmap context");
+        }
+        // Composite transparent pixels over white to match Pillow/mtmd RGBA handling.
+        CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+        CGContextFillRect(ctx, CGRectMake(0.0, 0.0, (CGFloat)dst_w, (CGFloat)dst_h));
+        CGFloat rw = (CGFloat)raw_w;
+        CGFloat rh = (CGFloat)raw_h;
+        CGFloat dw = (CGFloat)dst_w;
+        CGFloat dh = (CGFloat)dst_h;
+        switch (orient) {
+            case 2: CGContextTranslateCTM(ctx, dw, 0.0); CGContextScaleCTM(ctx, -1.0, 1.0); break;
+            case 3: CGContextTranslateCTM(ctx, dw, dh); CGContextRotateCTM(ctx, (CGFloat)M_PI); break;
+            case 4: CGContextTranslateCTM(ctx, 0.0, dh); CGContextScaleCTM(ctx, 1.0, -1.0); break;
+            case 5: CGContextTranslateCTM(ctx, 0.0, dh); CGContextRotateCTM(ctx, -(CGFloat)M_PI_2); CGContextScaleCTM(ctx, 1.0, -1.0); CGContextTranslateCTM(ctx, 0.0, -rh); break;
+            case 6: CGContextTranslateCTM(ctx, 0.0, dh); CGContextRotateCTM(ctx, -(CGFloat)M_PI_2); break;
+            case 7: CGContextTranslateCTM(ctx, dw, 0.0); CGContextRotateCTM(ctx, (CGFloat)M_PI_2); CGContextScaleCTM(ctx, 1.0, -1.0); CGContextTranslateCTM(ctx, 0.0, -rh); break;
+            case 8: CGContextTranslateCTM(ctx, dw, 0.0); CGContextRotateCTM(ctx, (CGFloat)M_PI_2); break;
+            default: break;
+        }
+        CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, rw, rh), img);
+        CGContextRelease(ctx);
+        CGImageRelease(img);
+        size_t n_px = dst_w * dst_h;
+        for (size_t i = 0; i < n_px; i++) {
+            out_rgb[i * 3 + 0] = rgba[i * 4 + 0];
+            out_rgb[i * 3 + 1] = rgba[i * 4 + 1];
+            out_rgb[i * 3 + 2] = rgba[i * 4 + 2];
+        }
+        free(rgba);
+        *out_w = (uint32_t)dst_w;
+        *out_h = (uint32_t)dst_h;
+        return 0;
+    }
+}

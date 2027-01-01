@@ -34,6 +34,11 @@ pub fn q4_none_ref() -> Q4TensorRef {
 
 pub fn Q4TensorRef.is_present(t: Q4TensorRef) -> bool { t.n_in > 0 }
 
+/// True when the model declares non-zero M-RoPE sections, so attention must use 4-D positions.
+pub fn Q4Config.uses_mrope(c: Q4Config) -> bool {
+    c.rope_sections[0] + c.rope_sections[1] + c.rope_sections[2] + c.rope_sections[3] > 0u32
+}
+
 @derive(Copy)
 pub struct Q4WindowPlan {
     pub file_off: u64
@@ -423,6 +428,10 @@ priv fn q4_parse_config(head: [u8], data_offset: u64) -> Q4Config fails { GpuErr
         if sec.len() < 4 { fail GpuError { message: "qwen4exp.rope.dimension_sections has ${sec.len()} entries, need 4" } }
         for i in 0u64..4 { rope_sections[i] = sec[i] }
     }
+    let sec_sum = rope_sections[0] + rope_sections[1] + rope_sections[2] + rope_sections[3]
+    if sec_sum > rope_dim / 2u32 {
+        fail GpuError { message: "qwen4exp.rope.dimension_sections sum ($sec_sum) exceeds rope_dim/2 (${rope_dim / 2u32})" }
+    }
     let norm_eps = q4_need_f32(head, "qwen4exp.attention.layer_norm_rms_epsilon")?
     let n_expert = q4_kv_u32(head, "qwen4exp.expert_count") ?? 0u32
     let n_expert_used = q4_kv_u32(head, "qwen4exp.expert_used_count") ?? 0u32
@@ -598,7 +607,7 @@ priv fn q4_parse_config(head: [u8], data_offset: u64) -> Q4Config fails { GpuErr
     }
 }
 
-priv fn q4_to_ref(t: gguf.TensorInfo, data_offset: u64) -> Q4TensorRef fails { GpuError } {
+pub fn q4_to_ref(t: gguf.TensorInfo, data_offset: u64) -> Q4TensorRef fails { GpuError } {
     if t.n_dims == 0 || t.n_dims > 4 {
         fail GpuError { message: "unsupported tensor rank ${t.n_dims}" }
     }
@@ -1072,6 +1081,9 @@ pub fn parse_q4_meta(head: [u8], file_len: u64, page_size: u64, max_window: u64)
     cfg.n_vocab = n_vocab
     if cfg.eos >= n_vocab || cfg.bos >= n_vocab {
         fail GpuError { message: "BOS/EOS token id (${cfg.bos}/${cfg.eos}) outside vocab $n_vocab" }
+    }
+    if cfg.has_ple && cfg.ple_image_token_id >= n_vocab {
+        fail GpuError { message: "qwen4exp.ple.image_token_id (${cfg.ple_image_token_id}) outside vocab $n_vocab" }
     }
 
     let output_hc_norm = q4_need_hc_norm(index, refs, "output_hc_norm.weight", cfg.n_embd, hc)?

@@ -6,6 +6,8 @@ namespace llama_blood_server
 pub struct Q4Backend {
     pub gr: bcpp.Q4Graph
     pub model: bcpp.Q4Model
+    pub vision: Option<bcpp.Q4VisionGraph> = .None
+    pub dflash: Option<bcpp.Q4DFlashGraph> = .None
     pub active_id: u64
     /// Keeps the times it has measured from one request to the next.
     priv ctrl: bcpp.Q4DraftCtrl
@@ -24,9 +26,23 @@ pub struct Q4Backend {
     priv decode_ns: u64
 }
 
-/// Opens a `qwen4exp` model and its graph.
+/// Opens a `qwen4exp` model and its graph without vision.
 pub fn open_q4_engine(
     path: str, ctx: u32, agents: u32, template: str, no_think: bool, kv_dir: str,
+) -> (Host, Q4Backend, u32) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    open_q4_engine_ex(path, ctx, agents, template, no_think, kv_dir, "")?
+}
+
+/// Opens a `qwen4exp` model, its graph, and optionally a Qwen4 `mmproj` vision encoder.
+pub fn open_q4_engine_ex(
+    path: str, ctx: u32, agents: u32, template: str, no_think: bool, kv_dir: str, mmproj: str,
+) -> (Host, Q4Backend, u32) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    open_q4_engine_dflash(path, ctx, agents, template, no_think, kv_dir, mmproj, "")?
+}
+
+/// Opens a `qwen4exp` model, its graph, optional vision encoder, and optional DFlash2 draft model.
+pub fn open_q4_engine_dflash(
+    path: str, ctx: u32, agents: u32, template: str, no_think: bool, kv_dir: str, mmproj: str, dflash: str,
 ) -> (Host, Q4Backend, u32) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
     if agents > 1u32 { fail bcpp.GpuError { message: "qwen4exp serves one request at a time; --agents above 1 does not apply (got $agents)" } }
     if !kv_dir.is_empty() { fail bcpp.GpuError { message: "qwen4exp keeps the last conversation in memory; --kv-cache-dir does not apply" } }
@@ -38,15 +54,53 @@ pub fn open_q4_engine(
         tok.check_model(m.config.n_vocab)?
         let .Some(open) = tok.special_id("<think>") else { fail bcpp.GpuError { message: "this vocabulary has no special token <think>" } }
         let .Some(close) = tok.special_id("</think>") else { fail bcpp.GpuError { message: "this vocabulary has no special token </think>" } }
+        let vision: Option<bcpp.Q4VisionGraph> = .None
+        let vision_cfg: Option<bcpp.Q4VisionConfig> = .None
+        if !mmproj.is_empty() {
+            let vm = bcpp.Q4VisionModel.open(g, mmproj)?
+            let vc = vm.config
+            if vc.projection_dim != m.config.n_embd {
+                vm.close()
+                fail bcpp.GpuError { message: "mmproj projection_dim (${vc.projection_dim}) != model n_embd (${m.config.n_embd})" }
+            }
+            let vg = bcpp.Q4VisionGraph.open(g, move vm)?
+            vision_cfg = .Some(vc)
+            vision = .Some(move vg)
+        }
         let trained = m.config.context_length
         let most = if trained > 0u32 { std.num.min(ctx, trained) } else { ctx }
-        let gr = bcpp.Q4Graph.open(g, m, most)?
-        let eog = try { gr.set_eog(tok.eog)? }
-        if eog is .Err(err) {
+        let gr_res = try { bcpp.Q4Graph.open(g, m, most)? }
+        if gr_res is .Err(err) {
+            if std.mem.take(mut vision) is .Some(vg) { vg.release() }
+            fail bcpp.GpuError { message: err.message.clone() }
+        }
+        let gr = gr_res?
+        let dflash_opt: Option<bcpp.Q4DFlashGraph> = .None
+        let df_res = try {
+            gr.set_eog(tok.eog)?
+            if !dflash.is_empty() {
+                let dm = bcpp.Q4DFlashModel.open(g, dflash)?
+                if dm.config.hidden_size != m.config.n_embd {
+                    dm.close()
+                    fail bcpp.GpuError { message: "dflash hidden_size (${dm.config.hidden_size}) != model n_embd (${m.config.n_embd})" }
+                }
+                if dm.config.vocab_size != m.config.n_vocab {
+                    dm.close()
+                    fail bcpp.GpuError { message: "dflash vocab_size (${dm.config.vocab_size}) != model n_vocab (${m.config.n_vocab})" }
+                }
+                let dg = bcpp.Q4DFlashGraph.open(g, move dm, gr.max_chunk)?
+                let en = try { gr.enable_dflash_aux(dg.model.config.target_layer_ids)? }
+                if en is .Err(err) { dg.close(); fail err }
+                dflash_opt = .Some(move dg)
+            }
+        }
+        if df_res is .Err(err) {
+            if std.mem.take(mut dflash_opt) is .Some(dg) { dg.close() }
+            if std.mem.take(mut vision) is .Some(vg) { vg.release() }
             gr.release()
             fail bcpp.GpuError { message: err.message.clone() }
         }
-        if gr.mtp_error is .Some(why) { std.sys.Stdio.eprintln("guess-ahead is off: $why") }
+        if dflash_opt is .None && gr.mtp_error is .Some(why) { std.sys.Stdio.eprintln("guess-ahead is off: $why") }
         let widest: u64 = 1
         for t in tok.vocab { widest = std.num.max(widest, t.len()) }
         let host = Host {
@@ -55,17 +109,19 @@ pub fn open_q4_engine(
             default_sp: .Some(bcpp.SampleParams {
                 temperature: 0.0f32, top_k: 20u32, top_p: 0.95f32, min_p: 0.05f32, repeat_penalty: 1.0f32, repeat_last_n: 64u32, seed: 0u64,
             }),
+            vision_cfg: vision_cfg,
+            n_embd: m.config.n_embd,
         }
-        (move host, move gr, open, close, most)
+        (move host, move gr, move vision, move dflash_opt, open, close, most)
     }
     if prep is .Err(err) {
         m.release()
         fail bcpp.GpuError { message: err.message.clone() }
     }
-    let (host, gr, open, close, most) = prep?
-    let draft = if gr.has_mtp { bcpp.Q4_DEFAULT_DRAFT } else { 0u32 }
+    let (host, gr, vision, dflash_opt, open, close, most) = prep?
+    let draft = if dflash_opt is .Some(_) { 0u32 } else if gr.has_mtp { bcpp.Q4_DEFAULT_DRAFT } else { 0u32 }
     let backend = Q4Backend {
-        gr: move gr, model: move m, active_id: 0, ctrl: bcpp.Q4DraftCtrl.new(draft),
+        gr: move gr, model: move m, vision: move vision, dflash: move dflash_opt, active_id: 0, ctrl: bcpp.Q4DraftCtrl.new(draft),
         think_open: open, think_close: close, begun: false, read: 0, prompt_done: false,
         thinking: false, at_start: true, last: 0, cached_tokens: 0, prompt_ns: 0, decode_ns: 0,
     }
@@ -73,8 +129,40 @@ pub fn open_q4_engine(
 }
 
 pub fn Q4Backend.release(mut q: Q4Backend) needs { bcpp.GpuSys } {
+    if std.mem.take(mut q.dflash) is .Some(dg) { dg.close() }
+    if std.mem.take(mut q.vision) is .Some(vg) { vg.release() }
     q.gr.release()
     q.model.release()
+}
+
+/// Encodes all raw images in `pv` through the loaded ViT and builds the mixed M-RoPE prompt input.
+pub fn Q4Backend.encode_vision(mut q: Q4Backend, h: Host, pv: PendingVision) -> bcpp.Q4PromptInput needs { bcpp.GpuSys } fails { Refused } {
+    let .Some(vg) = std.mem.take(mut q.vision) else {
+        fail bad("images require starting the server with --mmproj FILE")
+    }
+    let vc = vg.config()
+    let img_grids: Vec<(u32, u32, [u8; 32])> = []
+    let img_embs: Vec<bcpp.Q4ImageEmbs> = []
+    let enc_res = try {
+        for raw in pv.raw_images {
+            let rgb = bcpp.q4_load_image_bytes(raw)?
+            let prep = bcpp.q4_preprocess_image(rgb, vc.patch_size, vc.merge_size, vc.min_tokens, vc.max_tokens, vc.image_mean, vc.image_std)?
+            let emb = vg.encode(prep)?
+            img_grids.push((prep.nx, prep.ny, prep.digest))
+            img_embs.push(move emb)
+        }
+    }
+    q.vision = .Some(move vg)
+    if enc_res is .Err(err) { fail bad(err.message) }
+    let plan = bcpp.chat_encode_qwen4_plan(h.tok, pv.msgs, pv.tools, pv.q4_opts, img_grids.view_of()) catch {
+        bcpp.GpuError { message } => fail bad(message)
+    }
+    if plan.ids.len() > h.ctx.to_u64() {
+        fail bad("the prompt has ${plan.ids.len()} tokens, more than the context size of ${h.ctx}")
+    }
+    bcpp.q4_prompt_build(plan, img_embs.view_of(), h.n_embd, 0u32) catch {
+        bcpp.GpuError { message } => fail bad(message)
+    }
 }
 
 /// Called when a client disconnects or a request is over. The graph keeps what it has read.
@@ -172,22 +260,73 @@ priv fn Q4Backend.accept(mut q: Q4Backend, mut g: Gen, tok: bcpp.Tokenizer, t: u
 /// Reads one chunk of the prompt. After the last one it makes the first token of the reply.
 priv fn Q4Backend.step_prompt(mut q: Q4Backend, mut g: Gen, tok: bcpp.Tokenizer) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
     let t0 = std.perf.now_ns()
-    let p = g.prompt.view_of()
-    if !q.begun {
-        q.read = q.gr.turn_begin(p)?
-        q.cached_tokens = q.read
-        g.reply.cached_tokens = q.read
-        q.begun = true
-    }
+    let total = g.prompt.len()
     let first = q.gr.turn_first()
-    if q.read < p.len() {
-        let (end, _) = q.gr.turn_chunk(p, q.read)?
-        q.read = end
-        if end == p.len() { first = q.gr.turn_done(false)? }
+    if q.dflash is .Some(_) {
+        let .Some(dg) = std.mem.take(mut q.dflash) else { fail bcpp.GpuError { message: "dflash state missing" } }
+        let df_res = try {
+            if !q.begun {
+                q.gr.reset()?
+                dg.reset()
+                q.read = 0u64
+                q.cached_tokens = 0u64
+                g.reply.cached_tokens = 0u64
+                q.begun = true
+            }
+            if g.mixed is .Some(inp) {
+                if q.read < inp.ids.len() {
+                    let pos0 = q.gr.pos
+                    let end_est = if q.read + q.gr.max_chunk.to_u64() < inp.ids.len() { q.read + q.gr.max_chunk.to_u64() } else { inp.ids.len() }
+                    let is_last = end_est == inp.ids.len()
+                    let (end, _) = q.gr.forward_mixed_chunk(inp, q.read, q.gr.max_chunk, is_last)?
+                    dg.append_context(q.gr.dflash_aux_buf_ref()?, pos0, (end - q.read).to_u32())?
+                    q.read = end
+                    if is_last { first = q.gr.read_argmax()? }
+                }
+            } else {
+                let p = g.prompt.view_of()
+                if q.read < p.len() {
+                    let pos0 = q.gr.pos
+                    let end_est = if q.read + q.gr.max_chunk.to_u64() < p.len() { q.read + q.gr.max_chunk.to_u64() } else { p.len() }
+                    let is_last = end_est == p.len()
+                    let (end, _) = q.gr.forward_text_chunk(p, q.read, q.gr.max_chunk, is_last)?
+                    dg.append_context(q.gr.dflash_aux_buf_ref()?, pos0, (end - q.read).to_u32())?
+                    q.read = end
+                    if is_last { first = q.gr.read_argmax()? }
+                }
+            }
+        }
+        q.dflash = .Some(move dg)
+        df_res?
+    } else if g.mixed is .Some(inp) {
+        if !q.begun {
+            q.read = q.gr.turn_begin_mixed(inp)?
+            q.cached_tokens = q.read
+            g.reply.cached_tokens = q.read
+            q.begun = true
+        }
+        if q.read < inp.ids.len() {
+            let (end, _) = q.gr.turn_chunk_mixed(inp, q.read)?
+            q.read = end
+            if end == inp.ids.len() { first = q.gr.turn_done_mixed(false)? }
+        }
+    } else {
+        let p = g.prompt.view_of()
+        if !q.begun {
+            q.read = q.gr.turn_begin(p)?
+            q.cached_tokens = q.read
+            g.reply.cached_tokens = q.read
+            q.begun = true
+        }
+        if q.read < p.len() {
+            let (end, _) = q.gr.turn_chunk(p, q.read)?
+            q.read = end
+            if end == p.len() { first = q.gr.turn_done(false)? }
+        }
     }
     let t1 = std.perf.now_ns()
     q.prompt_ns += t1 - t0
-    if q.read < p.len() { return }
+    if q.read < total { return }
     q.prompt_done = true
     if g.sampler is .Some(_) {
         let row = q.gr.logits_row()?
@@ -197,7 +336,7 @@ priv fn Q4Backend.step_prompt(mut q: Q4Backend, mut g: Gen, tok: bcpp.Tokenizer)
     let _ = q.accept(mut g, tok, first)
 }
 
-/// Makes one token, or several when guess-ahead was right.
+/// Makes one token, or several when guess-ahead was right (MTP is disabled for image turns).
 priv fn Q4Backend.step_reply(mut q: Q4Backend, mut g: Gen, tok: bcpp.Tokenizer) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
     if q.gr.pos >= q.gr.ctx_len {
         q.finish(mut g, Finish.Length)
@@ -209,6 +348,24 @@ priv fn Q4Backend.step_reply(mut q: Q4Backend, mut g: Gen, tok: bcpp.Tokenizer) 
         let _ = q.gr.step(q.last)?
         let row = q.gr.logits_row()?
         made.push(draw(mut g, mut row)?)
+    } else if q.dflash is .Some(_) {
+        let .Some(dg) = std.mem.take(mut q.dflash) else { fail bcpp.GpuError { message: "dflash state missing" } }
+        let df_res = try {
+            let left = std.num.min(g.limit.to_u64() - g.reply.made, 1_000_000u64).to_u32()
+            let ctx_left = q.gr.ctx_len - q.gr.pos
+            let cap = if left < ctx_left { left } else { ctx_left }
+            let (block, _) = dg.draft_block(q.gr, q.last)?
+            let b_len = if block.len() < cap.to_u64() { block.len() } else { cap.to_u64() }
+            if b_len == 0u64 { b_len = 1u64 }
+            let pos0 = q.gr.pos
+            let vr = q.gr.forward_verify(block[0..b_len], false)?
+            dg.append_context(q.gr.dflash_aux_buf_ref()?, pos0, vr.accepted + 1u32)?
+            made = move vr.tokens
+        }
+        q.dflash = .Some(move dg)
+        df_res?
+    } else if !q.gr.is_mtp_ready() {
+        made.push(q.gr.step_ex(q.last, false)?)
     } else {
         let left = std.num.min(g.limit.to_u64() - g.reply.made, 1_000_000u64).to_u32()
         let (got, _) = q.ctrl.step_round(mut q.gr, q.last, left, false)?

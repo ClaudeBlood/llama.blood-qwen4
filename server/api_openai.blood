@@ -28,9 +28,10 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
     let .Some(list) = field(v, "messages") else { fail bad("messages is missing") }
     if !list.is_array() { fail bad("messages must be a list") }
     let msgs: Vec<bcpp.ChatMsg> = []
+    let raw_images: Vec<Vec<u8>> = []
     for i in 0u64..list.len() {
         let .Some(m) = list.at_view(i) else { break }
-        msgs.push(openai_message(h, m)?)
+        msgs.push(openai_message(h, m, mut raw_images)?)
     }
     if opt_count(v, "n")? > 1 { fail bad("n above 1 is not supported") }
     let max_comp = opt_count(v, "max_completion_tokens")?
@@ -47,8 +48,15 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
     let q4_opts = if h.style == bcpp.ChatStyle.Qwen4 { parse_q4_opts(h, v)? } else { bcpp.Q4ChatOptions {} }
     let texts: Vec<str> = []
     if h.style == bcpp.ChatStyle.Qwen4 { for t in tools { string_params(t, mut texts) } }
+    let has_images = !raw_images.is_empty()
+    let prompt: Vec<u32> = if has_images { [] } else { build_prompt_for(h, msgs, tools, quick, ink_opts, q4_opts)? }
+    let vision: Option<PendingVision> = if has_images {
+        .Some(build_pending_vision(h, move msgs, tools, q4_opts, move raw_images)?)
+    } else {
+        .None
+    }
     Ask {
-        prompt: build_prompt_for(h, msgs, tools, quick, ink_opts, q4_opts)?,
+        prompt: prompt,
         max_tokens: max,
         sp: sampling_for(h, v, clock)?,
         stops: stop_list(v, "stop")?,
@@ -58,21 +66,67 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
         names: names,
         thinks: h.style == bcpp.ChatStyle.Qwen4 && q4_thinks(q4_opts),
         texts: texts,
+        vision: move vision,
     }
 }
 
-priv fn openai_message(h: Host, m: std.json.Value) -> bcpp.ChatMsg fails { Refused } {
+priv fn openai_content(h: Host, content: std.json.Value, mut raw_images: Vec<Vec<u8>>) -> (str, Vec<bcpp.ChatPart>) fails { Refused } {
+    if content.is_null() { return ("", []) }
+    if content.as_str() is .Some(s) { return (s, []) }
+    if !content.is_array() { fail bad("content must be a string or a list of parts") }
+    let text: str = ""
+    let parts: Vec<bcpp.ChatPart> = []
+    let saw_img = false
+    for i in 0u64..content.len() {
+        let .Some(p) = content.at_view(i) else { break }
+        let kind = need_str(p, "type")?
+        if kind == "text" {
+            let t = need_str(p, "text")?
+            if !text.is_empty() { text.push("\n") }
+            text.push(t.clone())
+            parts.push(bcpp.ChatPart.Text(t))
+        } else if kind == "image_url" {
+            if h.vision_cfg is .None {
+                fail bad("images require starting the server with --mmproj FILE")
+            }
+            let .Some(iv) = field(p, "image_url") else { fail bad("image_url part is missing image_url field") }
+            let url = if iv.as_str() is .Some(s) {
+                s
+            } else if iv.is_object() {
+                need_str(iv, "url")?
+            } else {
+                fail bad("image_url must be a string or an object with url")
+            }
+            let raw = bcpp.q4_parse_data_url_bytes(url) catch { bcpp.GpuError { message } => fail bad(message) }
+            let idx = raw_images.len()
+            raw_images.push(move raw)
+            parts.push(bcpp.ChatPart.Image(idx))
+            saw_img = true
+        } else {
+            fail bad("content of type $kind is not supported, only text and image_url")
+        }
+    }
+    if saw_img { ("", parts) } else { (text, []) }
+}
+
+priv fn openai_message(h: Host, m: std.json.Value, mut raw_images: Vec<Vec<u8>>) -> bcpp.ChatMsg fails { Refused } {
     let role = need_str(m, "role")?
     let text: str = ""
-    if field(m, "content") is .Some(c) { text = text_of(c)? }
+    let parts: Vec<bcpp.ChatPart> = []
+    if field(m, "content") is .Some(c) {
+        let (t, ps) = openai_content(h, c, mut raw_images)?
+        text = t
+        parts = ps
+    }
     match role {
-        "system" | "developer" => bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text }
-        "user" => bcpp.ChatMsg { role: bcpp.ChatRole.User, text: text }
+        "system" | "developer" => bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text, parts: parts }
+        "user" => bcpp.ChatMsg { role: bcpp.ChatRole.User, text: text, parts: parts }
         "tool" => bcpp.ChatMsg {
             role: bcpp.ChatRole.Tool,
             text: text,
             tool_call_id: opt_str(m, "tool_call_id")?,
             name: opt_str(m, "name")?,
+            parts: parts,
         }
         "assistant" => {
             let calls: Vec<bcpp.ChatCall> = []
@@ -98,6 +152,7 @@ priv fn openai_message(h: Host, m: std.json.Value) -> bcpp.ChatMsg fails { Refus
                 calls: calls,
                 reasoning: reasoning,
                 name: name,
+                parts: parts,
             }
         }
         _ => fail bad("unknown message role $role")

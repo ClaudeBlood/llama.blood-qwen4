@@ -1,0 +1,1125 @@
+/// Qwen4 DFlash2 draft checkpoint (`config.json` + BF16 `model.safetensors`) loader.
+/// Maps only the backbone and projection weights into page-aligned zero-copy Metal windows;
+/// keeps the large `predecessor_codebook` and `successor_codebook` tables on CPU for `pread`.
+namespace bcpp
+
+pub struct Q4DFlashConfig {
+    pub hidden_size: u32
+    pub vocab_size: u32
+    pub num_hidden_layers: u32
+    pub intermediate_size: u32
+    pub rms_norm_eps: f32
+    pub num_attention_heads: u32
+    pub num_key_value_heads: u32
+    pub head_dim: u32
+    pub sliding_window: u32
+    pub rope_theta: f32
+    pub block_size: u32
+    pub mask_token_id: u32
+    pub target_layer_ids: Vec<u32>
+    pub conv_kernel_size: u32
+    pub conv_group_size: u32
+    pub conv_num_groups: u32
+    pub selector_rank: u32
+    pub selector_top_k: u32
+    pub output_multiplier: f32
+}
+
+pub struct Q4DFlashLayer {
+    pub input_layernorm: Q4TensorRef
+    pub post_attention_layernorm: Q4TensorRef
+    pub q_proj: Q4TensorRef
+    pub k_proj: Q4TensorRef
+    pub v_proj: Q4TensorRef
+    pub o_proj: Q4TensorRef
+    pub q_norm: Q4TensorRef
+    pub k_norm: Q4TensorRef
+    pub attn_conv_base: Q4TensorRef
+    pub attn_conv_proj: Q4TensorRef
+    pub gate_proj: Q4TensorRef
+    pub up_proj: Q4TensorRef
+    pub down_proj: Q4TensorRef
+    pub mlp_conv_base: Q4TensorRef
+    pub mlp_conv_proj: Q4TensorRef
+}
+
+pub struct Q4DFlashWeights {
+    pub fc: Q4TensorRef
+    pub hidden_norm: Q4TensorRef
+    pub norm: Q4TensorRef
+    pub selector_hidden_proj: Q4TensorRef
+    /// CPU-only BF16 `[vocab_size, selector_rank]` tables (`win == Q4_WIN_CPU`).
+    pub pred_codebook: Q4TensorRef
+    pub succ_codebook: Q4TensorRef
+    pub layers: Vec<Q4DFlashLayer>
+}
+
+pub struct Q4DFlashMeta {
+    pub config: Q4DFlashConfig
+    pub weights: Q4DFlashWeights
+    pub windows: Vec<Q4WindowPlan>
+    pub data_offset: u64
+    pub tensor_count: u32
+    pub mapped_bytes: u64
+}
+
+pub struct Q4DFlashModel {
+    pub config: Q4DFlashConfig
+    pub weights: Q4DFlashWeights
+    pub windows: Vec<Q4Window>
+    pub dir: str
+    pub st_path: str
+    pub file_len: u64
+    pub tensor_count: u32
+    pub mapped_bytes: u64
+}
+
+// ============================================================================
+// Minimal zero-dependency JSON parser (supports config.json and safetensors).
+// ============================================================================
+
+priv struct Q4Json {
+    bytes: [u8]
+    pos: u64
+}
+
+priv fn q4j_skip_ws(mut j: Q4Json) {
+    while j.pos < j.bytes.len() {
+        let b = j.bytes[j.pos]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            j.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn q4j_peek(mut j: Q4Json) -> u8 fails { GpuError } {
+    q4j_skip_ws(mut j)
+    if j.pos >= j.bytes.len() {
+        fail GpuError { message: "q4_dflash: unexpected EOF in JSON at ${j.pos}" }
+    }
+    j.bytes[j.pos]
+}
+
+priv fn q4j_expect(mut j: Q4Json, want: u8) fails { GpuError } {
+    let b = q4j_peek(mut j)?
+    if b != want {
+        fail GpuError { message: "q4_dflash: expected byte $want in JSON, got $b at ${j.pos}" }
+    }
+    j.pos += 1u64
+}
+
+priv fn q4j_hex(b: u8) -> u32 fails { GpuError } {
+    if b >= '0' && b <= '9' { return (b - '0').to_u32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10u8).to_u32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10u8).to_u32() }
+    fail GpuError { message: "q4_dflash: invalid hex escape in JSON" }
+}
+
+priv fn q4j_read_str(mut j: Q4Json) -> str fails { GpuError } {
+    q4j_expect(mut j, '"')?
+    let out: Vec<u8> = []
+    while j.pos < j.bytes.len() {
+        let b = j.bytes[j.pos]
+        j.pos += 1u64
+        if b == '"' {
+            return std.text.from_utf8_lossy(out)
+        }
+        if b == '\\' {
+            if j.pos >= j.bytes.len() {
+                fail GpuError { message: "q4_dflash: truncated JSON escape" }
+            }
+            let e = j.bytes[j.pos]
+            j.pos += 1u64
+            match e {
+                '"' => out.push('"')
+                '\\' => out.push('\\')
+                '/' => out.push('/')
+                'b' => out.push(8u8)
+                'f' => out.push(12u8)
+                'n' => out.push('\n')
+                'r' => out.push('\r')
+                't' => out.push('\t')
+                'u' => {
+                    if j.pos + 4u64 > j.bytes.len() {
+                        fail GpuError { message: "q4_dflash: truncated \\u escape in JSON" }
+                    }
+                    let cp = (q4j_hex(j.bytes[j.pos])? << 12u32)
+                        | (q4j_hex(j.bytes[j.pos + 1u64])? << 8u32)
+                        | (q4j_hex(j.bytes[j.pos + 2u64])? << 4u32)
+                        | q4j_hex(j.bytes[j.pos + 3u64])?
+                    j.pos += 4u64
+                    if cp < 128u32 {
+                        out.push(cp.to_u8())
+                    } else if cp < 2048u32 {
+                        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+                        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                    } else {
+                        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+                        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                    }
+                }
+                _ => fail GpuError { message: "q4_dflash: unsupported JSON escape byte $e" }
+            }
+        } else {
+            out.push(b)
+        }
+    }
+    fail GpuError { message: "q4_dflash: unterminated JSON string" }
+}
+
+priv fn q4j_read_raw_number(mut j: Q4Json) -> str fails { GpuError } {
+    q4j_skip_ws(mut j)
+    let start = j.pos
+    while j.pos < j.bytes.len() {
+        let b = j.bytes[j.pos]
+        if (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E' {
+            j.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if j.pos == start {
+        fail GpuError { message: "q4_dflash: expected number in JSON at ${j.pos}" }
+    }
+    std.text.from_utf8_lossy(j.bytes[start..j.pos])
+}
+
+priv fn q4j_read_u64(mut j: Q4Json) -> u64 fails { GpuError } {
+    let s = q4j_read_raw_number(mut j)?
+    std.num.parse_u64(s) catch { _ => fail GpuError { message: "q4_dflash: invalid u64 '$s' in JSON" } }
+}
+
+priv fn q4j_read_f32(mut j: Q4Json) -> f32 fails { GpuError } {
+    let s = q4j_read_raw_number(mut j)?
+    let v = std.num.parse_f32(s) catch { _ => fail GpuError { message: "q4_dflash: invalid f32 '$s' in JSON" } }
+    if !std.f32.is_finite(v) {
+        fail GpuError { message: "q4_dflash: non-finite number '$s' in JSON" }
+    }
+    v
+}
+
+priv fn q4j_read_bool(mut j: Q4Json) -> bool fails { GpuError } {
+    q4j_skip_ws(mut j)
+    if j.pos + 4u64 <= j.bytes.len()
+        && j.bytes[j.pos] == 't' && j.bytes[j.pos + 1u64] == 'r'
+        && j.bytes[j.pos + 2u64] == 'u' && j.bytes[j.pos + 3u64] == 'e' {
+        j.pos += 4u64
+        return true
+    }
+    if j.pos + 5u64 <= j.bytes.len()
+        && j.bytes[j.pos] == 'f' && j.bytes[j.pos + 1u64] == 'a'
+        && j.bytes[j.pos + 2u64] == 'l' && j.bytes[j.pos + 3u64] == 's'
+        && j.bytes[j.pos + 4u64] == 'e' {
+        j.pos += 5u64
+        return false
+    }
+    fail GpuError { message: "q4_dflash: expected boolean in JSON at ${j.pos}" }
+}
+
+priv fn q4j_read_null(mut j: Q4Json) fails { GpuError } {
+    q4j_skip_ws(mut j)
+    if j.pos + 4u64 <= j.bytes.len()
+        && j.bytes[j.pos] == 'n' && j.bytes[j.pos + 1u64] == 'u'
+        && j.bytes[j.pos + 2u64] == 'l' && j.bytes[j.pos + 3u64] == 'l' {
+        j.pos += 4u64
+        return
+    }
+    fail GpuError { message: "q4_dflash: expected null in JSON at ${j.pos}" }
+}
+
+priv fn q4j_skip_value(mut j: Q4Json) fails { GpuError } {
+    let b = q4j_peek(mut j)?
+    if b == '"' {
+        let _ = q4j_read_str(mut j)?
+    } else if b == '{' {
+        j.pos += 1u64
+        if q4j_peek(mut j)? == '}' {
+            j.pos += 1u64
+            return
+        }
+        while true {
+            let _ = q4j_read_str(mut j)?
+            q4j_expect(mut j, ':')?
+            q4j_skip_value(mut j)?
+            let sep = q4j_peek(mut j)?
+            if sep == ',' {
+                j.pos += 1u64
+            } else if sep == '}' {
+                j.pos += 1u64
+                return
+            } else {
+                fail GpuError { message: "q4_dflash: expected ',' or '}' in JSON object" }
+            }
+        }
+    } else if b == '[' {
+        j.pos += 1u64
+        if q4j_peek(mut j)? == ']' {
+            j.pos += 1u64
+            return
+        }
+        while true {
+            q4j_skip_value(mut j)?
+            let sep = q4j_peek(mut j)?
+            if sep == ',' {
+                j.pos += 1u64
+            } else if sep == ']' {
+                j.pos += 1u64
+                return
+            } else {
+                fail GpuError { message: "q4_dflash: expected ',' or ']' in JSON array" }
+            }
+        }
+    } else if b == 't' || b == 'f' {
+        let _ = q4j_read_bool(mut j)?
+    } else if b == 'n' {
+        q4j_read_null(mut j)?
+    } else {
+        let _ = q4j_read_raw_number(mut j)?
+    }
+}
+
+priv fn q4j_read_u32_array(mut j: Q4Json) -> Vec<u32> fails { GpuError } {
+    q4j_expect(mut j, '[')?
+    let out: Vec<u32> = []
+    if q4j_peek(mut j)? == ']' {
+        j.pos += 1u64
+        return out
+    }
+    while true {
+        let v = q4j_read_u64(mut j)?
+        if v > 0xFFFF_FFFFu64 {
+            fail GpuError { message: "q4_dflash: array value $v overflows u32" }
+        }
+        out.push(v.to_u32())
+        let sep = q4j_peek(mut j)?
+        if sep == ',' {
+            j.pos += 1u64
+        } else if sep == ']' {
+            j.pos += 1u64
+            return out
+        } else {
+            fail GpuError { message: "q4_dflash: expected ',' or ']' in JSON u32 array" }
+        }
+    }
+    out
+}
+
+priv fn q4j_read_u64_array(mut j: Q4Json) -> Vec<u64> fails { GpuError } {
+    q4j_expect(mut j, '[')?
+    let out: Vec<u64> = []
+    if q4j_peek(mut j)? == ']' {
+        j.pos += 1u64
+        return out
+    }
+    while true {
+        out.push(q4j_read_u64(mut j)?)
+        let sep = q4j_peek(mut j)?
+        if sep == ',' {
+            j.pos += 1u64
+        } else if sep == ']' {
+            j.pos += 1u64
+            return out
+        } else {
+            fail GpuError { message: "q4_dflash: expected ',' or ']' in JSON u64 array" }
+        }
+    }
+    out
+}
+
+priv fn q4j_read_str_array(mut j: Q4Json) -> Vec<str> fails { GpuError } {
+    q4j_expect(mut j, '[')?
+    let out: Vec<str> = []
+    if q4j_peek(mut j)? == ']' {
+        j.pos += 1u64
+        return out
+    }
+    while true {
+        out.push(q4j_read_str(mut j)?)
+        let sep = q4j_peek(mut j)?
+        if sep == ',' {
+            j.pos += 1u64
+        } else if sep == ']' {
+            j.pos += 1u64
+            return out
+        } else {
+            fail GpuError { message: "q4_dflash: expected ',' or ']' in JSON string array" }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Config parsing
+// ============================================================================
+
+/// Parses a DFlash2 `config.json` into `Q4DFlashConfig` and validates architecture constraints.
+pub fn parse_q4_dflash_config(text: [u8]) -> Q4DFlashConfig fails { GpuError } {
+    let j = Q4Json { bytes: text, pos: 0u64 }
+    let hidden_size = 0u32
+    let vocab_size = 0u32
+    let num_hidden_layers = 0u32
+    let intermediate_size = 0u32
+    let rms_norm_eps = 1e-6f32
+    let use_gemma_norm = false
+    let num_attention_heads = 0u32
+    let num_key_value_heads = 0u32
+    let head_dim = 0u32
+    let sliding_window = 0u32
+    let rope_theta = 10_000_000.0f32
+    let rope_is_neox = true
+    let is_causal = true
+    let block_size = 0u32
+    let mask_token_id = 0u32
+    let has_mask_id = false
+    let target_layer_ids: Vec<u32> = []
+    let conv_kernel_size = 0u32
+    let conv_group_size = 0u32
+    let selector_rank = 0u32
+    let selector_top_k = 0u32
+    let output_multiplier = 1.0f32
+    let arch_ok = false
+    let has_arch = false
+
+    q4j_expect(mut j, '{')?
+    if q4j_peek(mut j)? != '}' {
+        while true {
+            let key = q4j_read_str(mut j)?
+            q4j_expect(mut j, ':')?
+            if key == "hidden_size" {
+                hidden_size = q4j_read_u64(mut j)?.to_u32()
+            } else if key == "vocab_size" {
+                vocab_size = q4j_read_u64(mut j)?.to_u32()
+            } else if key == "num_hidden_layers" {
+                num_hidden_layers = q4j_read_u64(mut j)?.to_u32()
+            } else if key == "intermediate_size" {
+                intermediate_size = q4j_read_u64(mut j)?.to_u32()
+            } else if key == "rms_norm_eps" {
+                rms_norm_eps = q4j_read_f32(mut j)?
+            } else if key == "use_gemma_norm" {
+                use_gemma_norm = q4j_read_bool(mut j)?
+            } else if key == "num_attention_heads" {
+                num_attention_heads = q4j_read_u64(mut j)?.to_u32()
+            } else if key == "num_key_value_heads" {
+                num_key_value_heads = q4j_read_u64(mut j)?.to_u32()
+            } else if key == "head_dim" {
+                head_dim = q4j_read_u64(mut j)?.to_u32()
+            } else if key == "sliding_window" {
+                if q4j_peek(mut j)? == 'n' {
+                    q4j_read_null(mut j)?
+                } else {
+                    sliding_window = q4j_read_u64(mut j)?.to_u32()
+                }
+            } else if key == "rope_theta" {
+                rope_theta = q4j_read_f32(mut j)?
+            } else if key == "rope_is_neox_style" {
+                rope_is_neox = q4j_read_bool(mut j)?
+            } else if key == "is_causal" {
+                is_causal = q4j_read_bool(mut j)?
+            } else if key == "block_size" {
+                block_size = q4j_read_u64(mut j)?.to_u32()
+            } else if key == "architectures" {
+                let archs = q4j_read_str_array(mut j)?
+                has_arch = true
+                for a in archs {
+                    if a == "DFlash2DraftModel" || a == "DFlash2BeamDraftModel" || a == "MiniMaxDFlash2DraftModel" {
+                        arch_ok = true
+                    }
+                }
+            } else if key == "dflash_config" {
+                q4j_expect(mut j, '{')?
+                if q4j_peek(mut j)? != '}' {
+                    while true {
+                        let dk = q4j_read_str(mut j)?
+                        q4j_expect(mut j, ':')?
+                        if dk == "block_size" {
+                            block_size = q4j_read_u64(mut j)?.to_u32()
+                        } else if dk == "mask_token_id" {
+                            mask_token_id = q4j_read_u64(mut j)?.to_u32()
+                            has_mask_id = true
+                        } else if dk == "target_layer_ids" {
+                            target_layer_ids = q4j_read_u32_array(mut j)?
+                        } else if dk == "conv_kernel_size" {
+                            conv_kernel_size = q4j_read_u64(mut j)?.to_u32()
+                        } else if dk == "conv_group_size" {
+                            conv_group_size = q4j_read_u64(mut j)?.to_u32()
+                        } else if dk == "selector_rank" {
+                            selector_rank = q4j_read_u64(mut j)?.to_u32()
+                        } else if dk == "selector_top_k" {
+                            selector_top_k = q4j_read_u64(mut j)?.to_u32()
+                        } else if dk == "output_multiplier" {
+                            output_multiplier = q4j_read_f32(mut j)?
+                        } else if dk == "attention_mode" {
+                            let mode = q4j_read_str(mut j)?
+                            if mode != "gqa" {
+                                fail GpuError { message: "q4_dflash: unsupported attention_mode '$mode' (expected 'gqa')" }
+                            }
+                        } else if dk == "final_logit_softcapping" {
+                            if q4j_peek(mut j)? != 'n' {
+                                fail GpuError { message: "q4_dflash: final_logit_softcapping is unsupported" }
+                            }
+                            q4j_read_null(mut j)?
+                        } else if dk == "attention_value_scale" {
+                            if q4j_peek(mut j)? != 'n' {
+                                fail GpuError { message: "q4_dflash: attention_value_scale is unsupported" }
+                            }
+                            q4j_read_null(mut j)?
+                        } else {
+                            q4j_skip_value(mut j)?
+                        }
+                        let dsep = q4j_peek(mut j)?
+                        if dsep == ',' {
+                            j.pos += 1u64
+                        } else if dsep == '}' {
+                            j.pos += 1u64
+                            break
+                        } else {
+                            fail GpuError { message: "q4_dflash: expected ',' or '}' in dflash_config" }
+                        }
+                    }
+                } else {
+                    j.pos += 1u64
+                }
+            } else {
+                q4j_skip_value(mut j)?
+            }
+            let sep = q4j_peek(mut j)?
+            if sep == ',' {
+                j.pos += 1u64
+            } else if sep == '}' {
+                j.pos += 1u64
+                break
+            } else {
+                fail GpuError { message: "q4_dflash: expected ',' or '}' in config.json" }
+            }
+        }
+    } else {
+        j.pos += 1u64
+    }
+
+    if has_arch && !arch_ok {
+        fail GpuError { message: "q4_dflash: unsupported architecture (expected DFlash2DraftModel)" }
+    }
+    if use_gemma_norm {
+        fail GpuError { message: "q4_dflash: use_gemma_norm=true is unsupported" }
+    }
+    if !rope_is_neox || !is_causal {
+        fail GpuError { message: "q4_dflash: only causal NeoX-RoPE DFlash2 models are supported" }
+    }
+    if hidden_size == 0u32 || vocab_size == 0u32 || num_hidden_layers == 0u32 || intermediate_size == 0u32 {
+        fail GpuError { message: "q4_dflash: missing core dimensions in config.json" }
+    }
+    if num_attention_heads == 0u32 || num_key_value_heads == 0u32 || num_attention_heads % num_key_value_heads != 0u32 {
+        fail GpuError { message: "q4_dflash: invalid attention head counts ($num_attention_heads / $num_key_value_heads)" }
+    }
+    if head_dim == 0u32 { head_dim = hidden_size / num_attention_heads }
+    if head_dim == 0u32 || head_dim % 4u32 != 0u32 || head_dim > 128u32 {
+        fail GpuError { message: "q4_dflash: unsupported head_dim $head_dim" }
+    }
+    if sliding_window == 0u32 { sliding_window = 2048u32 }
+    if block_size < 2u32 || block_size > Q4_MAX_VERIFY_U32 {
+        fail GpuError { message: "q4_dflash: block_size $block_size must be in 2..$Q4_MAX_VERIFY_U32" }
+    }
+    if !has_mask_id || mask_token_id >= vocab_size {
+        fail GpuError { message: "q4_dflash: invalid or missing mask_token_id" }
+    }
+    if target_layer_ids.is_empty() {
+        fail GpuError { message: "q4_dflash: missing dflash_config.target_layer_ids" }
+    }
+    if conv_kernel_size != 2u32 {
+        fail GpuError { message: "q4_dflash: only conv_kernel_size=2 is supported, got $conv_kernel_size" }
+    }
+    if conv_group_size == 0u32 || hidden_size % conv_group_size != 0u32 {
+        fail GpuError { message: "q4_dflash: conv_group_size=$conv_group_size must divide hidden_size=$hidden_size" }
+    }
+    if selector_rank == 0u32 || selector_rank % 4u32 != 0u32 || selector_top_k == 0u32 || selector_top_k > 16u32 {
+        fail GpuError { message: "q4_dflash: unsupported selector config (rank=$selector_rank, top_k=$selector_top_k)" }
+    }
+    if rms_norm_eps <= 0.0f32 || rope_theta <= 0.0f32 {
+        fail GpuError { message: "q4_dflash: invalid rms_norm_eps or rope_theta" }
+    }
+
+    Q4DFlashConfig {
+        hidden_size: hidden_size,
+        vocab_size: vocab_size,
+        num_hidden_layers: num_hidden_layers,
+        intermediate_size: intermediate_size,
+        rms_norm_eps: rms_norm_eps,
+        num_attention_heads: num_attention_heads,
+        num_key_value_heads: num_key_value_heads,
+        head_dim: head_dim,
+        sliding_window: sliding_window,
+        rope_theta: rope_theta,
+        block_size: block_size,
+        mask_token_id: mask_token_id,
+        target_layer_ids: move target_layer_ids,
+        conv_kernel_size: conv_kernel_size,
+        conv_group_size: conv_group_size,
+        conv_num_groups: hidden_size / conv_group_size,
+        selector_rank: selector_rank,
+        selector_top_k: selector_top_k,
+        output_multiplier: output_multiplier,
+    }
+}
+
+// ============================================================================
+// Safetensors parsing & CPU-excluding window planning
+// ============================================================================
+
+priv struct Q4StEntry {
+    name: str
+    dims: Vec<u64>
+    data_start: u64
+    data_end: u64
+}
+
+priv struct Q4ByteSpan {
+    start: u64
+    end: u64
+}
+
+priv fn q4df_empty_ref() -> Q4TensorRef {
+    Q4TensorRef {
+        win: Q4_WIN_CPU,
+        off: 0u64,
+        file_off: 0u64,
+        byte_len: 0u64,
+        ggml_type: 0u32,
+        n_in: 0u32,
+        n_out: 0u32,
+        n_exps: 0u32,
+        exp_bytes: 0u64,
+        row_bytes: 0u32,
+    }
+}
+
+priv fn q4df_empty_layer() -> Q4DFlashLayer {
+    let z = q4df_empty_ref()
+    Q4DFlashLayer {
+        input_layernorm: z, post_attention_layernorm: z,
+        q_proj: z, k_proj: z, v_proj: z, o_proj: z, q_norm: z, k_norm: z,
+        attn_conv_base: z, attn_conv_proj: z,
+        gate_proj: z, up_proj: z, down_proj: z,
+        mlp_conv_base: z, mlp_conv_proj: z,
+    }
+}
+
+priv fn q4df_strip_model_prefix(name: str) -> str {
+    let b = std.bytes.of_str(name)
+    let p = std.bytes.of_str("model.")
+    if b.len() > p.len() {
+        let same = true
+        for i in 0u64..p.len() {
+            if b[i] != p[i] { same = false; break }
+        }
+        if same {
+            return std.text.from_utf8_lossy(b[p.len()..b.len()])
+        }
+    }
+    name.clone()
+}
+
+priv fn q4df_make_ref(e: Q4StEntry, data_off: u64, n_in: u32, n_out: u32, row_bytes: u32, win: u32) -> Q4TensorRef {
+    let bl = e.data_end - e.data_start
+    Q4TensorRef {
+        win: win,
+        off: 0u64,
+        file_off: data_off + e.data_start,
+        byte_len: bl,
+        ggml_type: 30u32, // BF16
+        n_in: n_in,
+        n_out: n_out,
+        n_exps: 1u32,
+        exp_bytes: bl,
+        row_bytes: row_bytes,
+    }
+}
+
+priv fn q4df_check_1d(e: Q4StEntry, data_off: u64, want: u32, label: str) -> Q4TensorRef fails { GpuError } {
+    if e.dims.len() != 1u64 || e.dims[0] != want.to_u64() {
+        fail GpuError { message: "q4_dflash: $label expected 1D [$want]" }
+    }
+    let want_b = want.to_u64() * 2u64
+    if e.data_end - e.data_start != want_b {
+        fail GpuError { message: "q4_dflash: $label byte length mismatch" }
+    }
+    q4df_make_ref(e, data_off, want, 1u32, want * 2u32, 0u32)
+}
+
+priv fn q4df_check_2d(e: Q4StEntry, data_off: u64, want_out: u32, want_in: u32, win: u32, label: str) -> Q4TensorRef fails { GpuError } {
+    if e.dims.len() != 2u64 || e.dims[0] != want_out.to_u64() || e.dims[1] != want_in.to_u64() {
+        fail GpuError { message: "q4_dflash: $label expected 2D [$want_out, $want_in]" }
+    }
+    let want_b = want_out.to_u64() * want_in.to_u64() * 2u64
+    if e.data_end - e.data_start != want_b {
+        fail GpuError { message: "q4_dflash: $label byte length mismatch" }
+    }
+    q4df_make_ref(e, data_off, want_in, want_out, want_in * 2u32, win)
+}
+
+priv fn q4df_check_3d(e: Q4StEntry, data_off: u64, d0: u32, d1: u32, d2: u32, label: str) -> Q4TensorRef fails { GpuError } {
+    if e.dims.len() != 3u64 || e.dims[0] != d0.to_u64() || e.dims[1] != d1.to_u64() || e.dims[2] != d2.to_u64() {
+        fail GpuError { message: "q4_dflash: $label expected 3D [$d0, $d1, $d2]" }
+    }
+    let want_b = d0.to_u64() * d1.to_u64() * d2.to_u64() * 2u64
+    if e.data_end - e.data_start != want_b {
+        fail GpuError { message: "q4_dflash: $label byte length mismatch" }
+    }
+    q4df_make_ref(e, data_off, d2, d0 * d1, d2 * 2u32, 0u32)
+}
+
+priv fn q4df_require(r: Q4TensorRef, label: str) fails { GpuError } {
+    if !r.is_present() {
+        fail GpuError { message: "q4_dflash: missing required tensor '$label'" }
+    }
+}
+
+priv fn q4df_parse_layer_idx(name: str) -> Option<(u64, str)> {
+    let b = std.bytes.of_str(name)
+    let p = std.bytes.of_str("layers.")
+    if b.len() <= p.len() { return .None }
+    for i in 0u64..p.len() {
+        if b[i] != p[i] { return .None }
+    }
+    let k = p.len()
+    let val: u64 = 0u64
+    let digits = 0u64
+    while k < b.len() && b[k] >= '0' && b[k] <= '9' {
+        val = val * 10u64 + (b[k] - '0').to_u64()
+        k += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 || k >= b.len() || b[k] != '.' { return .None }
+    .Some((val, std.text.from_utf8_lossy(b[(k + 1u64)..b.len()])))
+}
+
+/// Plans page-aligned Metal windows over ONLY the provided GPU byte spans, merging gaps <= 4 MiB.
+priv fn q4df_plan_windows(mut spans: Vec<Q4ByteSpan>, file_len: u64, page: u64, max_buf: u64) -> Vec<Q4WindowPlan> fails { GpuError } {
+    if page == 0u64 || max_buf < page {
+        fail GpuError { message: "q4_dflash: invalid Metal page ($page) or max_buf ($max_buf)" }
+    }
+    let out: Vec<Q4WindowPlan> = []
+    if spans.is_empty() { return out }
+    // Insertion sort by start offset (<= 80 spans).
+    for i in 1u64..spans.len() {
+        let cur = spans[i]
+        let j = i
+        while j > 0u64 && spans[j - 1u64].start > cur.start {
+            spans[j] = spans[j - 1u64]
+            j -= 1u64
+        }
+        spans[j] = cur
+    }
+    let merge_gap: u64 = 4_194_304u64
+    let win_s = (spans[0].start / page) * page
+    let win_e_raw = ((spans[0].end + page - 1u64) / page) * page
+    let win_e = if win_e_raw < file_len { win_e_raw } else { file_len }
+    if win_e - win_s > max_buf {
+        fail GpuError { message: "q4_dflash: single tensor exceeds max Metal buffer size" }
+    }
+    for i in 1u64..spans.len() {
+        let ns = (spans[i].start / page) * page
+        let ne_raw = ((spans[i].end + page - 1u64) / page) * page
+        let ne = if ne_raw < file_len { ne_raw } else { file_len }
+        if ne - ns > max_buf {
+            fail GpuError { message: "q4_dflash: single tensor exceeds max Metal buffer size" }
+        }
+        if ns <= win_e + merge_gap && ne - win_s <= max_buf {
+            if ne > win_e { win_e = ne }
+        } else {
+            out.push(Q4WindowPlan { file_off: win_s, len: win_e - win_s })
+            win_s = ns
+            win_e = ne
+        }
+    }
+    out.push(Q4WindowPlan { file_off: win_s, len: win_e - win_s })
+    out
+}
+
+priv fn q4df_assign_win(mut r: Q4TensorRef, plans: [Q4WindowPlan]) fails { GpuError } {
+    if !r.is_present() || r.win == Q4_WIN_CPU { return }
+    let end = r.file_off + r.byte_len
+    for i in 0u64..plans.len() {
+        let p = plans[i]
+        if r.file_off >= p.file_off && end <= p.file_off + p.len {
+            r.win = i.to_u32()
+            r.off = r.file_off - p.file_off
+            return
+        }
+    }
+    fail GpuError { message: "q4_dflash: tensor at offset ${r.file_off} (${r.byte_len} B) crosses window boundary" }
+}
+
+/// Parses a safetensors header buffer (without the 8-byte length prefix) against `cfg` and plans
+/// GPU windows excluding `predecessor_codebook` and `successor_codebook`.
+pub fn parse_q4_dflash_safetensors(
+    move cfg: Q4DFlashConfig,
+    header_json: [u8],
+    data_offset: u64,
+    file_len: u64,
+    page: u64,
+    max_buf: u64,
+) -> Q4DFlashMeta fails { GpuError } {
+    if data_offset > file_len {
+        fail GpuError { message: "q4_dflash: safetensors data_offset past EOF" }
+    }
+    let j = Q4Json { bytes: header_json, pos: 0u64 }
+    let entries: Vec<Q4StEntry> = []
+    q4j_expect(mut j, '{')?
+    if q4j_peek(mut j)? != '}' {
+        while true {
+            let name = q4j_read_str(mut j)?
+            q4j_expect(mut j, ':')?
+            if name == "__metadata__" {
+                q4j_skip_value(mut j)?
+            } else {
+                q4j_expect(mut j, '{')?
+                let dtype: str = ""
+                let dims: Vec<u64> = []
+                let d0 = 0u64
+                let d1 = 0u64
+                let has_off = false
+                if q4j_peek(mut j)? != '}' {
+                    while true {
+                        let fk = q4j_read_str(mut j)?
+                        q4j_expect(mut j, ':')?
+                        if fk == "dtype" {
+                            dtype = q4j_read_str(mut j)?
+                        } else if fk == "shape" {
+                            dims = q4j_read_u64_array(mut j)?
+                        } else if fk == "data_offsets" {
+                            let offs = q4j_read_u64_array(mut j)?
+                            if offs.len() != 2u64 || offs[1] < offs[0] {
+                                fail GpuError { message: "q4_dflash: invalid data_offsets for '$name'" }
+                            }
+                            d0 = offs[0]
+                            d1 = offs[1]
+                            has_off = true
+                        } else {
+                            q4j_skip_value(mut j)?
+                        }
+                        let fsep = q4j_peek(mut j)?
+                        if fsep == ',' {
+                            j.pos += 1u64
+                        } else if fsep == '}' {
+                            j.pos += 1u64
+                            break
+                        } else {
+                            fail GpuError { message: "q4_dflash: expected ',' or '}' in tensor metadata" }
+                        }
+                    }
+                } else {
+                    j.pos += 1u64
+                }
+                if dtype != "BF16" {
+                    fail GpuError { message: "q4_dflash: tensor '$name' has dtype '$dtype' (expected BF16)" }
+                }
+                if !has_off || data_offset + d1 > file_len {
+                    fail GpuError { message: "q4_dflash: tensor '$name' extends past EOF" }
+                }
+                entries.push(Q4StEntry { name: name, dims: move dims, data_start: d0, data_end: d1 })
+            }
+            let sep = q4j_peek(mut j)?
+            if sep == ',' {
+                j.pos += 1u64
+            } else if sep == '}' {
+                j.pos += 1u64
+                break
+            } else {
+                fail GpuError { message: "q4_dflash: expected ',' or '}' in safetensors header" }
+            }
+        }
+    } else {
+        j.pos += 1u64
+    }
+
+    let hs = cfg.hidden_size
+    let vs = cfg.vocab_size
+    let nl = cfg.num_hidden_layers
+    let nf = cfg.intermediate_size
+    let q_dim = cfg.num_attention_heads * cfg.head_dim
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim
+    let hd = cfg.head_dim
+    let fc_in = cfg.target_layer_ids.len().to_u32() * hs
+    let conv_k = cfg.conv_kernel_size
+    let conv_out = 2u32 * conv_k * cfg.conv_num_groups
+    let sr = cfg.selector_rank
+
+    let fc = q4df_empty_ref()
+    let hidden_norm = q4df_empty_ref()
+    let norm = q4df_empty_ref()
+    let sel_h = q4df_empty_ref()
+    let sel_pred = q4df_empty_ref()
+    let sel_succ = q4df_empty_ref()
+    let layers: Vec<Q4DFlashLayer> = Vec.with_capacity<Q4DFlashLayer>(nl.to_u64())
+    for _ in 0u32..nl { layers.push(q4df_empty_layer()) }
+    let gpu_spans: Vec<Q4ByteSpan> = []
+    let count: u32 = 0u32
+
+    for e in entries {
+        let name = q4df_strip_model_prefix(e.name)
+        count += 1u32
+        let is_cpu = false
+        if name == "fc.weight" {
+            fc = q4df_check_2d(e, data_offset, hs, fc_in, 0u32, name)?
+        } else if name == "hidden_norm.weight" {
+            hidden_norm = q4df_check_1d(e, data_offset, hs, name)?
+        } else if name == "norm.weight" {
+            norm = q4df_check_1d(e, data_offset, hs, name)?
+        } else if name == "candidate_selector.hidden_projection.weight" {
+            sel_h = q4df_check_2d(e, data_offset, sr, hs, 0u32, name)?
+        } else if name == "candidate_selector.predecessor_codebook" {
+            sel_pred = q4df_check_2d(e, data_offset, vs, sr, Q4_WIN_CPU, name)?
+            is_cpu = true
+        } else if name == "candidate_selector.successor_codebook" {
+            sel_succ = q4df_check_2d(e, data_offset, vs, sr, Q4_WIN_CPU, name)?
+            is_cpu = true
+        } else if q4df_parse_layer_idx(name) is .Some((li, rest)) {
+            if li >= nl.to_u64() {
+                fail GpuError { message: "q4_dflash: layer index $li out of range ($nl)" }
+            }
+            if rest == "input_layernorm.weight" {
+                layers[li].input_layernorm = q4df_check_1d(e, data_offset, hs, name)?
+            } else if rest == "post_attention_layernorm.weight" {
+                layers[li].post_attention_layernorm = q4df_check_1d(e, data_offset, hs, name)?
+            } else if rest == "self_attn.q_proj.weight" {
+                layers[li].q_proj = q4df_check_2d(e, data_offset, q_dim, hs, 0u32, name)?
+            } else if rest == "self_attn.k_proj.weight" {
+                layers[li].k_proj = q4df_check_2d(e, data_offset, kv_dim, hs, 0u32, name)?
+            } else if rest == "self_attn.v_proj.weight" {
+                layers[li].v_proj = q4df_check_2d(e, data_offset, kv_dim, hs, 0u32, name)?
+            } else if rest == "self_attn.o_proj.weight" {
+                layers[li].o_proj = q4df_check_2d(e, data_offset, hs, q_dim, 0u32, name)?
+            } else if rest == "self_attn.q_norm.weight" {
+                layers[li].q_norm = q4df_check_1d(e, data_offset, hd, name)?
+            } else if rest == "self_attn.k_norm.weight" {
+                layers[li].k_norm = q4df_check_1d(e, data_offset, hd, name)?
+            } else if rest == "attention_conv.base_kernel" {
+                layers[li].attn_conv_base = q4df_check_3d(e, data_offset, 2u32, conv_k, hs, name)?
+            } else if rest == "attention_conv.kernel_projection.weight" {
+                layers[li].attn_conv_proj = q4df_check_2d(e, data_offset, conv_out, hs, 0u32, name)?
+            } else if rest == "mlp.gate_proj.weight" {
+                layers[li].gate_proj = q4df_check_2d(e, data_offset, nf, hs, 0u32, name)?
+            } else if rest == "mlp.up_proj.weight" {
+                layers[li].up_proj = q4df_check_2d(e, data_offset, nf, hs, 0u32, name)?
+            } else if rest == "mlp.down_proj.weight" {
+                layers[li].down_proj = q4df_check_2d(e, data_offset, hs, nf, 0u32, name)?
+            } else if rest == "mlp_conv.base_kernel" {
+                layers[li].mlp_conv_base = q4df_check_3d(e, data_offset, 2u32, conv_k, hs, name)?
+            } else if rest == "mlp_conv.kernel_projection.weight" {
+                layers[li].mlp_conv_proj = q4df_check_2d(e, data_offset, conv_out, hs, 0u32, name)?
+            } else {
+                fail GpuError { message: "q4_dflash: unexpected layer tensor '$name'" }
+            }
+        } else {
+            fail GpuError { message: "q4_dflash: unexpected tensor '$name'" }
+        }
+        if !is_cpu {
+            gpu_spans.push(Q4ByteSpan { start: data_offset + e.data_start, end: data_offset + e.data_end })
+        }
+    }
+
+    q4df_require(fc, "fc.weight")?
+    q4df_require(hidden_norm, "hidden_norm.weight")?
+    q4df_require(norm, "norm.weight")?
+    q4df_require(sel_h, "candidate_selector.hidden_projection.weight")?
+    q4df_require(sel_pred, "candidate_selector.predecessor_codebook")?
+    q4df_require(sel_succ, "candidate_selector.successor_codebook")?
+    for i in 0u64..nl.to_u64() {
+        let ly = layers[i]
+        q4df_require(ly.input_layernorm, "layers.$i.input_layernorm.weight")?
+        q4df_require(ly.post_attention_layernorm, "layers.$i.post_attention_layernorm.weight")?
+        q4df_require(ly.q_proj, "layers.$i.self_attn.q_proj.weight")?
+        q4df_require(ly.k_proj, "layers.$i.self_attn.k_proj.weight")?
+        q4df_require(ly.v_proj, "layers.$i.self_attn.v_proj.weight")?
+        q4df_require(ly.o_proj, "layers.$i.self_attn.o_proj.weight")?
+        q4df_require(ly.q_norm, "layers.$i.self_attn.q_norm.weight")?
+        q4df_require(ly.k_norm, "layers.$i.self_attn.k_norm.weight")?
+        q4df_require(ly.attn_conv_base, "layers.$i.attention_conv.base_kernel")?
+        q4df_require(ly.attn_conv_proj, "layers.$i.attention_conv.kernel_projection.weight")?
+        q4df_require(ly.gate_proj, "layers.$i.mlp.gate_proj.weight")?
+        q4df_require(ly.up_proj, "layers.$i.mlp.up_proj.weight")?
+        q4df_require(ly.down_proj, "layers.$i.mlp.down_proj.weight")?
+        q4df_require(ly.mlp_conv_base, "layers.$i.mlp_conv.base_kernel")?
+        q4df_require(ly.mlp_conv_proj, "layers.$i.mlp_conv.kernel_projection.weight")?
+    }
+
+    let plans = q4df_plan_windows(mut gpu_spans, file_len, page, max_buf)?
+    let mapped_bytes: u64 = 0u64
+    for p in plans { mapped_bytes += p.len }
+
+    q4df_assign_win(mut fc, plans)?
+    q4df_assign_win(mut hidden_norm, plans)?
+    q4df_assign_win(mut norm, plans)?
+    q4df_assign_win(mut sel_h, plans)?
+    for i in 0u64..nl.to_u64() {
+        q4df_assign_win(mut layers[i].input_layernorm, plans)?
+        q4df_assign_win(mut layers[i].post_attention_layernorm, plans)?
+        q4df_assign_win(mut layers[i].q_proj, plans)?
+        q4df_assign_win(mut layers[i].k_proj, plans)?
+        q4df_assign_win(mut layers[i].v_proj, plans)?
+        q4df_assign_win(mut layers[i].o_proj, plans)?
+        q4df_assign_win(mut layers[i].q_norm, plans)?
+        q4df_assign_win(mut layers[i].k_norm, plans)?
+        q4df_assign_win(mut layers[i].attn_conv_base, plans)?
+        q4df_assign_win(mut layers[i].attn_conv_proj, plans)?
+        q4df_assign_win(mut layers[i].gate_proj, plans)?
+        q4df_assign_win(mut layers[i].up_proj, plans)?
+        q4df_assign_win(mut layers[i].down_proj, plans)?
+        q4df_assign_win(mut layers[i].mlp_conv_base, plans)?
+        q4df_assign_win(mut layers[i].mlp_conv_proj, plans)?
+    }
+
+    Q4DFlashMeta {
+        config: cfg,
+        weights: Q4DFlashWeights {
+            fc: fc,
+            hidden_norm: hidden_norm,
+            norm: norm,
+            selector_hidden_proj: sel_h,
+            pred_codebook: sel_pred,
+            succ_codebook: sel_succ,
+            layers: move layers,
+        },
+        windows: move plans,
+        data_offset: data_offset,
+        tensor_count: count,
+        mapped_bytes: mapped_bytes,
+    }
+}
+
+priv fn q4df_join_path(dir: str, file: str) -> str {
+    let b = std.bytes.of_str(dir)
+    if b.len() > 0u64 && b[b.len() - 1u64] == '/' {
+        "$dir$file"
+    } else {
+        "$dir/$file"
+    }
+}
+
+/// Opens a DFlash2 draft model directory (`config.json` + `model.safetensors`).
+pub fn Q4DFlashModel.open(g: Gpu, dir: str) -> Q4DFlashModel needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let page = g.info(5)
+    let max_buf = g.info(0)
+    let cfg_path = q4df_join_path(dir, "config.json")
+    let st_path = q4df_join_path(dir, "model.safetensors")
+
+    let cfg_bytes = try { std.sys.Fs.read(cfg_path)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "q4_dflash: cannot read $cfg_path" }
+    }
+    let cfg = parse_q4_dflash_config(cfg_bytes)?
+
+    let fd = try { std.sys.Fs.open(st_path, .Read)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "q4_dflash: cannot open $st_path" }
+    }
+    let meta_res = try {
+        let file_len = try { std.sys.Fs.stat_fd(fd)?.len } catch {
+            std.sys.IoError { .. } => fail GpuError { message: "q4_dflash: cannot stat $st_path" }
+        }
+        if file_len < 8u64 {
+            fail GpuError { message: "q4_dflash: truncated safetensors file $st_path" }
+        }
+        let len_buf = try { std.sys.Fs.read_exact_at(fd, 0u64, 8u64)? } catch {
+            std.sys.IoError { .. } => fail GpuError { message: "q4_dflash: cannot read header length from $st_path" }
+        }
+        let hdr_len = std.bytes.load_u64_le(len_buf, 0u64)
+        if hdr_len == 0u64 || hdr_len > 67_108_864u64 || 8u64 + hdr_len > file_len {
+            fail GpuError { message: "q4_dflash: invalid safetensors header length $hdr_len" }
+        }
+        let hdr_bytes = try { std.sys.Fs.read_exact_at(fd, 8u64, hdr_len)? } catch {
+            std.sys.IoError { .. } => fail GpuError { message: "q4_dflash: cannot read safetensors header from $st_path" }
+        }
+        parse_q4_dflash_safetensors(move cfg, hdr_bytes, 8u64 + hdr_len, file_len, page, max_buf)?
+    }
+    let meta = match move meta_res {
+        .Ok(m) => m
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail err
+        }
+    }
+    let st_len = try { std.sys.Fs.stat_fd(fd)?.len } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail GpuError { message: "q4_dflash: cannot stat $st_path" }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let file_len = st_len
+
+    let windows: Vec<Q4Window> = Vec.with_capacity<Q4Window>(meta.windows.len())
+    let map_res = try {
+        for p in meta.windows {
+            let buf = g.map_file_range(st_path, p.file_off, p.len)?
+            windows.push(Q4Window { buf: buf, file_off: p.file_off, len: p.len })
+        }
+    }
+    if map_res is .Err(err) {
+        for w in windows { w.buf.release() }
+        fail err
+    }
+
+    Q4DFlashModel {
+        config: meta.config,
+        weights: meta.weights,
+        windows: move windows,
+        dir: dir.clone(),
+        st_path: st_path,
+        file_len: file_len,
+        tensor_count: meta.tensor_count,
+        mapped_bytes: meta.mapped_bytes,
+    }
+}
+
+/// Reads BF16 codebook rows `[token_ids.len(), selector_rank]` as `f32` via `pread` on an open `fd`.
+pub fn Q4DFlashModel.read_codebook_rows_fd(m: Q4DFlashModel, fd: std.os.Fd, is_pred: bool, token_ids: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+    let tbl = if is_pred { m.weights.pred_codebook } else { m.weights.succ_codebook }
+    let rank = tbl.n_in.to_u64()
+    let rb = tbl.row_bytes.to_u64()
+    let nv = tbl.n_out.to_u64()
+    let out: Vec<f32> = Vec.filled(token_ids.len() * rank, 0.0f32)
+    if token_ids.is_empty() { return out }
+    let raw = std.bytes.Bytes.with_capacity(rb)
+    for i in 0u64..token_ids.len() {
+        let tid = token_ids[i].to_u64()
+        if tid >= nv {
+            fail GpuError { message: "q4_dflash: codebook token id $tid outside vocab $nv" }
+        }
+        raw.clear()
+        let off = tbl.file_off + tid * rb
+        let got: u64 = 0u64
+        while got < rb {
+            let n = try { std.sys.Fs.read_at(fd, off + got, rb - got, mut raw)? } catch {
+                std.sys.IoError { .. } => fail GpuError { message: "q4_dflash: pread failed for codebook row $tid" }
+            }
+            if n == 0u64 {
+                fail GpuError { message: "q4_dflash: unexpected EOF reading codebook row $tid" }
+            }
+            got += n
+        }
+        let base = i * rank
+        for r in 0u64..rank {
+            let bits = std.bytes.load_u16_le(raw, r * 2u64).to_u32() << 16u32
+            out[base + r] = f32.from_bits(bits)
+        }
+    }
+    out
+}
+
+/// Reads BF16 codebook rows `[token_ids.len(), selector_rank]` as `f32` via CPU `pread`.
+pub fn Q4DFlashModel.read_codebook_rows(m: Q4DFlashModel, is_pred: bool, token_ids: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+    if token_ids.is_empty() { return [] }
+    let fd = try { std.sys.Fs.open(m.st_path, .Read)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "q4_dflash: cannot open ${m.st_path} for codebook pread" }
+    }
+    let res = try m.read_codebook_rows_fd(fd, is_pred, token_ids)
+    std.sys.Fs.close_quiet(move fd)
+    res?
+}
+
+/// Releases all Metal window buffers owned by `m`.
+pub fn Q4DFlashModel.close(m: Q4DFlashModel) needs { GpuSys } {
+    for w in m.windows { w.buf.release() }
+}

@@ -229,6 +229,225 @@ kernel void q4_idx_k_pool(
     }
 }
 
+struct Q4NormRopeMParams {
+    uint rows;
+    uint heads;
+    uint dim;
+    uint in_head_stride;
+    uint rope_dim;
+    uint pos0;
+    float eps;
+    uint s0;
+    uint s1;
+    uint s2;
+    uint s3;
+};
+
+struct Q4PrepKvMParams {
+    uint rows;
+    uint kv_heads;
+    uint head_dim;
+    uint cap;
+    uint rope_dim;
+    uint pos0;
+    float eps;
+    uint s0;
+    uint s1;
+    uint s2;
+    uint s3;
+};
+
+struct Q4IdxPoolMParams {
+    uint b_start;
+    uint b_end;
+    uint index_dim;
+    uint rope_dim;
+    float eps;
+    uint s0;
+    uint s1;
+    uint s2;
+    uint s3;
+};
+
+// Interleaved M-RoPE (GGML_ROPE_TYPE_IMROPE) pair -> position dimension.
+static inline uint q4_mrope_pos(const device int *p4, uint pair, uint s0, uint s1, uint s2, uint s3) {
+    const uint total = s0 + s1 + s2 + s3;
+    if (total == 0u) return uint(p4[0]);
+    const uint sector = pair % total;
+    uint dim = 3u;
+    if (sector % 3u == 0u && sector < 3u * s0) {
+        dim = 0u;
+    } else if (sector % 3u == 1u && sector < 3u * s1) {
+        dim = 1u;
+    } else if (sector % 3u == 2u && sector < 3u * s2) {
+        dim = 2u;
+    }
+    return uint(p4[dim]);
+}
+
+// M-RoPE variant of q4_norm_rope: buffers 0..3 and params 4 as q4_norm_rope, plus
+// buffer 5 = [rows, 4] i32 positions.
+kernel void q4_norm_rope_mrope(
+    device const float *src [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device const float *inv_freq [[buffer(2)]],
+    device float *dst [[buffer(3)]],
+    constant Q4NormRopeMParams &p [[buffer(4)]],
+    device const int *pos4 [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 nt [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[8];
+    threadgroup float rot_buf[256];
+
+    const uint h = tg.x;
+    const uint r = tg.y;
+    if (h >= p.heads || r >= p.rows) return;
+
+    const ulong src_base = (ulong(r) * p.heads + h) * p.in_head_stride;
+    const ulong dst_base = (ulong(r) * p.heads + h) * p.dim;
+
+    float sq = 0.0f;
+    float x_reg = 0.0f;
+    if (tid < p.dim) {
+        x_reg = src[src_base + tid];
+        sq = x_reg * x_reg;
+    }
+    const float sum = q4_tg_sum(sq, part, nt.x, sg, lane);
+    const float inv = rsqrt(sum / float(p.dim) + p.eps);
+
+    if (tid < p.dim) {
+        const float y = x_reg * inv * w[tid];
+        if (tid < p.rope_dim) {
+            rot_buf[tid] = y;
+        } else {
+            dst[dst_base + tid] = y;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint half_r = p.rope_dim / 2u;
+    if (tid < half_r) {
+        const uint mpos = q4_mrope_pos(pos4 + ulong(r) * ulong(4), tid, p.s0, p.s1, p.s2, p.s3);
+        const float2 rot = q4_rot_pair(rot_buf[tid], rot_buf[tid + half_r], inv_freq[tid], mpos);
+        dst[dst_base + tid] = rot.x;
+        dst[dst_base + tid + half_r] = rot.y;
+    }
+}
+
+// M-RoPE variant of q4_prep_kv: extra buffer 7 = [rows, 4] i32 positions.
+kernel void q4_prep_kv_mrope(
+    device const float *k [[buffer(0)]],
+    device const float *v [[buffer(1)]],
+    device const float *k_norm [[buffer(2)]],
+    device const float *inv_freq [[buffer(3)]],
+    device half *k_cache [[buffer(4)]],
+    device half *v_cache [[buffer(5)]],
+    constant Q4PrepKvMParams &p [[buffer(6)]],
+    device const int *pos4 [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 nt [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[8];
+    threadgroup float rot_buf[256];
+
+    const uint g = tg.x;
+    const uint r = tg.y;
+    if (g >= p.kv_heads || r >= p.rows) return;
+
+    const ulong src_base = (ulong(r) * p.kv_heads + g) * p.head_dim;
+    const uint pos = p.pos0 + r;
+    const ulong dst_base = (ulong(g) * p.cap + pos) * p.head_dim;
+
+    float sq = 0.0f;
+    float k_reg = 0.0f;
+    if (tid < p.head_dim) {
+        k_reg = k[src_base + tid];
+        sq = k_reg * k_reg;
+        v_cache[dst_base + tid] = half(v[src_base + tid]);
+    }
+    const float sum = q4_tg_sum(sq, part, nt.x, sg, lane);
+    const float inv = rsqrt(sum / float(p.head_dim) + p.eps);
+
+    if (tid < p.head_dim) {
+        const float y = k_reg * inv * k_norm[tid];
+        if (tid < p.rope_dim) {
+            rot_buf[tid] = y;
+        } else {
+            k_cache[dst_base + tid] = half(y);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint half_r = p.rope_dim / 2u;
+    if (tid < half_r) {
+        const uint mpos = q4_mrope_pos(pos4 + ulong(r) * ulong(4), tid, p.s0, p.s1, p.s2, p.s3);
+        const float2 rot = q4_rot_pair(rot_buf[tid], rot_buf[tid + half_r], inv_freq[tid], mpos);
+        k_cache[dst_base + tid] = half(rot.x);
+        k_cache[dst_base + tid + half_r] = half(rot.y);
+    }
+}
+
+// M-RoPE variant of q4_idx_k_pool: buffer 5 = [b_end - b_start, 4] i32 pool positions.
+kernel void q4_idx_k_pool_mrope(
+    device const float *idx_k_raw [[buffer(0)]],
+    device const float *idx_k_norm [[buffer(1)]],
+    device const float *inv_freq [[buffer(2)]],
+    device float *pooled [[buffer(3)]],
+    constant Q4IdxPoolMParams &p [[buffer(4)]],
+    device const int *pool_pos [[buffer(5)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[8];
+    threadgroup float rot_buf[256];
+
+    const uint b = p.b_start + tg;
+    if (b >= p.b_end) return;
+
+    const ulong base0 = ulong(b * 4u) * p.index_dim;
+    float mean_val = 0.0f;
+    float sq = 0.0f;
+    if (tid < p.index_dim) {
+        const float x0 = idx_k_raw[base0 + tid];
+        const float x1 = idx_k_raw[base0 + p.index_dim + tid];
+        const float x2 = idx_k_raw[base0 + 2u * p.index_dim + tid];
+        const float x3 = idx_k_raw[base0 + 3u * p.index_dim + tid];
+        mean_val = 0.25f * ((x0 + x1) + (x2 + x3));
+        sq = mean_val * mean_val;
+    }
+    const float sum = q4_tg_sum(sq, part, nt, sg, lane);
+    const float inv = rsqrt(sum / float(p.index_dim) + p.eps);
+
+    const ulong dst_base = ulong(b) * p.index_dim;
+    if (tid < p.index_dim) {
+        const float y = mean_val * inv * idx_k_norm[tid];
+        if (tid < p.rope_dim) {
+            rot_buf[tid] = y;
+        } else {
+            pooled[dst_base + tid] = y;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint half_r = p.rope_dim / 2u;
+    if (tid < half_r) {
+        const uint mpos = q4_mrope_pos(pool_pos + ulong(b - p.b_start) * ulong(4), tid, p.s0, p.s1, p.s2, p.s3);
+        const float2 rot = q4_rot_pair(rot_buf[tid], rot_buf[tid + half_r], inv_freq[tid], mpos);
+        pooled[dst_base + tid] = rot.x;
+        pooled[dst_base + tid + half_r] = rot.y;
+    }
+}
+
 struct Q4AttnVecParams {
     uint rows;
     uint heads;

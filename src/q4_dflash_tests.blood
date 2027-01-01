@@ -350,7 +350,7 @@ test "q4 dflash: real Qwen4-35B-A3B-Dflash2 graph runs append_context and forwar
         let g = Gpu.open()?
         let m = Q4DFlashModel.open(g, dir)?
         let df = Q4DFlashGraph.open(g, move m, 16u32)?
-        defer { Q4DFlashGraph.close(move df) }
+        defer { df.close() }
 
         let hs = df.model.config.hidden_size.to_u64()
         let fc_in = df.model.config.target_layer_ids.len() * hs

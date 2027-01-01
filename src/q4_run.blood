@@ -119,6 +119,48 @@ pub fn q4_info_cmd(path: str) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails 
 }
 
 /// Core generation loop shared by `q4-run` and `generate` on `qwen4exp` models.
+priv struct Q4DfStats {
+    rounds: u64
+    emitted: u64
+    guesses_made: u64
+    guesses_accepted: u64
+    draft_gpu_ns: u64
+    verify_gpu_ns: u64
+    rollback_gpu_ns: u64
+}
+
+priv fn q4_df_open(g: Gpu, m: Q4Model, mut gr: Q4Graph, dflash_dir: str) -> Q4DFlashGraph needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let dm = Q4DFlashModel.open(g, dflash_dir)?
+    let dc = dm.config
+    if dc.hidden_size != m.config.n_embd {
+        dm.close()
+        fail GpuError { message: "q4_dflash: hidden_size (${dc.hidden_size}) != model n_embd (${m.config.n_embd})" }
+    }
+    if dc.vocab_size != m.config.n_vocab {
+        dm.close()
+        fail GpuError { message: "q4_dflash: vocab_size (${dc.vocab_size}) != model n_vocab (${m.config.n_vocab})" }
+    }
+    let df = Q4DFlashGraph.open(g, move dm, gr.max_chunk)?
+    let en = try { gr.enable_dflash_aux(df.model.config.target_layer_ids)? }
+    if en is .Err(err) {
+        df.close()
+        fail err
+    }
+    df
+}
+
+priv fn q4_df_al(emitted: u64, rounds: u64) -> str {
+    if rounds == 0u64 { return "0.00" }
+    let hundredths = (emitted * 100u64) / rounds
+    let frac = hundredths % 100u64
+    let pad = if frac < 10u64 { "0" } else { "" }
+    "${hundredths / 100u64}.$pad$frac"
+}
+
+priv fn q4_df_summary(ds: Q4DfStats) -> str {
+    " | dflash: accept=${ds.guesses_accepted}/${ds.guesses_made} (AL=${q4_df_al(ds.emitted, ds.rounds)}), draft=${q4_ms(ds.draft_gpu_ns)} ms, verify=${q4_ms(ds.verify_gpu_ns)} ms, rollback=${q4_ms(ds.rollback_gpu_ns)} ms"
+}
+
 pub fn q4_generate_core(
     model_path: str,
     prompt_text: str,
@@ -132,9 +174,13 @@ pub fn q4_generate_core(
     ignore_eos: bool,
     json_out: bool,
     draft_n: u32,
+    dflash_dir: str,
 ) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { GpuError } {
     if draft_n > Q4_MAX_DRAFT {
         fail GpuError { message: "--draft must be between 0 and $Q4_MAX_DRAFT, got $draft_n" }
+    }
+    if !dflash_dir.is_empty() && draft_n > 0u32 {
+        fail GpuError { message: "--dflash cannot be combined with --draft > 0" }
     }
     let t_load0 = std.perf.now_ns()
     let g = Gpu.open()?
@@ -174,8 +220,15 @@ pub fn q4_generate_core(
             let sampler = Sampler.new(sp)
             if sampling { for t in ids { sampler.accept(t) } }
 
-            let eff_draft = if sampling || !gr.has_mtp { 0u32 } else { draft_n }
-            if draft_n > 0u32 && !gr.has_mtp {
+            let use_dflash = !sampling && !dflash_dir.is_empty()
+            let dflash_opt: Option<Q4DFlashGraph> = .None
+            if use_dflash {
+                let df_opened = q4_df_open(g, m, mut gr, dflash_dir)?
+                std.sys.Stdio.eprintln("q4_dflash: loaded ${dflash_dir}, mapped ${q4_mb(df_opened.model.mapped_bytes)} MiB (codebooks on CPU)")
+                dflash_opt = .Some(move df_opened)
+            }
+            let eff_draft = if sampling || use_dflash || !gr.has_mtp { 0u32 } else { draft_n }
+            if draft_n > 0u32 && !use_dflash && !gr.has_mtp {
                 if gr.mtp_error is .Some(err) {
                     std.sys.Stdio.eprintln("q4_draft: disabled ($err)")
                 } else {
@@ -185,7 +238,29 @@ pub fn q4_generate_core(
 
             let t_pre0 = std.perf.now_ns()
             let first_am: u32 = 0u32
-            if eff_draft > 0u32 {
+            if dflash_opt is .Some(_) {
+                let .Some(df) = std.mem.take(mut dflash_opt) else { fail GpuError { message: "dflash state missing" } }
+                let df_res = try {
+                    gr.reset()?
+                    df.reset()
+                    let off: u64 = 0u64
+                    while off < ids.len() {
+                        let pos0 = gr.pos
+                        let end_est = if off + gr.max_chunk.to_u64() < ids.len() { off + gr.max_chunk.to_u64() } else { ids.len() }
+                        let is_last = end_est == ids.len()
+                        let (end, _) = gr.forward_text_chunk(ids, off, gr.max_chunk, is_last)?
+                        let chunk_n = (end - off).to_u32()
+                        df.append_context(gr.dflash_aux_buf_ref()?, pos0, chunk_n)?
+                        off = end
+                    }
+                    first_am = gr.read_argmax()?
+                }
+                dflash_opt = .Some(move df)
+                if df_res is .Err(err) {
+                    if std.mem.take(mut dflash_opt) is .Some(d) { d.close() }
+                    fail err
+                }
+            } else if eff_draft > 0u32 {
                 let (_reused, _comp, ft) = gr.prefill_prompt_mtp(ids, ignore_eos)?
                 first_am = ft
             } else {
@@ -200,6 +275,7 @@ pub fn q4_generate_core(
             let t_dec0 = std.perf.now_ns()
             let steps: u64 = 0
             let ctrl = Q4DraftCtrl.new(eff_draft)
+            let df_stats = Q4DfStats { rounds: 0u64, emitted: 0u64, guesses_made: 0u64, guesses_accepted: 0u64, draft_gpu_ns: 0u64, verify_gpu_ns: 0u64, rollback_gpu_ns: 0u64 }
 
             // Pick first generated token from the prompt's last-position logits.
             let next_tok: u32 = 0
@@ -217,7 +293,57 @@ pub fn q4_generate_core(
             }
 
             let s: u32 = 0
-            if eff_draft > 0u32 {
+            if dflash_opt is .Some(_) {
+                let .Some(df) = std.mem.take(mut dflash_opt) else { fail GpuError { message: "dflash state missing" } }
+                let df_res = try {
+                    if s < max_n && (ignore_eos || !tok.is_eog(next_tok)) {
+                        generated.push(next_tok)
+                        if !json_out { q4_out(dec.push(tok.token_bytes(next_tok)))? }
+                        s += 1
+                        while s < max_n {
+                            if gr.pos >= gr.ctx_len {
+                                hit_ctx = true
+                                break
+                            }
+                            let rem = max_n - s
+                            let ctx_left = gr.ctx_len - gr.pos
+                            let cap = if rem < ctx_left { rem } else { ctx_left }
+                            let (block, df_ns) = df.draft_block(gr, next_tok)?
+                            let b_len = if block.len() < cap.to_u64() { block.len() } else { cap.to_u64() }
+                            if b_len == 0u64 { b_len = 1u64 }
+                            let pos0 = gr.pos
+                            let vr = gr.forward_verify(block[0..b_len], ignore_eos)?
+                            df.append_context(gr.dflash_aux_buf_ref()?, pos0, vr.accepted + 1u32)?
+                            df_stats.rounds += 1u64
+                            df_stats.emitted += vr.tokens.len()
+                            df_stats.guesses_made += (b_len - 1u64)
+                            df_stats.guesses_accepted += vr.accepted.to_u64()
+                            df_stats.draft_gpu_ns += df_ns
+                            df_stats.verify_gpu_ns += vr.verify_gpu_ns
+                            df_stats.rollback_gpu_ns += vr.rollback_gpu_ns
+                            let stopped = false
+                            for t in vr.tokens {
+                                steps += 1
+                                if !ignore_eos && tok.is_eog(t) {
+                                    stopped = true
+                                    break
+                                }
+                                generated.push(t)
+                                if !json_out { q4_out(dec.push(tok.token_bytes(t)))? }
+                                s += 1
+                                if s >= max_n {
+                                    stopped = true
+                                    break
+                                }
+                            }
+                            if stopped || vr.hit_eos { break }
+                            next_tok = vr.tokens[vr.tokens.len() - 1u64]
+                        }
+                    }
+                }
+                df.close()
+                df_res?
+            } else if eff_draft > 0u32 {
                 if s < max_n && (ignore_eos || !tok.is_eog(next_tok)) {
                     generated.push(next_tok)
                     if !json_out { q4_out(dec.push(tok.token_bytes(next_tok)))? }
@@ -274,7 +400,9 @@ pub fn q4_generate_core(
             let t_dec1 = std.perf.now_ns()
 
             if json_out {
-                q4_out("{\"prompt_ids\": ${q4_json_ids(ids)}, \"tokens\": ${q4_json_ids(generated)}, \"prefill_ms\": ${q4_ms(t_pre1 - t_pre0)}, \"decode_ms\": ${q4_ms(t_dec1 - t_dec0)}, \"guesses_made\": ${ctrl.stats.guesses_made}, \"guesses_accepted\": ${ctrl.stats.guesses_accepted}}\n")?
+                let gm = if use_dflash { df_stats.guesses_made } else { ctrl.stats.guesses_made }
+                let ga = if use_dflash { df_stats.guesses_accepted } else { ctrl.stats.guesses_accepted }
+                q4_out("{\"prompt_ids\": ${q4_json_ids(ids)}, \"tokens\": ${q4_json_ids(generated)}, \"prefill_ms\": ${q4_ms(t_pre1 - t_pre0)}, \"decode_ms\": ${q4_ms(t_dec1 - t_dec0)}, \"guesses_made\": $gm, \"guesses_accepted\": $ga}\n")?
             } else {
                 q4_out("${dec.finish()}\n")?
             }
@@ -285,7 +413,9 @@ pub fn q4_generate_core(
             let pre_ns = t_pre1 - t_pre0
             let dec_ns = t_dec1 - t_dec0
             let gpu_alloc = g.info(2)
-            let draft_info = if eff_draft > 0u32 {
+            let draft_info = if use_dflash {
+                q4_df_summary(df_stats)
+            } else if eff_draft > 0u32 {
                 let pct = if ctrl.stats.guesses_made > 0u64 { (ctrl.stats.guesses_accepted * 100u64) / ctrl.stats.guesses_made } else { 0u64 }
                 " | draft $eff_draft: ${ctrl.stats.guesses_accepted}/${ctrl.stats.guesses_made} accepted ($pct%)"
             } else {
@@ -316,9 +446,13 @@ pub fn q4_generate_vision(
     ignore_eos: bool,
     json_out: bool,
     draft_n: u32,
+    dflash_dir: str,
 ) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
     if draft_n > Q4_MAX_DRAFT {
         fail GpuError { message: "--draft must be between 0 and $Q4_MAX_DRAFT, got $draft_n" }
+    }
+    if !dflash_dir.is_empty() && draft_n > 0u32 {
+        fail GpuError { message: "--dflash cannot be combined with --draft > 0" }
     }
     let t_load0 = std.perf.now_ns()
     let g = Gpu.open()?
@@ -376,11 +510,40 @@ pub fn q4_generate_vision(
             let sampling = !sp.is_plain_greedy()
             let sampler = Sampler.new(sp)
             if sampling { for t in prompt_in.ids { sampler.accept(t) } }
-            let eff_draft = if sampling || !gr.has_mtp { 0u32 } else { draft_n }
+            let use_dflash = !sampling && !dflash_dir.is_empty()
+            let dflash_opt: Option<Q4DFlashGraph> = .None
+            if use_dflash {
+                let df_opened = q4_df_open(g, m, mut gr, dflash_dir)?
+                std.sys.Stdio.eprintln("q4_dflash: loaded ${dflash_dir}, mapped ${q4_mb(df_opened.model.mapped_bytes)} MiB (codebooks on CPU)")
+                dflash_opt = .Some(move df_opened)
+            }
+            let eff_draft = if sampling || use_dflash || !gr.has_mtp { 0u32 } else { draft_n }
 
             let t_pre0 = std.perf.now_ns()
             let first_am: u32 = 0u32
-            if eff_draft > 0u32 {
+            if dflash_opt is .Some(_) {
+                let .Some(df) = std.mem.take(mut dflash_opt) else { fail GpuError { message: "dflash state missing" } }
+                let df_res = try {
+                    gr.reset()?
+                    df.reset()
+                    let off: u64 = 0u64
+                    while off < prompt_in.ids.len() {
+                        let pos0 = gr.pos
+                        let end_est = if off + gr.max_chunk.to_u64() < prompt_in.ids.len() { off + gr.max_chunk.to_u64() } else { prompt_in.ids.len() }
+                        let is_last = end_est == prompt_in.ids.len()
+                        let (end, _) = gr.forward_mixed_chunk(prompt_in, off, gr.max_chunk, is_last)?
+                        let chunk_n = (end - off).to_u32()
+                        df.append_context(gr.dflash_aux_buf_ref()?, pos0, chunk_n)?
+                        off = end
+                    }
+                    first_am = gr.read_argmax()?
+                }
+                dflash_opt = .Some(move df)
+                if df_res is .Err(err) {
+                    if std.mem.take(mut dflash_opt) is .Some(d) { d.close() }
+                    fail err
+                }
+            } else if eff_draft > 0u32 {
                 let (_ru, _comp, ft) = gr.prefill_mixed_mtp(prompt_in, ignore_eos)?
                 first_am = ft
             } else {
@@ -395,6 +558,7 @@ pub fn q4_generate_vision(
             let t_dec0 = std.perf.now_ns()
             let steps: u64 = 0
             let ctrl = Q4DraftCtrl.new(eff_draft)
+            let df_stats = Q4DfStats { rounds: 0u64, emitted: 0u64, guesses_made: 0u64, guesses_accepted: 0u64, draft_gpu_ns: 0u64, verify_gpu_ns: 0u64, rollback_gpu_ns: 0u64 }
             let next_tok: u32 = 0
             if max_n > 0 {
                 if sampling {
@@ -409,7 +573,57 @@ pub fn q4_generate_vision(
                 }
             }
             let s: u32 = 0
-            if eff_draft > 0u32 {
+            if dflash_opt is .Some(_) {
+                let .Some(df) = std.mem.take(mut dflash_opt) else { fail GpuError { message: "dflash state missing" } }
+                let df_res = try {
+                    if s < max_n && (ignore_eos || !tok.is_eog(next_tok)) {
+                        generated.push(next_tok)
+                        if !json_out { q4_out(dec.push(tok.token_bytes(next_tok)))? }
+                        s += 1
+                        while s < max_n {
+                            if gr.pos >= gr.ctx_len {
+                                hit_ctx = true
+                                break
+                            }
+                            let rem = max_n - s
+                            let ctx_left = gr.ctx_len - gr.pos
+                            let cap = if rem < ctx_left { rem } else { ctx_left }
+                            let (block, df_ns) = df.draft_block(gr, next_tok)?
+                            let b_len = if block.len() < cap.to_u64() { block.len() } else { cap.to_u64() }
+                            if b_len == 0u64 { b_len = 1u64 }
+                            let pos0 = gr.pos
+                            let vr = gr.forward_verify(block[0..b_len], ignore_eos)?
+                            df.append_context(gr.dflash_aux_buf_ref()?, pos0, vr.accepted + 1u32)?
+                            df_stats.rounds += 1u64
+                            df_stats.emitted += vr.tokens.len()
+                            df_stats.guesses_made += (b_len - 1u64)
+                            df_stats.guesses_accepted += vr.accepted.to_u64()
+                            df_stats.draft_gpu_ns += df_ns
+                            df_stats.verify_gpu_ns += vr.verify_gpu_ns
+                            df_stats.rollback_gpu_ns += vr.rollback_gpu_ns
+                            let stopped = false
+                            for t in vr.tokens {
+                                steps += 1
+                                if !ignore_eos && tok.is_eog(t) {
+                                    stopped = true
+                                    break
+                                }
+                                generated.push(t)
+                                if !json_out { q4_out(dec.push(tok.token_bytes(t)))? }
+                                s += 1
+                                if s >= max_n {
+                                    stopped = true
+                                    break
+                                }
+                            }
+                            if stopped || vr.hit_eos { break }
+                            next_tok = vr.tokens[vr.tokens.len() - 1u64]
+                        }
+                    }
+                }
+                df.close()
+                df_res?
+            } else if eff_draft > 0u32 {
                 if s < max_n && (ignore_eos || !tok.is_eog(next_tok)) {
                     generated.push(next_tok)
                     if !json_out { q4_out(dec.push(tok.token_bytes(next_tok)))? }
@@ -466,7 +680,9 @@ pub fn q4_generate_vision(
             let t_dec1 = std.perf.now_ns()
 
             if json_out {
-                q4_out("{\"prompt_ids\": ${q4_json_ids(prompt_in.ids)}, \"tokens\": ${q4_json_ids(generated)}, \"prefill_ms\": ${q4_ms(t_pre1 - t_pre0)}, \"decode_ms\": ${q4_ms(t_dec1 - t_dec0)}, \"guesses_made\": ${ctrl.stats.guesses_made}, \"guesses_accepted\": ${ctrl.stats.guesses_accepted}}\n")?
+                let gm = if use_dflash { df_stats.guesses_made } else { ctrl.stats.guesses_made }
+                let ga = if use_dflash { df_stats.guesses_accepted } else { ctrl.stats.guesses_accepted }
+                q4_out("{\"prompt_ids\": ${q4_json_ids(prompt_in.ids)}, \"tokens\": ${q4_json_ids(generated)}, \"prefill_ms\": ${q4_ms(t_pre1 - t_pre0)}, \"decode_ms\": ${q4_ms(t_dec1 - t_dec0)}, \"guesses_made\": $gm, \"guesses_accepted\": $ga}\n")?
             } else {
                 q4_out("${dec.finish()}\n")?
             }
@@ -475,7 +691,9 @@ pub fn q4_generate_vision(
             let pre_ns = t_pre1 - t_pre0
             let dec_ns = t_dec1 - t_dec0
             let gpu_alloc = g.info(2)
-            let draft_info = if eff_draft > 0u32 {
+            let draft_info = if use_dflash {
+                q4_df_summary(df_stats)
+            } else if eff_draft > 0u32 {
                 let pct = if ctrl.stats.guesses_made > 0u64 { (ctrl.stats.guesses_accepted * 100u64) / ctrl.stats.guesses_made } else { 0u64 }
                 " | draft $eff_draft: ${ctrl.stats.guesses_accepted}/${ctrl.stats.guesses_made} accepted ($pct%)"
             } else {
@@ -490,11 +708,12 @@ pub fn q4_generate_vision(
     res?
 }
 
-/// Parses and runs `blood_cpp q4-run --model FILE --prompt TEXT [--mmproj FILE --image FILE]... [--n N] [--ctx N] [--draft N] [--temp T] [--effort off|low|high|xhigh] [--raw]`.
+/// Parses and runs `blood_cpp q4-run --model FILE --prompt TEXT [--mmproj FILE --image FILE]... [--n N] [--ctx N] [--draft N | --dflash DIR] [--temp T] [--effort off|low|high|xhigh] [--raw]`.
 pub fn q4_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { GpuError } {
-    let usage = "usage: blood_cpp q4-run --model FILE (--prompt TEXT | --file FILE) [--mmproj FILE --image FILE]... [--n N] [--ctx N] [--draft 0..4] [--temp T] [--effort off|low|high|xhigh] [--raw] [--system TEXT] [--ignore-eos] [--seed S]"
+    let usage = "usage: blood_cpp q4-run --model FILE (--prompt TEXT | --file FILE) [--mmproj FILE --image FILE]... [--n N] [--ctx N] [--draft 0..4 | --dflash DIR] [--temp T] [--effort off|low|high|xhigh] [--raw] [--system TEXT] [--ignore-eos] [--seed S]"
     let model: str = ""
     let mmproj: str = ""
+    let dflash_dir: str = ""
     let images: Vec<str> = []
     let prompt: str = ""
     let file: str = ""
@@ -502,6 +721,7 @@ pub fn q4_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.ta
     let n: u32 = 256u32
     let ctx: u32 = Q4_DEFAULT_CTX
     let draft_n: u32 = Q4_DEFAULT_DRAFT
+    let draft_set = false
     let effort = Q4Effort.High
     let raw_mode = false
     let system: str = ""
@@ -531,6 +751,8 @@ pub fn q4_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.ta
                 model = v
             } else if f == "--mmproj" {
                 mmproj = v
+            } else if f == "--dflash" {
+                dflash_dir = v
             } else if f == "--image" {
                 images.push(v)
             } else if f == "--prompt" {
@@ -544,6 +766,7 @@ pub fn q4_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.ta
                 ctx = q4_flag_u32(f, v)?
             } else if f == "--draft" {
                 draft_n = q4_flag_u32(f, v)?
+                draft_set = true
             } else if f == "--effort" {
                 effort = q4_parse_effort(v)?
             } else if f == "--system" {
@@ -576,6 +799,12 @@ pub fn q4_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.ta
     if model == "" || ((file == "") == !have_prompt) {
         fail GpuError { message: usage }
     }
+    if !dflash_dir.is_empty() {
+        if draft_set && draft_n > 0u32 {
+            fail GpuError { message: "--dflash cannot be combined with --draft > 0" }
+        }
+        draft_n = 0u32
+    }
     if draft_n > Q4_MAX_DRAFT { fail GpuError { message: "--draft must be between 0 and $Q4_MAX_DRAFT, got $draft_n" } }
     if sp.temperature < 0.0f32 { fail GpuError { message: "--temp must be 0 or more, got ${sp.temperature}" } }
     if sp.top_p < 0.0f32 || sp.top_p > 1.0f32 { fail GpuError { message: "--top-p must be from 0 to 1, got ${sp.top_p}" } }
@@ -593,9 +822,9 @@ pub fn q4_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.ta
     }
     let text = if have_prompt { prompt } else { q4_read_text(file)? }
     if !images.is_empty() {
-        q4_generate_vision(model, mmproj, images.view_of(), text, n, ctx, sp, effort, system, have_system, ignore_eos, false, draft_n)?
+        q4_generate_vision(model, mmproj, images.view_of(), text, n, ctx, sp, effort, system, have_system, ignore_eos, false, draft_n, dflash_dir)?
     } else {
-        q4_generate_core(model, text, n, ctx, sp, raw_mode, effort, system, have_system, ignore_eos, false, draft_n)?
+        q4_generate_core(model, text, n, ctx, sp, raw_mode, effort, system, have_system, ignore_eos, false, draft_n, dflash_dir)?
     }
 }
 

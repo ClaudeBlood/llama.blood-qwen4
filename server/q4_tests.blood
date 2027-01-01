@@ -160,3 +160,11 @@ test "q4 server: OpenAI image_url and Anthropic base64 image parsing" {
         assert (try anthropic_ask(vis, parse_body(std.bytes.of_str(bad_b64))?, 1, false)) is .Err(_)
     }
 }
+
+test "q4 server: --dflash flag parses cleanly" {
+    let f = parse_flags(["m.gguf", "--dflash", "models/Qwen4-35B-A3B-Dflash2", "--ctx", "4096"])?
+    assert f.dflash == "models/Qwen4-35B-A3B-Dflash2"
+    assert f.ctx == 4096u32
+    let f_off = parse_flags(["m.gguf"])?
+    assert f_off.dflash == ""
+}

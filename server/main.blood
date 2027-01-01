@@ -1,13 +1,14 @@
 /// `llama-blood-server MODEL`: OpenAI and Anthropic chat APIs on 127.0.0.1.
 namespace llama_blood_server
 
-priv const USAGE: str = "usage: llama-blood-server MODEL [--mmproj FILE] [--port N] [--ctx N] [--tail N] [--agents N] [--chat-template NAME] [--no-think] [--copy-ahead] [--allow-origin URL]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --mmproj FILE   Qwen4 vision projector GGUF for image inputs\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix\n  --agents 16     requests that run at once, 1 to 16\n  --no-think      Qwen3 and Qwen4 answer without thinking first\n  --copy-ahead    Inkling 2: guess ahead by copying repeated text\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first\n  -h, --help      print this text\n  -V, --version   print the version"
+priv const USAGE: str = "usage: llama-blood-server MODEL [--mmproj FILE] [--dflash DIR] [--port N] [--ctx N] [--tail N] [--agents N] [--chat-template NAME] [--no-think] [--copy-ahead] [--allow-origin URL]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --mmproj FILE   Qwen4 vision projector GGUF for image inputs\n  --dflash DIR    Qwen4 DFlash2 draft model directory for greedy speculative decoding\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix\n  --agents 16     requests that run at once, 1 to 16\n  --no-think      Qwen3 and Qwen4 answer without thinking first\n  --copy-ahead    Inkling 2: guess ahead by copying repeated text\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first\n  -h, --help      print this text\n  -V, --version   print the version"
 /// Largest request body.
 priv const MAX_BODY: u64 = 16_777_216
 
 priv struct Flags {
     model: str
     mmproj: str
+    dflash: str
     port: u16
     ctx: u32
     tail: u32
@@ -29,7 +30,7 @@ priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError
 
 priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
     if args.len() == 0 || args[0].starts_with("-") { fail bcpp.GpuError { message: USAGE } }
-    let f = Flags { model: args[0].clone(), mmproj: "", port: 8080, ctx: 8192, tail: 1024, agents: 16, agents_set: false, template: "", no_think: false, copy_ahead: false, origins: [], kv_dir: "", kv_gb: 20 }
+    let f = Flags { model: args[0].clone(), mmproj: "", dflash: "", port: 8080, ctx: 8192, tail: 1024, agents: 16, agents_set: false, template: "", no_think: false, copy_ahead: false, origins: [], kv_dir: "", kv_gb: 20 }
     let i: u64 = 1
     while i < args.len() {
         let a = args[i].clone()
@@ -47,6 +48,7 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
         i += 1
         match a {
             "--mmproj" => f.mmproj = v
+            "--dflash" => f.dflash = v
             "--port" => f.port = number(a, v, 0, 65535)?.to_u16()
             "--ctx" => f.ctx = number(a, v, 16, 1_048_576)?
             "--tail" => f.tail = number(a, v, 64, 1_048_576)?
@@ -99,8 +101,13 @@ pub fn Engine.open_ex(path: str, ctx: u32, tail: u32, agents: u32, template: str
 }
 
 pub fn Engine.open_full(path: str, mmproj: str, ctx: u32, tail: u32, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64, copy_ahead: bool) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    Engine.open_q4(path, mmproj, "", ctx, tail, agents, template, no_think, kv_dir, kv_limit, kv_reserve, copy_ahead)?
+}
+
+pub fn Engine.open_q4(path: str, mmproj: str, dflash: str, ctx: u32, tail: u32, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64, copy_ahead: bool) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
     if bcpp.is_inkling2_model_file(path)? {
         if !mmproj.is_empty() { fail bcpp.GpuError { message: "--mmproj is only supported for qwen4exp models" } }
+        if !dflash.is_empty() { fail bcpp.GpuError { message: "--dflash is only supported for qwen4exp models" } }
         let ink_agents = if agents == 0u32 { 1u32 } else { agents }
         let (host, backend, most) = open_ink_engine(path, ctx, ink_agents, template, no_think, kv_dir, copy_ahead)?
         return Engine {
@@ -111,7 +118,7 @@ pub fn Engine.open_full(path: str, mmproj: str, ctx: u32, tail: u32, agents: u32
         }
     }
     if bcpp.is_qwen4_model_file(path)? {
-        let (host, backend, most) = open_q4_engine_ex(path, ctx, if agents == 0u32 { 1u32 } else { agents }, template, no_think, kv_dir, mmproj)?
+        let (host, backend, most) = open_q4_engine_dflash(path, ctx, if agents == 0u32 { 1u32 } else { agents }, template, no_think, kv_dir, mmproj, dflash)?
         return Engine {
             host: move host,
             gens: [], shared: [], gr: .None, q4: .Some(move backend),
@@ -120,6 +127,7 @@ pub fn Engine.open_full(path: str, mmproj: str, ctx: u32, tail: u32, agents: u32
         }
     }
     if !mmproj.is_empty() { fail bcpp.GpuError { message: "--mmproj is only supported for qwen4exp models" } }
+    if !dflash.is_empty() { fail bcpp.GpuError { message: "--dflash is only supported for qwen4exp models" } }
     let eff_agents = if agents == 0u32 { 16u32 } else { agents }
     let g = bcpp.Gpu.open()?
     let m = bcpp.Model.open(g, path)?
@@ -146,13 +154,14 @@ priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuErro
     let reserve_gb = std.num.parse_u64(std.sys.Env.var("LLAMA_BLOOD_KV_RESERVE_GB") ?? "10") ?? 10
     let reserve = if reserve_gb > 1_000_000_000 { std.u64.MAX } else { reserve_gb * 1_000_000_000 }
     let req_agents = if f.agents_set { f.agents } else { 0u32 }
-    let en = Engine.open_full(f.model, f.mmproj, f.ctx, f.tail, req_agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve, f.copy_ahead)?
+    let en = Engine.open_q4(f.model, f.mmproj, f.dflash, f.ctx, f.tail, req_agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve, f.copy_ahead)?
     let about = if en.ink is .Some(_) {
         let ca = if f.copy_ahead { ", copy-ahead" } else { "" }
         "${en.host.model} (inkling2_loop), context ${en.host.ctx}, 1 request at a time$ca"
     } else if en.q4 is .Some(_) {
         let vis = if en.host.vision_cfg is .Some(_) { ", vision" } else { "" }
-        "${en.host.model} (qwen4exp), context ${en.host.ctx}, 1 request at a time$vis"
+        let df = if !f.dflash.is_empty() { ", dflash2" } else { "" }
+        "${en.host.model} (qwen4exp), context ${en.host.ctx}, 1 request at a time$vis$df"
     } else {
         "${en.host.model}, context ${en.host.ctx}, ${en.slots.len()} requests at once"
     }

@@ -72,7 +72,6 @@ pub struct Q4DFlashModel {
     pub file_len: u64
     pub tensor_count: u32
     pub mapped_bytes: u64
-    priv fd: Option<std.os.Fd>
 }
 
 // ============================================================================
@@ -1041,14 +1040,14 @@ pub fn Q4DFlashModel.open(g: Gpu, dir: str) -> Q4DFlashModel needs { GpuSys, std
             fail err
         }
     }
-    let file_len = meta.data_offset
     let st_len = try { std.sys.Fs.stat_fd(fd)?.len } catch {
         std.sys.IoError { .. } => {
             std.sys.Fs.close_quiet(move fd)
             fail GpuError { message: "q4_dflash: cannot stat $st_path" }
         }
     }
-    file_len = st_len
+    std.sys.Fs.close_quiet(move fd)
+    let file_len = st_len
 
     let windows: Vec<Q4Window> = Vec.with_capacity<Q4Window>(meta.windows.len())
     let map_res = try {
@@ -1059,7 +1058,6 @@ pub fn Q4DFlashModel.open(g: Gpu, dir: str) -> Q4DFlashModel needs { GpuSys, std
     }
     if map_res is .Err(err) {
         for w in windows { w.buf.release() }
-        std.sys.Fs.close_quiet(move fd)
         fail err
     }
 
@@ -1072,21 +1070,17 @@ pub fn Q4DFlashModel.open(g: Gpu, dir: str) -> Q4DFlashModel needs { GpuSys, std
         file_len: file_len,
         tensor_count: meta.tensor_count,
         mapped_bytes: meta.mapped_bytes,
-        fd: .Some(move fd),
     }
 }
 
-/// Reads BF16 codebook rows `[token_ids.len(), selector_rank]` as `f32` via CPU `pread`.
-pub fn Q4DFlashModel.read_codebook_rows(m: Q4DFlashModel, is_pred: bool, token_ids: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+/// Reads BF16 codebook rows `[token_ids.len(), selector_rank]` as `f32` via `pread` on an open `fd`.
+pub fn Q4DFlashModel.read_codebook_rows_fd(m: Q4DFlashModel, fd: std.os.Fd, is_pred: bool, token_ids: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
     let tbl = if is_pred { m.weights.pred_codebook } else { m.weights.succ_codebook }
     let rank = tbl.n_in.to_u64()
     let rb = tbl.row_bytes.to_u64()
     let nv = tbl.n_out.to_u64()
     let out: Vec<f32> = Vec.filled(token_ids.len() * rank, 0.0f32)
     if token_ids.is_empty() { return out }
-    let .Some(fd) = m.fd else {
-        fail GpuError { message: "q4_dflash: model file descriptor is closed" }
-    }
     let raw = std.bytes.Bytes.with_capacity(rb)
     for i in 0u64..token_ids.len() {
         let tid = token_ids[i].to_u64()
@@ -1114,11 +1108,18 @@ pub fn Q4DFlashModel.read_codebook_rows(m: Q4DFlashModel, is_pred: bool, token_i
     out
 }
 
-/// Releases all Metal window buffers and closes the safetensors file descriptor.
-pub fn Q4DFlashModel.close(move m: Q4DFlashModel) needs { GpuSys, std.sys.Fs } {
-    for w in m.windows { w.buf.release() }
-    match move m.fd {
-        .Some(fd) => std.sys.Fs.close_quiet(move fd)
-        .None => {}
+/// Reads BF16 codebook rows `[token_ids.len(), selector_rank]` as `f32` via CPU `pread`.
+pub fn Q4DFlashModel.read_codebook_rows(m: Q4DFlashModel, is_pred: bool, token_ids: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+    if token_ids.is_empty() { return [] }
+    let fd = try { std.sys.Fs.open(m.st_path, .Read)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "q4_dflash: cannot open ${m.st_path} for codebook pread" }
     }
+    let res = try m.read_codebook_rows_fd(fd, is_pred, token_ids)
+    std.sys.Fs.close_quiet(move fd)
+    res?
+}
+
+/// Releases all Metal window buffers owned by `m`.
+pub fn Q4DFlashModel.close(m: Q4DFlashModel) needs { GpuSys } {
+    for w in m.windows { w.buf.release() }
 }

@@ -37,10 +37,10 @@ pub struct Q4DFlashGraph {
     priv host_io: Vec<u8>
 }
 
-pub fn Q4DFlashGraph.open(g: Gpu, move model: Q4DFlashModel, max_chunk: u32) -> Q4DFlashGraph needs { GpuSys, std.sys.Fs } fails { GpuError } {
+pub fn Q4DFlashGraph.open(g: Gpu, move model: Q4DFlashModel, max_chunk: u32) -> Q4DFlashGraph needs { GpuSys } fails { GpuError } {
     let pipes = match try Q4DFlashPipes.open(g) {
         .Ok(p) => p
-        .Err(err) => { Q4DFlashModel.close(move model); fail err }
+        .Err(err) => { model.close(); fail err }
     }
     let c = model.config
     let mc = if max_chunk == 0u32 { Q4_PREFILL_CHUNK } else { max_chunk }
@@ -91,7 +91,7 @@ pub fn Q4DFlashGraph.open(g: Gpu, move model: Q4DFlashModel, max_chunk: u32) -> 
          q_buf, k_buf, v_buf, attn_out, o_proj_out, mlp_gate, mlp_up, mlp_out, h_proj,
          topk_part_val, topk_part_idx, topk_ids, topk_vals) = match move alloc_res {
         .Ok(v) => v
-        .Err(err) => { Q4DFlashModel.close(move model); fail err }
+        .Err(err) => { model.close(); fail err }
     }
 
     Q4DFlashGraph {
@@ -313,40 +313,47 @@ pub fn Q4DFlashGraph.draft_block(
     df.topk_vals.read(0u64, mut vals_raw)?
     df.h_proj.read(0u64, mut hproj_raw)?
 
-    // Greedy sequential candidate selector walk using CPU `pread` on the BF16 codebooks.
+    // Greedy sequential candidate selector walk using ONE open fd for CPU `pread` on the BF16 codebooks.
+    let cb_fd = try { std.sys.Fs.open(df.model.st_path, .Read)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "q4_dflash: cannot open ${df.model.st_path} for selector walk" }
+    }
     let out: Vec<u32> = Vec.with_capacity<u32>(bs.to_u64())
     out.push(anchor_tok)
-    let pred_tok = anchor_tok
-    let cand_row: Vec<u32> = Vec.filled(tk.to_u64(), 0u32)
-    let pred_arr: [u32; 1] = [0u32]
-    for slot in 0u64..n_pred.to_u64() {
-        for ci in 0u64..tk.to_u64() {
-            cand_row[ci] = std.bytes.load_u32_le(ids_raw, (slot * tk.to_u64() + ci) * 4u64)
-        }
-        pred_arr[0] = pred_tok
-        let a_row = df.model.read_codebook_rows(true, pred_arr)?
-        let b_rows = df.model.read_codebook_rows(false, cand_row)?
-        let h_base = slot * sr.to_u64()
-        let best_c = 0u64
-        let best_s = f32.from_bits(0xFF80_0000u32)
-        for ci in 0u64..tk.to_u64() {
-            let unary = f32.from_bits(std.bytes.load_u32_le(vals_raw, (slot * tk.to_u64() + ci) * 4u64)) * mult
-            let dot = 0.0f32
-            let b_base = ci * sr.to_u64()
-            for r in 0u64..sr.to_u64() {
-                let hr = f32.from_bits(std.bytes.load_u32_le(hproj_raw, (h_base + r) * 4u64))
-                dot += a_row[r] * hr * b_rows[b_base + r]
+    let walk_res = try {
+        let pred_tok = anchor_tok
+        let cand_row: Vec<u32> = Vec.filled(tk.to_u64(), 0u32)
+        let pred_arr: [u32; 1] = [0u32]
+        for slot in 0u64..n_pred.to_u64() {
+            for ci in 0u64..tk.to_u64() {
+                cand_row[ci] = std.bytes.load_u32_le(ids_raw, (slot * tk.to_u64() + ci) * 4u64)
             }
-            let score = unary + dot
-            if ci == 0u64 || score > best_s {
-                best_s = score
-                best_c = ci
+            pred_arr[0] = pred_tok
+            let a_row = df.model.read_codebook_rows_fd(cb_fd, true, pred_arr)?
+            let b_rows = df.model.read_codebook_rows_fd(cb_fd, false, cand_row)?
+            let h_base = slot * sr.to_u64()
+            let best_c = 0u64
+            let best_s = f32.from_bits(0xFF80_0000u32)
+            for ci in 0u64..tk.to_u64() {
+                let unary = f32.from_bits(std.bytes.load_u32_le(vals_raw, (slot * tk.to_u64() + ci) * 4u64)) * mult
+                let dot = 0.0f32
+                let b_base = ci * sr.to_u64()
+                for r in 0u64..sr.to_u64() {
+                    let hr = f32.from_bits(std.bytes.load_u32_le(hproj_raw, (h_base + r) * 4u64))
+                    dot += a_row[r] * hr * b_rows[b_base + r]
+                }
+                let score = unary + dot
+                if ci == 0u64 || score > best_s {
+                    best_s = score
+                    best_c = ci
+                }
             }
+            let chosen = cand_row[best_c]
+            out.push(chosen)
+            pred_tok = chosen
         }
-        let chosen = cand_row[best_c]
-        out.push(chosen)
-        pred_tok = chosen
     }
+    std.sys.Fs.close_quiet(move cb_fd)
+    walk_res?
     (out, gpu_ns)
 }
 
@@ -377,7 +384,7 @@ pub fn Q4DFlashGraph.forward_raw(
     out
 }
 
-pub fn Q4DFlashGraph.close(move df: Q4DFlashGraph) needs { GpuSys, std.sys.Fs } {
+pub fn Q4DFlashGraph.close(df: Q4DFlashGraph) needs { GpuSys } {
     for b in df.k_caches { b.release() }
     for b in df.v_caches { b.release() }
     df.ctx_h.release()
@@ -400,5 +407,5 @@ pub fn Q4DFlashGraph.close(move df: Q4DFlashGraph) needs { GpuSys, std.sys.Fs } 
     df.topk_part_idx.release()
     df.topk_ids.release()
     df.topk_vals.release()
-    Q4DFlashModel.close(move df.model)
+    df.model.close()
 }

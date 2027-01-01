@@ -49,6 +49,8 @@ blood pkg fetch
 blood build blood_cpp.main --release -o blood_cpp
 ./blood_cpp q4-run --model models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf --prompt "Why is the sky blue?" --n 400
 ./blood_cpp q4-run --model models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf --mmproj models/mmproj-BF16.gguf --image photo.png --prompt "Describe this image." --effort off --n 128
+# With DFlash2 speculative drafting (text or vision):
+./blood_cpp q4-run --model models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf --dflash models/Qwen4-35B-A3B-Dflash2 --prompt "Why is the sky blue?" --effort off --n 128
 ```
 
 To chat, with follow-up questions:
@@ -64,9 +66,11 @@ blood build llama_blood_server.main --release -o llama-blood-server
 ./llama-blood-server models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf --ctx 16384 --agents 1     # http://127.0.0.1:8080/v1
 # With vision (OpenAI image_url data URLs & Anthropic base64 image blocks):
 ./llama-blood-server models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf --mmproj models/mmproj-BF16.gguf --ctx 16384 --agents 1
+# With DFlash2 speculative drafting:
+./llama-blood-server models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf --dflash models/Qwen4-35B-A3B-Dflash2 --ctx 16384 --agents 1
 ```
 
-`--draft 0` turns drafting off, `--raw` skips the chat format, `--effort off|low|high|xhigh` sets how long it thinks, `--temp` turns on sampling (and drafting off).
+`--draft 0` turns MTP drafting off, `--dflash DIR` switches greedy decoding to DFlash2 (cannot be combined with `--draft > 0`), `--raw` skips the chat format, `--effort off|low|high|xhigh` sets how long it thinks, `--temp` turns on sampling (and drafting off).
 
 ## Inkling 2 Mini
 

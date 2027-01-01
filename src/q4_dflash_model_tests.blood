@@ -98,7 +98,7 @@ test "q4 dflash: synthetic config and safetensors loader decodes codebooks on CP
         let (_, _) = build_tiny_dflash_dir(dir)?
         let g = Gpu.open()?
         let m = Q4DFlashModel.open(g, dir.path())?
-        defer { Q4DFlashModel.close(move m) }
+        defer { m.close() }
         assert m.config.num_hidden_layers == 2u32
         assert m.config.hidden_size == 32u32
         assert m.config.mask_token_id == 63u32
@@ -142,7 +142,7 @@ test "q4 dflash: loads real Qwen4-35B-A3B-Dflash2 checkpoint excluding codebooks
         if !exists { return }
         let g = Gpu.open()?
         let m = Q4DFlashModel.open(g, dir)?
-        defer { Q4DFlashModel.close(move m) }
+        defer { m.close() }
         assert m.tensor_count == 81u32
         assert m.config.num_hidden_layers == 5u32
         assert m.config.block_size == 8u32

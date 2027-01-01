@@ -2506,6 +2506,8 @@ pub fn Q4Graph.mtp_cache_len(gr: Q4Graph) -> u32 {
     }
 }
 
+pub fn Q4Graph.is_mtp_ready(gr: Q4Graph) -> bool { gr.mtp_ready }
+
 /// Reads `(argmax[0..n], prob[0..n])` computed by `enc_head_n(..., with_prob = true)`.
 pub fn Q4Graph.read_argmax_prob(gr: Q4Graph, n: u32) -> (Vec<u32>, Vec<f32>) needs { GpuSys } fails { GpuError } {
     if n == 0u32 || n > 5u32 {
@@ -3025,48 +3027,147 @@ priv fn q4_prefix_matches_mixed(
     true
 }
 
-/// Starts a mixed prompt turn. Reuses the saved checkpoint only when ids, positions and image row keys match.
+/// Queues the pair (last hidden row, `inp[next_idx]`) using mixed image/text embeddings and flushes to `mtp_cache`.
+priv fn Q4Graph.mtp_catch_up_mixed(mut gr: Q4Graph, inp: Q4PromptInput, next_idx: u64) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if !gr.has_mtp || gr.pending_mtp_toks.is_empty() { return }
+    let m = gr.pending_mtp_toks.len()
+    let emb: Vec<f32> = []
+    if m > 1u64 {
+        let prev = gr.read_embed(gr.pending_mtp_toks[0..(m - 1u64)])?
+        for x in prev { emb.push(x) }
+    }
+    let nxt = gr.read_mixed_embed(inp, next_idx, next_idx + 1u64)?
+    for x in nxt { emb.push(x) }
+    gr.upload_f32_to(gr.mtp_tok_emb, 0, emb)?
+    let e = gr.g.begin()?
+    gr.enc_mtp_forward(e, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_in, 0), m.to_u32(), false, false)?
+    e.submit()?
+    let _ = e.wait()?
+    gr.pending_mtp_toks.clear()
+}
+
+/// Starts a mixed prompt turn. Continues from live state or saved checkpoint when ids, positions,
+/// image row keys, and MTP state match.
 pub fn Q4Graph.turn_begin_mixed(
     mut gr: Q4Graph, inp: Q4PromptInput,
 ) -> u64 needs { GpuSys, std.sys.Fs } fails { GpuError } {
     gr.check_mixed(inp)?
+    let live = gr.pos.to_u64()
+    if live > 0u64 && inp.ids.len() > live && gr.history_tokens.len() == live
+        && q4_prefix_matches_mixed(inp, live, gr.history_tokens.view_of(), gr.history_pos.view_of(), gr.history_row_key.view_of())
+        && gr.mtp_in_step()
+    {
+        gr.mtp_catch_up_mixed(inp, live)?
+        return live
+    }
     let held = gr.snap_len.to_u64()
-    if held > 0u64 && gr.can_rollback_to_checkpoint()
+    let mtp_ok = !gr.has_mtp || (!gr.snap_mtp_h.is_empty() && gr.mtp_cache_len().to_u64() + 1u64 >= held)
+    let whole = inp.ids.len() == held
+    if held > 0u64 && gr.can_rollback_to_checkpoint() && mtp_ok && (!whole || gr.snap_has_logits)
         && q4_prefix_matches_mixed(inp, held, gr.snap_tokens.view_of(), gr.snap_pos.view_of(), gr.snap_row_key.view_of())
     {
         gr.rollback_to_checkpoint()?
+        if gr.has_mtp {
+            gr.mtp_h_in.write(0, gr.snap_mtp_h)?
+            gr.pending_mtp_toks.push(gr.snap_argmax)
+            gr.mtp_ready = true
+            if !whole { gr.mtp_catch_up_mixed(inp, held)? }
+        }
         return held
     }
     gr.reset()?
     0u64
 }
 
-/// Reads the next chunk of a mixed prompt. MTP drafting is intentionally off for image prompts.
+/// Reads the next chunk of a mixed prompt and populates `mtp_cache` when `gr.has_mtp` is true.
 pub fn Q4Graph.turn_chunk_mixed(
     mut gr: Q4Graph, inp: Q4PromptInput, off: u64,
 ) -> (u64, Q4ChunkNs) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    gr.check_mixed(inp)?
     let total = inp.ids.len()
+    if off >= total || off != gr.pos.to_u64() {
+        fail GpuError { message: "q4_graph: mixed chunk at $off does not follow position ${gr.pos}" }
+    }
     let cs = gr.max_chunk.to_u64()
     let end = if off + cs < total { off + cs } else { total }
     let is_last = end == total
-    let (new_end, st) = gr.forward_mixed_chunk(inp, off, gr.max_chunk, is_last)?
-    (new_end, Q4ChunkNs { gpu: st.gpu_ns, embed: st.ssd_embed_ns, ple: st.ssd_ple_ns })
+    if !gr.has_mtp {
+        let (new_end, st) = gr.forward_mixed_chunk(inp, off, gr.max_chunk, is_last)?
+        return (new_end, Q4ChunkNs { gpu: st.gpu_ns, embed: st.ssd_embed_ns, ple: st.ssd_ple_ns })
+    }
+    let n = (end - off).to_u32()
+    if gr.pos.to_u64() + n.to_u64() > gr.ctx_len.to_u64() {
+        fail GpuError { message: "q4_graph: context limit reached (${gr.pos} + $n > ${gr.ctx_len})" }
+    }
+    let row_bytes = gr.config.hc_mult.to_u64() * gr.config.n_embd.to_u64() * 4u64
+    let gpu_ns: u64 = 0u64
+
+    let te0 = std.perf.now_ns()
+    let emb = gr.read_mixed_embed(inp, off, end)?
+    let te1 = std.perf.now_ns()
+    let ple_vals = gr.fetch_ple_single(inp.ids[off..end])?
+    let te2 = std.perf.now_ns()
+
+    gr.upload_mixed_pos(inp.pos[off..end], n)?
+    gr.upload_h_from_emb(emb, n)?
+    if gr.config.has_ple { gr.upload_ple(ple_vals)? }
+
+    let e = gr.g.begin()?
+    gr.enc_forward_keep_h(e, n, is_last)?
+    e.submit()?
+    let sp = e.wait()?
+    gpu_ns += sp.end_ns - sp.start_ns
+
+    if is_last {
+        gr.mtp_h_cur.copy_from(0, gr.h, (n - 1u32).to_u64() * row_bytes, row_bytes)?
+    }
+
+    // Feed MTP positions `off .. mtp_end`, paired with mixed embeddings `inp[off+1 .. mtp_end+1]`.
+    let mtp_end = if is_last { end - 1u64 } else { end }
+    let sub: u64 = 0u64
+    let mtp_n_total = mtp_end - off
+    while sub < mtp_n_total {
+        let m_u64 = if sub + gr.mtp_chunk.to_u64() < mtp_n_total { gr.mtp_chunk.to_u64() } else { mtp_n_total - sub }
+        let m = m_u64.to_u32()
+        let m_emb = gr.read_mixed_embed(inp, off + sub + 1u64, off + sub + 1u64 + m_u64)?
+        gr.upload_f32_to(gr.mtp_tok_emb, 0, m_emb)?
+        gr.mtp_h_in.copy_from(0, gr.h, sub * row_bytes, m_u64 * row_bytes)?
+        let em = gr.g.begin()?
+        gr.enc_mtp_forward(em, q4_at(gr.mtp_tok_emb, 0), q4_at(gr.mtp_h_in, 0), m, false, false)?
+        em.submit()?
+        let spm = em.wait()?
+        gpu_ns += spm.end_ns - spm.start_ns
+        sub += m_u64
+    }
+
+    gr.pos += n
+    gr.push_mixed_history(inp, off, end)?
+    if is_last { gr.next_pos = inp.cursor_after }
+    (end, Q4ChunkNs { gpu: gpu_ns, embed: te1 - te0, ple: te2 - te1 })
 }
 
-/// Ends a mixed prompt turn: reads the first token, saves a checkpoint and keeps MTP off.
+/// Ends a mixed prompt turn: queues the first answer token for MTP drafting and saves a checkpoint.
 pub fn Q4Graph.turn_done_mixed(
     mut gr: Q4Graph, ignore_eos: bool,
 ) -> u32 needs { GpuSys } fails { GpuError } {
     let am = gr.read_argmax()?
     let first = if ignore_eos && gr.eog.contains(am) { gr.best_non_eog_at(0u64)? } else { am }
-    gr.pending_mtp_toks.clear()
-    gr.mtp_ready = false
-    gr.snap_mtp_h.clear()
+    let last_h: Vec<u8> = []
+    if gr.has_mtp {
+        let row_bytes = gr.config.hc_mult.to_u64() * gr.config.n_embd.to_u64() * 4u64
+        gr.mtp_h_in.copy_from(0, gr.mtp_h_cur, 0, row_bytes)?
+        gr.pending_mtp_toks.clear()
+        gr.pending_mtp_toks.push(first)
+        gr.mtp_ready = true
+        last_h = Vec.filled(row_bytes, 0u8)
+        gr.mtp_h_cur.read(0, mut last_h)?
+    }
     gr.save_checkpoint(true, am)?
+    gr.snap_mtp_h = move last_h
     first
 }
 
-/// Convenience mixed prefill: resets, feeds all chunks and returns `(0, n, first_token)`.
+/// Plain (non-MTP) mixed prefill: resets, feeds all chunks and returns `(0, n, first_token)`.
 pub fn Q4Graph.prefill_mixed(
     mut gr: Q4Graph,
     inp: Q4PromptInput,
@@ -3091,7 +3192,10 @@ pub fn Q4Graph.prefill_mixed(
         ssd_ple_ns += st.ssd_ple_ns
         off = new_end
     }
-    let first = gr.turn_done_mixed(false)?
+    let am = gr.read_argmax()?
+    gr.pending_mtp_toks.clear()
+    gr.mtp_ready = false
+    gr.save_checkpoint(true, am)?
     let tot_ns = std.perf.now_ns() - t_start
     gr.last_stats = Q4StepStats {
         gpu_ns: gpu_ns,
@@ -3100,7 +3204,45 @@ pub fn Q4Graph.prefill_mixed(
         cpu_ns: if tot_ns > gpu_ns { tot_ns - gpu_ns } else { 0u64 },
         total_ns: tot_ns,
     }
-    (0u32, total.to_u32(), first)
+    (0u32, total.to_u32(), am)
+}
+
+/// Mixed prefill that also populates `gr.mtp_cache` so MTP speculative drafting runs on decoded text.
+pub fn Q4Graph.prefill_mixed_mtp(
+    mut gr: Q4Graph,
+    inp: Q4PromptInput,
+    ignore_eos: bool,
+) -> (u32, u32, u32) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if !gr.has_mtp {
+        let (r, c, am) = gr.prefill_mixed(inp, 0u32, true)?
+        let tok0 = if ignore_eos && gr.eog.contains(am) { gr.best_non_eog_at(0u64)? } else { am }
+        return (r, c, tok0)
+    }
+    gr.check_mixed(inp)?
+    gr.reset()?
+    let total = inp.ids.len()
+    let t_start = std.perf.now_ns()
+    let gpu_ns: u64 = 0u64
+    let ssd_emb_ns: u64 = 0u64
+    let ssd_ple_ns: u64 = 0u64
+    let off: u64 = 0u64
+    while off < total {
+        let (end, ns) = gr.turn_chunk_mixed(inp, off)?
+        gpu_ns += ns.gpu
+        ssd_emb_ns += ns.embed
+        ssd_ple_ns += ns.ple
+        off = end
+    }
+    let first_tok = gr.turn_done_mixed(ignore_eos)?
+    let tot_ns = std.perf.now_ns() - t_start
+    gr.last_stats = Q4StepStats {
+        gpu_ns: gpu_ns,
+        ssd_embed_ns: ssd_emb_ns,
+        ssd_ple_ns: ssd_ple_ns,
+        cpu_ns: if tot_ns > gpu_ns { tot_ns - gpu_ns } else { 0u64 },
+        total_ns: tot_ns,
+    }
+    (0u32, total.to_u32(), first_tok)
 }
 
 priv fn q4_prefix_matches(tokens: [u32], prefix: [u32]) -> bool {

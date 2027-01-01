@@ -315,7 +315,11 @@ pub fn q4_generate_vision(
     have_system: bool,
     ignore_eos: bool,
     json_out: bool,
+    draft_n: u32,
 ) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    if draft_n > Q4_MAX_DRAFT {
+        fail GpuError { message: "--draft must be between 0 and $Q4_MAX_DRAFT, got $draft_n" }
+    }
     let t_load0 = std.perf.now_ns()
     let g = Gpu.open()?
     let vm = Q4VisionModel.open(g, mmproj_path)?
@@ -372,9 +376,17 @@ pub fn q4_generate_vision(
             let sampling = !sp.is_plain_greedy()
             let sampler = Sampler.new(sp)
             if sampling { for t in prompt_in.ids { sampler.accept(t) } }
+            let eff_draft = if sampling || !gr.has_mtp { 0u32 } else { draft_n }
 
             let t_pre0 = std.perf.now_ns()
-            let (_ru, _comp, first_am) = gr.prefill_mixed(prompt_in, 0u32, true)?
+            let first_am: u32 = 0u32
+            if eff_draft > 0u32 {
+                let (_ru, _comp, ft) = gr.prefill_mixed_mtp(prompt_in, ignore_eos)?
+                first_am = ft
+            } else {
+                let (_ru, _comp, ft) = gr.prefill_mixed(prompt_in, 0u32, true)?
+                first_am = ft
+            }
             let t_pre1 = std.perf.now_ns()
 
             let generated: Vec<u32> = []
@@ -382,6 +394,7 @@ pub fn q4_generate_vision(
             let hit_ctx = false
             let t_dec0 = std.perf.now_ns()
             let steps: u64 = 0
+            let ctrl = Q4DraftCtrl.new(eff_draft)
             let next_tok: u32 = 0
             if max_n > 0 {
                 if sampling {
@@ -389,38 +402,71 @@ pub fn q4_generate_vision(
                     if ignore_eos { ban(mut row, tok.eog)? }
                     next_tok = sampler.sample(mut row)?
                     sampler.accept(next_tok)
-                } else if ignore_eos && tok.is_eog(first_am) {
+                } else if eff_draft == 0u32 && ignore_eos && tok.is_eog(first_am) {
                     next_tok = gr.best_non_eog_at(0u64)?
                 } else {
                     next_tok = first_am
                 }
             }
             let s: u32 = 0
-            while s < max_n {
-                if !ignore_eos && tok.is_eog(next_tok) { break }
-                generated.push(next_tok)
-                if !json_out { q4_out(dec.push(tok.token_bytes(next_tok)))? }
-                s += 1
-                if s >= max_n { break }
-                if gr.pos >= gr.ctx_len {
-                    hit_ctx = true
-                    break
+            if eff_draft > 0u32 {
+                if s < max_n && (ignore_eos || !tok.is_eog(next_tok)) {
+                    generated.push(next_tok)
+                    if !json_out { q4_out(dec.push(tok.token_bytes(next_tok)))? }
+                    s += 1
+                    while s < max_n {
+                        if gr.pos >= gr.ctx_len {
+                            hit_ctx = true
+                            break
+                        }
+                        let rem = max_n - s
+                        let (emitted, hit_eos) = ctrl.step_round(mut gr, next_tok, rem, ignore_eos)?
+                        let stopped = false
+                        for t in emitted {
+                            steps += 1
+                            if !ignore_eos && tok.is_eog(t) {
+                                stopped = true
+                                break
+                            }
+                            generated.push(t)
+                            if !json_out { q4_out(dec.push(tok.token_bytes(t)))? }
+                            s += 1
+                            if s >= max_n {
+                                stopped = true
+                                break
+                            }
+                        }
+                        if stopped || hit_eos { break }
+                        next_tok = emitted[emitted.len() - 1u64]
+                    }
                 }
-                if sampling {
-                    let _ = gr.step(next_tok)?
-                    let row = gr.logits_row()?
-                    if ignore_eos { ban(mut row, tok.eog)? }
-                    next_tok = sampler.sample(mut row)?
-                    sampler.accept(next_tok)
-                } else {
-                    next_tok = gr.step_ex(next_tok, ignore_eos)?
+            } else {
+                while s < max_n {
+                    if !ignore_eos && tok.is_eog(next_tok) { break }
+                    generated.push(next_tok)
+                    if !json_out { q4_out(dec.push(tok.token_bytes(next_tok)))? }
+                    s += 1
+                    if s >= max_n { break }
+                    if gr.pos >= gr.ctx_len {
+                        hit_ctx = true
+                        break
+                    }
+                    if sampling {
+                        let _ = gr.step(next_tok)?
+                        let row = gr.logits_row()?
+                        if ignore_eos { ban(mut row, tok.eog)? }
+                        next_tok = sampler.sample(mut row)?
+                        sampler.accept(next_tok)
+                    } else {
+                        next_tok = gr.step_ex(next_tok, ignore_eos)?
+                    }
+                    steps += 1
                 }
-                steps += 1
             }
             let t_dec1 = std.perf.now_ns()
 
             if json_out {
-                q4_out("{\"prompt_ids\": ${q4_json_ids(prompt_in.ids)}, \"tokens\": ${q4_json_ids(generated)}, \"prefill_ms\": ${q4_ms(t_pre1 - t_pre0)}, \"decode_ms\": ${q4_ms(t_dec1 - t_dec0)}}\n")?
+                q4_out("{\"prompt_ids\": ${q4_json_ids(prompt_in.ids)}, \"tokens\": ${q4_json_ids(generated)}, \"prefill_ms\": ${q4_ms(t_pre1 - t_pre0)}, \"decode_ms\": ${q4_ms(t_dec1 - t_dec0)}, \"guesses_made\": ${ctrl.stats.guesses_made}, \"guesses_accepted\": ${ctrl.stats.guesses_accepted}}\n")?
             } else {
                 q4_out("${dec.finish()}\n")?
             }
@@ -429,7 +475,13 @@ pub fn q4_generate_vision(
             let pre_ns = t_pre1 - t_pre0
             let dec_ns = t_dec1 - t_dec0
             let gpu_alloc = g.info(2)
-            std.sys.Stdio.eprintln("load ${q4_ms(load_ns)} ms | prompt ${prompt_in.ids.len()} tok (${q4_per_sec(prompt_in.ids.len(), pre_ns)} tok/s) | answer ${generated.len()} tok (${q4_per_sec(steps, dec_ns)} tok/s) | vision (${img_grids.len()} img) | draft off | gpu ${q4_mb(w_bytes)} MiB weights + ${q4_mb(gr.mem.total_bytes)} MiB state (${q4_mb(gpu_alloc)} MiB live)")
+            let draft_info = if eff_draft > 0u32 {
+                let pct = if ctrl.stats.guesses_made > 0u64 { (ctrl.stats.guesses_accepted * 100u64) / ctrl.stats.guesses_made } else { 0u64 }
+                " | draft $eff_draft: ${ctrl.stats.guesses_accepted}/${ctrl.stats.guesses_made} accepted ($pct%)"
+            } else {
+                " | draft off"
+            }
+            std.sys.Stdio.eprintln("load ${q4_ms(load_ns)} ms | prompt ${prompt_in.ids.len()} tok (${q4_per_sec(prompt_in.ids.len(), pre_ns)} tok/s) | answer ${generated.len()} tok (${q4_per_sec(steps, dec_ns)} tok/s) | vision (${img_grids.len()} img)$draft_info | gpu ${q4_mb(w_bytes)} MiB weights + ${q4_mb(gr.mem.total_bytes)} MiB state (${q4_mb(gpu_alloc)} MiB live)")
         }
         gr.release()
         run_res?
@@ -541,7 +593,7 @@ pub fn q4_run_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.ta
     }
     let text = if have_prompt { prompt } else { q4_read_text(file)? }
     if !images.is_empty() {
-        q4_generate_vision(model, mmproj, images.view_of(), text, n, ctx, sp, effort, system, have_system, ignore_eos, false)?
+        q4_generate_vision(model, mmproj, images.view_of(), text, n, ctx, sp, effort, system, have_system, ignore_eos, false, draft_n)?
     } else {
         q4_generate_core(model, text, n, ctx, sp, raw_mode, effort, system, have_system, ignore_eos, false, draft_n)?
     }

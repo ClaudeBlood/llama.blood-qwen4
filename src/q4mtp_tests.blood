@@ -958,3 +958,61 @@ test "q4 mtp: adaptive controller 128-token parity and CLI --draft flags" {
         assert !sp_temp.is_plain_greedy()
     }
 }
+
+test "q4 mtp: mixed image prompt MTP drafting matches plain greedy and reuses checkpoint" {
+    provide { GpuSys, std.sys.Host } {
+        let (p1, p2, _) = build_tiny_q4_mtp_model()
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-mtp-mixed")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = dir.join("tiny-00001-of-00002.gguf")?
+        let f2 = dir.join("tiny-00002-of-00002.gguf")?
+        std.sys.Fs.write_atomic(f1, p1)?
+        std.sys.Fs.write_atomic(f2, p2)?
+        let g = Gpu.open()?
+        let m = Q4Model.open(g, f1)?
+        defer { m.release() }
+        let gr = Q4Graph.open(g, m, 64u32)?
+        defer { gr.release() }
+        assert gr.has_mtp
+
+        let dim = m.config.n_embd
+        // 2x2 image slot (4 pads) surrounded by text tokens.
+        let ids: Vec<u32> = [3u32, 11, 9, 9, 9, 9, 5, 19, 7, 2]
+        let slots: Vec<Q4ImageSlot> = [Q4ImageSlot {
+            tok_start: 2u64, n_tokens: 4u32, nx: 2u32, ny: 2u32, digest: [9u8; 32],
+        }]
+        let emb_data = Vec.filled(4u64 * dim.to_u64(), 0.2f32)
+        let embs: Vec<Q4ImageEmbs> = [Q4ImageEmbs { n_tokens: 4u32, dim: dim, data: emb_data }]
+        let inp = q4_prompt_build(Q4PromptPlan { ids: ids, slots: slots }, embs.view_of(), dim, 0u32)?
+
+        // 1. Plain (non-MTP) baseline: 12 greedy tokens.
+        let (_, _, f0) = gr.prefill_mixed(inp, 0u32, true)?
+        let plain: Vec<u32> = [f0]
+        let cur = f0
+        for _ in 0u32..11u32 {
+            cur = gr.step_ex(cur, true)?
+            plain.push(cur)
+        }
+
+        // 2. MTP-enabled mixed prefill + adaptive drafting: must match plain 100%.
+        let (_, _, m0) = gr.prefill_mixed_mtp(inp, true)?
+        assert m0 == f0 && gr.mtp_ready
+        let ctrl = Q4DraftCtrl.new(4u32)
+        let spec: Vec<u32> = [m0]
+        let next_tok = m0
+        while spec.len() < plain.len() {
+            let rem = (plain.len() - spec.len()).to_u32()
+            let (emitted, _) = ctrl.step_round(mut gr, next_tok, rem, true)?
+            for t in emitted {
+                spec.push(t)
+                if spec.len() >= plain.len() { break }
+            }
+            next_tok = spec[spec.len() - 1u64]
+        }
+        assert spec == plain
+
+        // 3. Checkpoint reuse on the same mixed prompt restores `mtp_ready` and matches `f0`.
+        assert gr.turn_begin_mixed(inp)? == inp.ids.len()
+        assert gr.turn_first() == f0 && gr.mtp_ready
+    }
+}

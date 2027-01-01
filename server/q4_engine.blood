@@ -284,7 +284,7 @@ priv fn Q4Backend.step_reply(mut q: Q4Backend, mut g: Gen, tok: bcpp.Tokenizer) 
         let _ = q.gr.step(q.last)?
         let row = q.gr.logits_row()?
         made.push(draw(mut g, mut row)?)
-    } else if g.mixed is .Some(_) {
+    } else if !q.gr.is_mtp_ready() {
         made.push(q.gr.step_ex(q.last, false)?)
     } else {
         let left = std.num.min(g.limit.to_u64() - g.reply.made, 1_000_000u64).to_u32()

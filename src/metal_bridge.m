@@ -32,6 +32,8 @@ static const char bc_msl[] = {
     ,
 #embed "kernels/q4_mtp.metal"
     ,
+#embed "kernels/q4_vision.metal"
+    ,
 #embed "kernels/ink_quants.metal"
     ,
 #embed "kernels/ink_mixer.metal"

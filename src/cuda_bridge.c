@@ -681,3 +681,13 @@ void bc_release(uint64_t h) {
     }
     free(p);
 }
+
+int32_t bc_image_probe(const uint8_t *data, size_t len, uint32_t *out_w, uint32_t *out_h) {
+    (void)data; (void)len; (void)out_w; (void)out_h;
+    return bc_fail("image decoding is only supported on macOS");
+}
+
+int32_t bc_image_decode_rgb(const uint8_t *data, size_t len, uint8_t *out_rgb, size_t out_cap, uint32_t *out_w, uint32_t *out_h) {
+    (void)data; (void)len; (void)out_rgb; (void)out_cap; (void)out_w; (void)out_h;
+    return bc_fail("image decoding is only supported on macOS");
+}

@@ -10,6 +10,25 @@ pub const Q4_PREFILL_CHUNK: u32 = 512u32
 pub const Q4_DEFAULT_CTX: u32 = 8192u32
 pub const Q4_MAX_CTX: u32 = 32768u32
 
+/// Maximum tokens per speculative verify batch (MTP uses up to 5; DFlash2 uses 8).
+pub const Q4_MAX_VERIFY: u64 = 8u64
+pub const Q4_MAX_VERIFY_U32: u32 = 8u32
+
+/// Layout inside `Q4Graph.argmax_buf` (8192 bytes):
+/// - `[0..32)`: `out_id[0..8]` (u32)
+/// - `[32..64)`: `out_prob[0..8]` (f32)
+/// - `[64..2112)`: `part_val[8 * 64]` (f32)
+/// - `[2112..4160)`: `part_idx[8 * 64]` (u32)
+/// - `[4160..6208)`: `part_sum[8 * 64]` (f32)
+/// - `[6208..6272)`: `Q4MtpChainState` (64 B)
+/// - `[8180..8192)`: `[mapped_rows, magic, flags]` (12 B)
+priv const Q4_AM_PART_VAL: u64 = 64u64
+priv const Q4_AM_PART_ID: u64 = 2112u64
+priv const Q4_AM_PART_SUM: u64 = 4160u64
+priv const Q4_AM_CHAIN: u64 = 6208u64
+priv const Q4_AM_META: u64 = 8180u64
+priv const Q4_AM_BYTES: u64 = 8192u64
+
 /// Timing breakdown from one forward step or chunk.
 @derive(Copy)
 pub struct Q4StepStats {
@@ -195,6 +214,11 @@ pub struct Q4Graph {
     priv mtp_h_cur: Buf
     priv pending_mtp_toks: Vec<u32>
     priv mtp_ready: bool
+    /// Optional DFlash2 auxiliary hidden-state tap capture (`target_layer_id + 1` -> `gr.mixed`).
+    priv dflash_aux_pipe: Pipe
+    priv dflash_capture_layers: Vec<u32>
+    priv dflash_aux_buf: Option<Buf>
+    priv dflash_aux_cap_rows: u32
     /// Reused host staging buffer for uploads/downloads.
     priv host_io: Vec<u8>
     /// Reused 1 MiB zero buffer for fast state resets.
@@ -629,6 +653,7 @@ pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys,
     let argmax_prob_final_pipe = g.pipeline("q4_argmax_prob_final", empty_c)?
     let mtp_prep_pipe = g.pipeline("q4_mtp_prep", empty_c)?
     let copy_f32_pipe = g.pipeline("q4_copy_f32", empty_c)?
+    let dflash_aux_pipe = g.pipeline("q4df_gather_aux_slot", empty_c)?
     let gdn_prep_io_pipe = g.pipeline("q4_gdn_prep_io", empty_c)?
     let gdn_recur_io_pipe = g.pipeline("q4_gdn_recur_io", empty_c)?
     let ple_conv_add_io_pipe = g.pipeline("q4_ple_conv_add_io", empty_c)?
@@ -685,9 +710,9 @@ pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys,
     let draft_gdn_conv = g.buffer(gdn_conv_bytes)?
     let draft_gdn_ssm = g.buffer(gdn_ssm_bytes)?
     let draft_ple_conv = g.buffer(ple_conv_bytes)?
-    let draft_gdn_qkv_bytes = if n_gdn > 0 { n_gdn.to_u64() * 5u64 * conv_dim_u64 * 4u64 } else { 64u64 }
-    let draft_gdn_ba_bytes = if n_gdn > 0 { n_gdn.to_u64() * 5u64 * 2u64 * c.ssm_dt_rank.to_u64() * 4u64 } else { 64u64 }
-    let draft_ple_ng_bytes = if c.has_ple { 5u64 * hc_dim * 4u64 } else { 64u64 }
+    let draft_gdn_qkv_bytes = if n_gdn > 0 { n_gdn.to_u64() * Q4_MAX_VERIFY * conv_dim_u64 * 4u64 } else { 64u64 }
+    let draft_gdn_ba_bytes = if n_gdn > 0 { n_gdn.to_u64() * Q4_MAX_VERIFY * 2u64 * c.ssm_dt_rank.to_u64() * 4u64 } else { 64u64 }
+    let draft_ple_ng_bytes = if c.has_ple { Q4_MAX_VERIFY * hc_dim * 4u64 } else { 64u64 }
     let draft_gdn_qkv = g.buffer(draft_gdn_qkv_bytes)?
     let draft_gdn_ba = g.buffer(draft_gdn_ba_bytes)?
     let draft_ple_ng = g.buffer(draft_ple_ng_bytes)?
@@ -695,7 +720,7 @@ pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys,
     let snap_gdn_ssm = g.buffer(gdn_ssm_bytes)?
     let snap_ple_conv = g.buffer(ple_conv_bytes)?
     let logits_row_bytes = c.n_vocab.to_u64() * 4u64
-    let logits_bytes = 5u64 * logits_row_bytes
+    let logits_bytes = Q4_MAX_VERIFY * logits_row_bytes
     let snap_logits = g.buffer(logits_row_bytes)?
 
     let attn_caches: Vec<Q4AttnCache> = Vec.with_capacity<Q4AttnCache>(n_attn.to_u64())
@@ -741,7 +766,7 @@ pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys,
     let mix_c_bytes = mc * mix_c_dim * 4u64
     let ba_bytes = q4_max_u64(64u64, mc * 2u64 * c.ssm_dt_rank.to_u64() * 4u64)
     let ple_emb_bytes = if c.has_ple { mc * e * 4u64 } else { 64u64 }
-    let argmax_bytes = 4096u64
+    let argmax_bytes = Q4_AM_BYTES
     let fwd_pos_bytes = mc * 16u64
     let fwd_pool_bytes = (mc / 4u64 + 2u64) * 16u64
 
@@ -1007,6 +1032,10 @@ pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys,
         mtp_h_cur: mtp_h_cur,
         pending_mtp_toks: [],
         mtp_ready: false,
+        dflash_aux_pipe: dflash_aux_pipe,
+        dflash_capture_layers: [],
+        dflash_aux_buf: .None,
+        dflash_aux_cap_rows: 0u32,
         host_io: [],
         zeros: zeros,
         eog: [c.eos],
@@ -1061,6 +1090,77 @@ pub fn Q4Graph.release(mut gr: Q4Graph) needs { GpuSys } {
     gr.mtp_eh_in.release()
     gr.mtp_h_in.release()
     gr.mtp_h_cur.release()
+    if gr.dflash_aux_buf is .Some(db) {
+        db.release()
+        gr.dflash_aux_buf = .None
+    }
+}
+
+/// Enables DFlash2 auxiliary hidden-state capture for `target_layer_ids` (e.g. `[19, 23, 27, 31, 35]`).
+/// Follows SGLang's `Qwen4ExpModel.set_dflash_layers_to_capture`: captures the single-stream
+/// `attn_hyper_connection.mix` output (`gr.mixed`) at trunk layer `id + 1`.
+pub fn Q4Graph.enable_dflash_aux(mut gr: Q4Graph, target_layer_ids: [u32]) needs { GpuSys } fails { GpuError } {
+    if target_layer_ids.is_empty() {
+        fail GpuError { message: "q4_graph: enable_dflash_aux requires at least 1 target layer id" }
+    }
+    let nl = gr.weights.layers.len()
+    let caps: Vec<u32> = Vec.with_capacity<u32>(target_layer_ids.len())
+    for tid in target_layer_ids {
+        let cap_li = tid + 1u32
+        if cap_li.to_u64() >= nl {
+            fail GpuError { message: "q4_graph: dflash target_layer_id $tid (+1=$cap_li) out of range ($nl)" }
+        }
+        caps.push(cap_li)
+    }
+    if gr.dflash_aux_buf is .Some(old) {
+        old.release()
+        gr.dflash_aux_buf = .None
+    }
+    let bytes = gr.max_chunk.to_u64() * target_layer_ids.len() * gr.config.n_embd.to_u64() * 4u64
+    let buf = gr.g.buffer(bytes)?
+    gr.dflash_capture_layers = move caps
+    gr.dflash_aux_buf = .Some(buf)
+    gr.dflash_aux_cap_rows = gr.max_chunk
+}
+
+/// Returns the DFlash2 auxiliary hidden-state buffer `[rows, n_taps * n_embd]` (`f32`).
+pub fn Q4Graph.dflash_aux_buf_ref(gr: Q4Graph) -> Buf fails { GpuError } {
+    match gr.dflash_aux_buf {
+        .Some(b) => b
+        .None => fail GpuError { message: "q4_graph: dflash aux capture is not enabled" }
+    }
+}
+
+/// Encodes `q4df_gather_aux_slot` when trunk layer `li` is in `gr.dflash_capture_layers`.
+priv fn Q4Graph.enc_capture_dflash_aux(gr: Q4Graph, e: Enc, li: u64, n: u32) needs { GpuSys } fails { GpuError } {
+    let .Some(buf) = gr.dflash_aux_buf else { return }
+    let n_taps = gr.dflash_capture_layers.len().to_u32()
+    if n_taps == 0u32 || n == 0u32 { return }
+    let li_u32 = li.to_u32()
+    let ne4 = gr.config.n_embd / 4u32
+    for slot in 0u64..gr.dflash_capture_layers.len() {
+        if gr.dflash_capture_layers[slot] == li_u32 {
+            e.pipe(gr.dflash_aux_pipe)?
+            e.buf(0, gr.mixed, 0)?
+            e.buf(1, buf, 0)?
+            e.params(2, [n, ne4, n_taps, slot.to_u32()])?
+            e.dispatch([(ne4 + 63u32) / 64u32, n, 1u32], [64u32, 1u32, 1u32])?
+        }
+    }
+}
+
+/// Projects `n` hidden rows (`1..=Q4_MAX_VERIFY`) through the target `output.weight` into `gr.logits[0..n]`.
+pub fn Q4Graph.project_lm_head(gr: Q4Graph, e: Enc, hidden: At, n: u32) -> At needs { GpuSys } fails { GpuError } {
+    if n == 0u32 || n > Q4_MAX_VERIFY_U32 {
+        fail GpuError { message: "q4_graph: project_lm_head n=$n out of range 1..$Q4_MAX_VERIFY_U32" }
+    }
+    gr.mat(e, gr.weights.output, hidden, q4_at(gr.logits, 0), n)?
+    q4_at(gr.logits, 0)
+}
+
+/// Reads target token embeddings `[tokens.len(), n_embd]` (`f32`) via CPU `pread`.
+pub fn Q4Graph.read_token_embeds(gr: Q4Graph, tokens: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+    gr.read_embed(tokens)?
 }
 
 pub fn Q4Graph.set_eog(mut gr: Q4Graph, ids: [u32]) fails { GpuError } {
@@ -2089,30 +2189,30 @@ priv fn Q4Graph.enc_head_n(
     if !with_prob && n == 1u32 {
         e.pipe(gr.argmax_part_pipe)?
         e.buf(0, gr.logits, 0)?
-        e.buf(1, gr.argmax_buf, 64u64)?
-        e.buf(2, gr.argmax_buf, 1344u64)?
+        e.buf(1, gr.argmax_buf, Q4_AM_PART_VAL)?
+        e.buf(2, gr.argmax_buf, Q4_AM_PART_ID)?
         e.params(3, [c.n_vocab, n_parts])?
         e.dispatch([n_parts, 1u32, 1u32], [256u32, 1u32, 1u32])?
         e.barrier()?
         e.pipe(gr.argmax_final_pipe)?
-        e.buf(0, gr.argmax_buf, 64u64)?
-        e.buf(1, gr.argmax_buf, 1344u64)?
+        e.buf(0, gr.argmax_buf, Q4_AM_PART_VAL)?
+        e.buf(1, gr.argmax_buf, Q4_AM_PART_ID)?
         e.buf(2, gr.argmax_buf, 0u64)?
         e.params(3, [c.n_vocab, n_parts])?
         e.dispatch([1u32, 1u32, 1u32], [64u32, 1u32, 1u32])?
     } else {
         e.pipe(gr.argmax_prob_part_pipe)?
         e.buf(0, gr.logits, 0)?
-        e.buf(1, gr.argmax_buf, 64u64)?
-        e.buf(2, gr.argmax_buf, 1344u64)?
-        e.buf(3, gr.argmax_buf, 2624u64)?
+        e.buf(1, gr.argmax_buf, Q4_AM_PART_VAL)?
+        e.buf(2, gr.argmax_buf, Q4_AM_PART_ID)?
+        e.buf(3, gr.argmax_buf, Q4_AM_PART_SUM)?
         e.params(4, [c.n_vocab, n_parts, n])?
         e.dispatch([n_parts, n, 1u32], [256u32, 1u32, 1u32])?
         e.barrier()?
         e.pipe(gr.argmax_prob_final_pipe)?
-        e.buf(0, gr.argmax_buf, 64u64)?
-        e.buf(1, gr.argmax_buf, 1344u64)?
-        e.buf(2, gr.argmax_buf, 2624u64)?
+        e.buf(0, gr.argmax_buf, Q4_AM_PART_VAL)?
+        e.buf(1, gr.argmax_buf, Q4_AM_PART_ID)?
+        e.buf(2, gr.argmax_buf, Q4_AM_PART_SUM)?
         e.buf(3, gr.argmax_buf, 0u64)?
         e.buf(4, gr.argmax_buf, 32u64)?
         e.params(5, [c.n_vocab, n_parts, n])?
@@ -2157,11 +2257,11 @@ priv const Q4_MTP_EMB_MAP_ROWS: u32 = 151_680u32
 
 /// Lazily initializes GPU `token_embd` prefix mmap (demand-paged, NOT added to residency set) and
 /// the fast low-register `q4_mtp_output_q4_K` pipeline once per `Q4Graph`.
-/// Stores `[mapped_rows, magic, flags]` in unused `gr.argmax_buf[4084..4096)`.
+/// Stores `[mapped_rows, magic, flags]` in unused `gr.argmax_buf[Q4_AM_META..Q4_AM_BYTES)`.
 /// Returns `(has_gpu_emb, has_fast_output, mapped_rows)`.
 priv fn Q4Graph.ensure_mtp_chain_ready(mut gr: Q4Graph) -> (bool, bool, u32) needs { GpuSys } fails { GpuError } {
     let hdr: [u8; 12] = [0u8; 12]
-    gr.argmax_buf.read(4084u64, mut hdr)?
+    gr.argmax_buf.read(Q4_AM_META, mut hdr)?
     let magic = std.bytes.load_u32_le(hdr, 4u64)
     if magic == 0x5134_4348u32 {
         let mapped_rows = std.bytes.load_u32_le(hdr, 0u64)
@@ -2220,14 +2320,14 @@ priv fn Q4Graph.ensure_mtp_chain_ready(mut gr: Q4Graph) -> (bool, bool, u32) nee
     out.push_u32_le(mapped_rows)
     out.push_u32_le(0x5134_4348u32)
     out.push_u32_le(flags)
-    gr.argmax_buf.write(4084u64, out)?
+    gr.argmax_buf.write(Q4_AM_META, out)?
     (has_gpu_emb, has_fast_out, mapped_rows)
 }
 
 /// Encodes one chained MTP step into `e` using GPU `token_embd` lookup (when `use_gpu_emb`) or
 /// pre-uploaded raw f32 embeddings (when `!use_gpu_emb`), optional early-out (`check_stop`) when the
 /// prior GPU step already triggered stop, concurrent `h_cur -> gr.mtp_h_cur` copy (zero barrier),
-/// fast `q4_mtp_output_q4_K` (when `output.weight` is Q4_K), and GPU chain-state update in `gr.argmax_buf + 3904`.
+/// fast `q4_mtp_output_q4_K` (when `output.weight` is Q4_K), and GPU chain-state update in `gr.argmax_buf + Q4_AM_CHAIN`.
 priv fn Q4Graph.enc_mtp_step_chained(
     mut gr: Q4Graph,
     e: Enc,
@@ -2273,7 +2373,7 @@ priv fn Q4Graph.enc_mtp_step_chained(
     e.buf(3, hnorm_at.buf, hnorm_at.off)?
     e.buf(4, gr.mtp_eh_in, 0)?
     e.buf(5, emb_at.buf, emb_at.off)?
-    e.buf(6, gr.argmax_buf, 3904u64)?
+    e.buf(6, gr.argmax_buf, Q4_AM_CHAIN)?
     e.params(7, q4_mtp_prep_params(n, ne, hc, eps.to_bits(), prep_mode, te.ggml_type, te.row_bytes, mapped_rows, chk, empty_eog))?
     e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
     e.barrier()?
@@ -2318,7 +2418,7 @@ priv fn Q4Graph.enc_mtp_step_chained(
     e.buf(3, h_cur.buf, h_cur.off)?
     e.buf(4, gr.mtp_h_cur, 0)?
     e.buf(5, h_cur.buf, h_cur.off)?
-    e.buf(6, gr.argmax_buf, 3904u64)?
+    e.buf(6, gr.argmax_buf, Q4_AM_CHAIN)?
     e.params(7, q4_mtp_prep_params(n_f4, 0u32, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32, chk, empty_eog))?
     e.dispatch([(n_f4 + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
 
@@ -2367,7 +2467,7 @@ priv fn Q4Graph.enc_mtp_step_chained(
         e.buf(0, w_out, ow.off)?
         e.buf(1, gr.mixed, 0)?
         e.buf(2, gr.logits, logits_off)?
-        e.buf(3, gr.argmax_buf, 3904u64)?
+        e.buf(3, gr.argmax_buf, Q4_AM_CHAIN)?
         e.params(4, [ow.n_in, ow.n_out, ow.row_bytes, chk])?
         e.dispatch([(ow.n_out + 7u32) / 8u32, 1u32, 1u32], [128u32, 1u32, 1u32])?
     } else {
@@ -2376,9 +2476,9 @@ priv fn Q4Graph.enc_mtp_step_chained(
     e.barrier()?
     e.pipe(gr.argmax_prob_part_pipe)?
     e.buf(0, gr.logits, logits_off)?
-    e.buf(1, gr.argmax_buf, 64u64)?
-    e.buf(2, gr.argmax_buf, 1344u64)?
-    e.buf(3, gr.argmax_buf, 2624u64)?
+    e.buf(1, gr.argmax_buf, Q4_AM_PART_VAL)?
+    e.buf(2, gr.argmax_buf, Q4_AM_PART_ID)?
+    e.buf(3, gr.argmax_buf, Q4_AM_PART_SUM)?
     e.params(4, [c.n_vocab, n_parts, 1u32])?
     e.dispatch([n_parts, 1u32, 1u32], [256u32, 1u32, 1u32])?
     e.barrier()?
@@ -2387,13 +2487,13 @@ priv fn Q4Graph.enc_mtp_step_chained(
     let n_eog = if gr.eog.len() < 8u64 { gr.eog.len().to_u32() } else { 8u32 }
     let ign = if ignore_eos { 1u32 } else { 0u32 }
     e.pipe(gr.mtp_prep_pipe)?
-    e.buf(0, gr.argmax_buf, 64u64)?
-    e.buf(1, gr.argmax_buf, 1344u64)?
-    e.buf(2, gr.argmax_buf, 2624u64)?
+    e.buf(0, gr.argmax_buf, Q4_AM_PART_VAL)?
+    e.buf(1, gr.argmax_buf, Q4_AM_PART_ID)?
+    e.buf(2, gr.argmax_buf, Q4_AM_PART_SUM)?
     e.buf(3, gr.argmax_buf, 0u64)?
     e.buf(4, gr.argmax_buf, 32u64)?
     e.buf(5, gr.argmax_buf, 0u64)?
-    e.buf(6, gr.argmax_buf, 3904u64)?
+    e.buf(6, gr.argmax_buf, Q4_AM_CHAIN)?
     e.params(7, q4_mtp_prep_params(n_parts, step, ign, keep_thresh.to_bits(), 3u32, n_eog, cont_thresh.to_bits(), mapped_rows, chk, gr.eog))?
     e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
 }
@@ -2441,7 +2541,7 @@ priv fn Q4Graph.enc_mtp_forward(
     e.buf(3, hnorm_at.buf, hnorm_at.off)?
     e.buf(4, gr.mtp_eh_in, 0)?
     e.buf(5, emb_bind.buf, emb_bind.off)?
-    e.buf(6, gr.argmax_buf, 3904u64)?
+    e.buf(6, gr.argmax_buf, Q4_AM_CHAIN)?
     e.params(7, q4_mtp_prep_params(n, ne, hc, eps.to_bits(), 0u32, 0u32, 0u32, c.n_vocab, 0u32, empty_eog))?
     e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
     e.barrier()?
@@ -2489,7 +2589,7 @@ priv fn Q4Graph.enc_mtp_forward(
         e.buf(3, h_cur.buf, h_cur.off)?
         e.buf(4, gr.mtp_h_cur, 0)?
         e.buf(5, h_cur.buf, h_cur.off)?
-        e.buf(6, gr.argmax_buf, 3904u64)?
+        e.buf(6, gr.argmax_buf, Q4_AM_CHAIN)?
         e.params(7, q4_mtp_prep_params(n_f4, 0u32, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32, 0u32, empty_eog))?
         e.dispatch([(n_f4 + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
     }
@@ -2510,8 +2610,8 @@ pub fn Q4Graph.is_mtp_ready(gr: Q4Graph) -> bool { gr.mtp_ready }
 
 /// Reads `(argmax[0..n], prob[0..n])` computed by `enc_head_n(..., with_prob = true)`.
 pub fn Q4Graph.read_argmax_prob(gr: Q4Graph, n: u32) -> (Vec<u32>, Vec<f32>) needs { GpuSys } fails { GpuError } {
-    if n == 0u32 || n > 5u32 {
-        fail GpuError { message: "q4_graph: read_argmax_prob n=$n out of range 1..5" }
+    if n == 0u32 || n > Q4_MAX_VERIFY_U32 {
+        fail GpuError { message: "q4_graph: read_argmax_prob n=$n out of range 1..$Q4_MAX_VERIFY_U32" }
     }
     let raw: [u8; 64] = [0u8; 64]
     gr.argmax_buf.read(0, mut raw)?
@@ -2597,6 +2697,7 @@ priv fn Q4Graph.enc_forward_range(mut gr: Q4Graph, e: Enc, n: u32, from: u64, to
 
         // Token-mixer HC pre-mix.
         gr.enc_hc_pre(e, ly.hc_attn_down_inject, ly.hc_attn_down, ly.hc_attn_inject, ly.hc_attn_up, n)?
+        gr.enc_capture_dflash_aux(e, li, n)?
 
         // Token mixer (GDN or QSA) -> writes to `gr.mix_c` and updates recurrent/KV state for all `n` rows.
         if ly.is_recurrent {
@@ -2959,6 +3060,57 @@ priv fn Q4Graph.read_mixed_embed(
         }
     }
     out
+}
+
+/// Runs one chunk of a text prompt (used by DFlash2 prefill to feed `gr.dflash_aux_buf` per chunk).
+/// `off` must equal `gr.pos`.
+pub fn Q4Graph.forward_text_chunk(
+    mut gr: Q4Graph,
+    tokens: [u32],
+    off: u64,
+    chunk_size: u32,
+    need_logits: bool,
+) -> (u64, Q4StepStats) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let total = tokens.len()
+    if off >= total || off != gr.pos.to_u64() {
+        fail GpuError { message: "q4_graph: text chunk at $off does not follow position ${gr.pos}" }
+    }
+    let cs = if chunk_size == 0u32 || chunk_size > gr.max_chunk { gr.max_chunk } else { chunk_size }
+    let end = if off + cs.to_u64() < total { off + cs.to_u64() } else { total }
+    let n = (end - off).to_u32()
+    gr.check_tokens(tokens[off..end])?
+
+    let t_start = std.perf.now_ns()
+    let te0 = std.perf.now_ns()
+    let emb = gr.read_embed(tokens[off..end])?
+    let te1 = std.perf.now_ns()
+    let ple_vals = gr.fetch_ple_single(tokens[off..end])?
+    let te2 = std.perf.now_ns()
+
+    let pos_start = gr.next_pos
+    gr.upload_text_pos(pos_start, n)?
+    gr.upload_h_from_emb(emb, n)?
+    if gr.config.has_ple { gr.upload_ple(ple_vals)? }
+
+    let e = gr.g.begin()?
+    gr.enc_forward_all(e, n, need_logits)?
+    e.submit()?
+    let span = e.wait()?
+
+    gr.pos += n
+    gr.push_text_history(tokens[off..end], pos_start)
+    let t_end = std.perf.now_ns()
+    let gpu_ns = span.end_ns - span.start_ns
+    let tot_ns = t_end - t_start
+    let st = Q4StepStats {
+        gpu_ns: gpu_ns,
+        ssd_embed_ns: te1 - te0,
+        ssd_ple_ns: te2 - te1,
+        cpu_ns: if tot_ns > gpu_ns { tot_ns - gpu_ns } else { 0u64 },
+        total_ns: tot_ns,
+    }
+    gr.last_stats = st
+    (end, st)
 }
 
 /// Runs one chunk of a mixed (text + image embeddings) prompt. `off` must equal `gr.pos`.
@@ -3791,7 +3943,7 @@ priv fn Q4Graph.enc_gdn_mixer_verify(gr: Q4Graph, e: Enc, ly: Q4Layer, gi: u32, 
         z_st = vd
     }
 
-    let ba_base = gi.to_u64() * 5u64 * 2u64 * vh.to_u64() * 4u64
+    let ba_base = gi.to_u64() * Q4_MAX_VERIFY * 2u64 * vh.to_u64() * 4u64
     let beta_at = q4_at(gr.draft_gdn_ba, ba_base)
     let alpha_at = q4_at(gr.draft_gdn_ba, ba_base + vh.to_u64() * 4u64)
     let ba_st = vh * 2u32
@@ -3799,7 +3951,7 @@ priv fn Q4Graph.enc_gdn_mixer_verify(gr: Q4Graph, e: Enc, ly: Q4Layer, gi: u32, 
     if ly.ssm_beta_alpha.is_present() {
         gr.mat(e, ly.ssm_beta_alpha, q4_at(gr.mixed, 0), beta_at, n)?
     } else {
-        alpha_at = q4_at(gr.draft_gdn_ba, ba_base + 5u64 * vh.to_u64() * 4u64)
+        alpha_at = q4_at(gr.draft_gdn_ba, ba_base + Q4_MAX_VERIFY * vh.to_u64() * 4u64)
         gr.mat(e, ly.ssm_beta, q4_at(gr.mixed, 0), beta_at, n)?
         gr.mat(e, ly.ssm_alpha, q4_at(gr.mixed, 0), alpha_at, n)?
         ba_st = vh
@@ -3809,7 +3961,7 @@ priv fn Q4Graph.enc_gdn_mixer_verify(gr: Q4Graph, e: Enc, ly: Q4Layer, gi: u32, 
 
     let conv_off = gi.to_u64() * 3u64 * cd.to_u64() * 4u64
     let ssm_off = gi.to_u64() * vh.to_u64() * 128u64 * 128u64 * 4u64
-    let qkv_sav_off = gi.to_u64() * 5u64 * cd.to_u64() * 4u64
+    let qkv_sav_off = gi.to_u64() * Q4_MAX_VERIFY * cd.to_u64() * 4u64
     let conv_w = gr.ssm_conv_ats[gi.to_u64()]
     let dt_at = ly.ssm_dt.at(gr.windows)?
     let a_at = ly.ssm_a.at(gr.windows)?
@@ -3855,7 +4007,7 @@ priv fn Q4Graph.enc_gdn_mixer_verify(gr: Q4Graph, e: Enc, ly: Q4Layer, gi: u32, 
     e.barrier()?
 }
 
-/// Encodes trunk layers `from..to` (plus multi-row head when `to == nl`) for a speculative verify batch `n` (`1..5`).
+/// Encodes trunk layers `from..to` (plus multi-row head when `to == nl`) for a speculative verify batch `n` (`1..8`).
 /// Keeps all `n` rows through layer `nl - 1` so `gr.h[0..n]` holds exact `h_nextn[0..n]` and
 /// `gr.logits[0..n]` / `gr.argmax_buf[0..n]` hold logits and argmax for every row.
 priv fn Q4Graph.enc_forward_verify_range(mut gr: Q4Graph, e: Enc, n: u32, from: u64, to: u64) needs { GpuSys } fails { GpuError } {
@@ -3883,6 +4035,7 @@ priv fn Q4Graph.enc_forward_verify_range(mut gr: Q4Graph, e: Enc, n: u32, from: 
         }
 
         gr.enc_hc_pre(e, ly.hc_attn_down_inject, ly.hc_attn_down, ly.hc_attn_inject, ly.hc_attn_up, n)?
+        gr.enc_capture_dflash_aux(e, li, n)?
 
         if ly.is_recurrent {
             gr.enc_gdn_mixer_verify(e, ly, st_idx, n)?
@@ -3917,7 +4070,7 @@ priv fn Q4Graph.enc_forward_verify_range(mut gr: Q4Graph, e: Enc, n: u32, from: 
     }
 }
 
-/// Encodes exact replay rollback for `keep` rows (`1..4`): updates `draft_ple_conv`, `draft_gdn_conv`,
+/// Encodes exact replay rollback for `keep` rows (`1..7`): updates `draft_ple_conv`, `draft_gdn_conv`,
 /// and `draft_gdn_ssm` from untouched pre-batch `ple_conv_state`/`gdn_conv_state`/`gdn_ssm_state`
 /// using the saved verify inputs (`draft_ple_ng`, `draft_gdn_qkv`, `draft_gdn_ba`).
 priv fn Q4Graph.enc_rollback_replay(gr: Q4Graph, e: Enc, keep: u32) needs { GpuSys } fails { GpuError } {
@@ -3945,7 +4098,7 @@ priv fn Q4Graph.enc_rollback_replay(gr: Q4Graph, e: Enc, keep: u32) needs { GpuS
             if !ly.is_recurrent { continue }
             let gi = gr.layer_state_idx[li]
             let conv_off = gi.to_u64() * 3u64 * cd.to_u64() * 4u64
-            let qkv_sav_off = gi.to_u64() * 5u64 * cd.to_u64() * 4u64
+            let qkv_sav_off = gi.to_u64() * Q4_MAX_VERIFY * cd.to_u64() * 4u64
             let proc_off = gi.to_u64() * per_layer_proc_bytes
             let conv_w = gr.ssm_conv_ats[gi.to_u64()]
             let ba_st = if ly.ssm_beta_alpha.is_present() { vh * 2u32 } else { vh }
@@ -3968,9 +4121,9 @@ priv fn Q4Graph.enc_rollback_replay(gr: Q4Graph, e: Enc, keep: u32) needs { GpuS
             let gi = gr.layer_state_idx[li]
             let ssm_off = gi.to_u64() * vh.to_u64() * 128u64 * 128u64 * 4u64
             let proc_off = gi.to_u64() * per_layer_proc_bytes
-            let ba_base = gi.to_u64() * 5u64 * 2u64 * vh.to_u64() * 4u64
+            let ba_base = gi.to_u64() * Q4_MAX_VERIFY * 2u64 * vh.to_u64() * 4u64
             let fused_ba = ly.ssm_beta_alpha.is_present()
-            let alpha_off = ba_base + (if fused_ba { vh.to_u64() * 4u64 } else { 5u64 * vh.to_u64() * 4u64 })
+            let alpha_off = ba_base + (if fused_ba { vh.to_u64() * 4u64 } else { Q4_MAX_VERIFY * vh.to_u64() * 4u64 })
             let ba_st = if fused_ba { vh * 2u32 } else { vh }
             let dt_at = ly.ssm_dt.at(gr.windows)?
             let a_at = ly.ssm_a.at(gr.windows)?
@@ -3995,10 +4148,10 @@ priv fn Q4Graph.enc_rollback_replay(gr: Q4Graph, e: Enc, keep: u32) needs { GpuS
             let gi = gr.layer_state_idx[li]
             let conv_off = gi.to_u64() * 3u64 * cd.to_u64() * 4u64
             let ssm_off = gi.to_u64() * vh.to_u64() * 128u64 * 128u64 * 4u64
-            let qkv_sav_off = gi.to_u64() * 5u64 * cd.to_u64() * 4u64
-            let ba_base = gi.to_u64() * 5u64 * 2u64 * vh.to_u64() * 4u64
+            let qkv_sav_off = gi.to_u64() * Q4_MAX_VERIFY * cd.to_u64() * 4u64
+            let ba_base = gi.to_u64() * Q4_MAX_VERIFY * 2u64 * vh.to_u64() * 4u64
             let fused_ba = ly.ssm_beta_alpha.is_present()
-            let alpha_off = ba_base + (if fused_ba { vh.to_u64() * 4u64 } else { 5u64 * vh.to_u64() * 4u64 })
+            let alpha_off = ba_base + (if fused_ba { vh.to_u64() * 4u64 } else { Q4_MAX_VERIFY * vh.to_u64() * 4u64 })
             let ba_st = if fused_ba { vh * 2u32 } else { vh }
             let conv_w = gr.ssm_conv_ats[gi.to_u64()]
             let dt_at = ly.ssm_dt.at(gr.windows)?
@@ -4079,14 +4232,14 @@ pub fn Q4Graph.mtp_flush_pending(mut gr: Q4Graph) needs { GpuSys, std.sys.Fs } f
     gr.pending_mtp_toks.clear()
 }
 
-/// Verifies a batch `tokens = [cur_tok, draft_1, ..., draft_k]` (`1 <= B <= 5`) in one forward pass,
+/// Verifies a batch `tokens = [cur_tok, draft_1, ..., draft_k]` (`1 <= B <= 8`) in one forward pass,
 /// accepts the longest greedy-matching prefix `a in 0..k` (stopping immediately on EOG if `!ignore_eos`),
 /// emits `a + 1` confirmed tokens (`pred[0..=a]`), rolls back ALL trunk states (GDN conv/ssm, PLE conv/hist,
 /// QSA caches) + MTP cache to exact position `pos0 + a + 1`, and queues `H[pos0..=pos0+a]` for MTP.
 pub fn Q4Graph.forward_verify(mut gr: Q4Graph, tokens: [u32], ignore_eos: bool) -> Q4VerifyResult needs { GpuSys, std.sys.Fs } fails { GpuError } {
     let b = tokens.len().to_u32()
-    if b == 0u32 || b > 5u32 {
-        fail GpuError { message: "q4_graph: forward_verify batch size $b must be in 1..5" }
+    if b == 0u32 || b > Q4_MAX_VERIFY_U32 {
+        fail GpuError { message: "q4_graph: forward_verify batch size $b must be in 1..$Q4_MAX_VERIFY_U32" }
     }
     gr.check_tokens(tokens)?
     let pos0 = gr.pos
@@ -4274,6 +4427,7 @@ priv fn Q4Graph.enc_forward_keep_h(mut gr: Q4Graph, e: Enc, n: u32, need_logits:
         }
 
         gr.enc_hc_pre(e, ly.hc_attn_down_inject, ly.hc_attn_down, ly.hc_attn_inject, ly.hc_attn_up, n)?
+        gr.enc_capture_dflash_aux(e, li, n)?
 
         if ly.is_recurrent {
             gr.enc_gdn_mixer(e, ly, st_idx, n)?
@@ -4386,12 +4540,12 @@ priv fn Q4Graph.mtp_reset_chain_state(gr: Q4Graph, cum_prob: f32, last_tok: u32,
         raw.push_u32_le(if i == step_id_slot { slot_tok } else { 0u32 })
     }
     for _ in 0u32..8u32 { raw.push_u32_le(0u32) }
-    gr.argmax_buf.write(3904u64, raw)?
+    gr.argmax_buf.write(Q4_AM_CHAIN, raw)?
 }
 
 priv fn Q4Graph.mtp_read_chain_step(gr: Q4Graph, step: u32) -> (u32, f32) needs { GpuSys } fails { GpuError } {
     let raw: [u8; 64] = [0u8; 64]
-    gr.argmax_buf.read(3904u64, mut raw)?
+    gr.argmax_buf.read(Q4_AM_CHAIN, mut raw)?
     let off_id = 16u64 + (step & 3u32).to_u64() * 4u64
     let off_p = 32u64 + (step & 3u32).to_u64() * 4u64
     (std.bytes.load_u32_le(raw, off_id), f32.from_bits(std.bytes.load_u32_le(raw, off_p)))
@@ -4520,7 +4674,7 @@ pub fn Q4Graph.mtp_draft(
     if chain_steps >= 2u32 && min_cum_prob <= 0.50f32 {
         let e1_res = try {
             let e1 = gr.g.begin()?
-            gr.enc_mtp_step_chained(e1, q4_at(gr.argmax_buf, 3904u64 + 16u64), q4_at(gr.mtp_h_cur, 0), 1u32, 1u32, min_cum_prob, 0.0f32, ignore_eos, true, true, mapped_rows, has_fast_out)?
+            gr.enc_mtp_step_chained(e1, q4_at(gr.argmax_buf, Q4_AM_CHAIN + 16u64), q4_at(gr.mtp_h_cur, 0), 1u32, 1u32, min_cum_prob, 0.0f32, ignore_eos, true, true, mapped_rows, has_fast_out)?
             e1.submit()?
             e1
         }
@@ -4584,7 +4738,7 @@ pub fn Q4Graph.mtp_draft(
             }
             .None => {
                 let s_cur = j + 1u32
-                let tok_off_cur = 3904u64 + 16u64 + j.to_u64() * 4u64
+                let tok_off_cur = Q4_AM_CHAIN + 16u64 + j.to_u64() * 4u64
                 let ec = gr.g.begin()?
                 gr.enc_mtp_step_chained(ec, q4_at(gr.argmax_buf, tok_off_cur), q4_at(gr.mtp_h_cur, 0), 1u32, s_cur, min_cum_prob, 0.0f32, ignore_eos, false, true, mapped_rows, has_fast_out)?
                 ec.submit()?
@@ -4594,7 +4748,7 @@ pub fn Q4Graph.mtp_draft(
         let pre_next = min_cum_prob <= 0.0f32 || cum_p >= min_cum_prob * 1.45f32
         if pre_next && j + 2u32 < chain_steps {
             let s_next = j + 2u32
-            let tok_off = 3904u64 + 16u64 + (s_next - 1u32).to_u64() * 4u64
+            let tok_off = Q4_AM_CHAIN + 16u64 + (s_next - 1u32).to_u64() * 4u64
             let en_res = try {
                 let en = gr.g.begin()?
                 gr.enc_mtp_step_chained(en, q4_at(gr.argmax_buf, tok_off), q4_at(gr.mtp_h_cur, 0), 1u32, s_next, min_cum_prob, 0.0f32, ignore_eos, true, true, mapped_rows, has_fast_out)?
@@ -4697,7 +4851,7 @@ pub fn Q4Graph.mtp_draft_adaptive(
     if chain_steps >= 2u32 && cont_thresh[1] <= 0.50f32 {
         let e1_res = try {
             let e1 = gr.g.begin()?
-            gr.enc_mtp_step_chained(e1, q4_at(gr.argmax_buf, 3904u64 + 16u64), q4_at(gr.mtp_h_cur, 0), 1u32, 1u32, cont_thresh[2], keep_thresh[1], ignore_eos, true, true, mapped_rows, has_fast_out)?
+            gr.enc_mtp_step_chained(e1, q4_at(gr.argmax_buf, Q4_AM_CHAIN + 16u64), q4_at(gr.mtp_h_cur, 0), 1u32, 1u32, cont_thresh[2], keep_thresh[1], ignore_eos, true, true, mapped_rows, has_fast_out)?
             e1.submit()?
             e1
         }
@@ -4807,7 +4961,7 @@ pub fn Q4Graph.mtp_draft_adaptive(
             }
             .None => {
                 let s_cur = j + 1u32
-                let tok_off_cur = 3904u64 + 16u64 + j.to_u64() * 4u64
+                let tok_off_cur = Q4_AM_CHAIN + 16u64 + j.to_u64() * 4u64
                 let ec = gr.g.begin()?
                 gr.enc_mtp_step_chained(ec, q4_at(gr.argmax_buf, tok_off_cur), q4_at(gr.mtp_h_cur, 0), 1u32, s_cur, cont_thresh[if s_cur < 3u32 { (s_cur + 1u32).to_u64() } else { 3u64 }], keep_thresh[s_cur.to_u64()], ignore_eos, false, true, mapped_rows, has_fast_out)?
                 ec.submit()?
@@ -4821,7 +4975,7 @@ pub fn Q4Graph.mtp_draft_adaptive(
         let pre_next = cont_2 <= 0.0f32 || cum_p >= (if margin_a < margin_b { margin_a } else { margin_b })
         if pre_next && j + 2u32 < chain_steps {
             let s_next = j + 2u32
-            let tok_off = 3904u64 + 16u64 + (s_next - 1u32).to_u64() * 4u64
+            let tok_off = Q4_AM_CHAIN + 16u64 + (s_next - 1u32).to_u64() * 4u64
             let en_res = try {
                 let en = gr.g.begin()?
                 gr.enc_mtp_step_chained(en, q4_at(gr.argmax_buf, tok_off), q4_at(gr.mtp_h_cur, 0), 1u32, s_next, cont_thresh[if s_next < 3u32 { (s_next + 1u32).to_u64() } else { 3u64 }], keep_thresh[s_next.to_u64()], ignore_eos, true, true, mapped_rows, has_fast_out)?
@@ -4901,7 +5055,7 @@ pub fn Q4Graph.mtp_set_emb_map_limit(mut gr: Q4Graph, max_rows: u32) needs { Gpu
     let capped = if max_rows < cur { max_rows } else { cur }
     let raw: Vec<u8> = Vec.with_capacity<u8>(4u64)
     raw.push_u32_le(capped)
-    gr.argmax_buf.write(4084u64, raw)?
+    gr.argmax_buf.write(Q4_AM_META, raw)?
 }
 
 /// Runs a plain single-token overlapped decode step (0 ms MTP overhead) while recording `(H, next_tok)`

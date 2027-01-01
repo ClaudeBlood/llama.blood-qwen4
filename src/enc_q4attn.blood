@@ -14,6 +14,13 @@ pub struct Q4AttnConfig {
     pub index_dim: u32
     pub block: u32
     pub budget: u32
+    /// Qwen4 M-RoPE sections `[t, y, x, z]`; all zero means plain scalar RoPE.
+    pub rope_sections: [u32; 4] = [0u32, 0, 0, 0]
+}
+
+/// True when this config uses 4-D interleaved M-RoPE positions instead of scalar RoPE.
+pub fn Q4AttnConfig.mrope(c: Q4AttnConfig) -> bool {
+    c.rope_sections[0] + c.rope_sections[1] + c.rope_sections[2] + c.rope_sections[3] > 0u32
 }
 
 /// Validates every dimension and parameter before any buffer allocation or kernel dispatch.
@@ -48,6 +55,12 @@ pub fn Q4AttnConfig.validate(c: Q4AttnConfig) fails { GpuError } {
     if c.budget == 0 || c.budget % c.block != 0 {
         fail GpuError { message: "q4_attn: budget (${c.budget}) must be a positive multiple of block (${c.block})" }
     }
+    if c.mrope() {
+        let sum = c.rope_sections[0] + c.rope_sections[1] + c.rope_sections[2] + c.rope_sections[3]
+        if sum > c.rope_dim / 2u32 {
+            fail GpuError { message: "q4_attn: M-RoPE sections sum ($sum) exceeds rope_dim/2 (${c.rope_dim / 2u32})" }
+        }
+    }
 }
 
 /// Max split-KV partitions for decode attention.
@@ -57,9 +70,12 @@ pub const Q4_MAX_PARTS: u32 = 32
 @derive(Copy)
 pub struct Q4AttnPipes {
     priv norm_rope: Pipe
+    priv norm_rope_m: Pipe
     priv prep_kv: Pipe
+    priv prep_kv_m: Pipe
     priv idx_k_store: Pipe
     priv idx_k_pool: Pipe
+    priv idx_k_pool_m: Pipe
     priv idx_score_vec: Pipe
     priv idx_score_mat: Pipe
     priv topk: Pipe
@@ -75,11 +91,20 @@ pub fn Q4AttnPipes.open(g: Gpu, c: Q4AttnConfig) -> Q4AttnPipes needs { GpuSys }
     let consts = [1u32, c.heads, c.kv_heads, c.head_dim, 256u32]
     let r = c.heads / c.kv_heads
     let tag = if r % 8 == 0 { "f8" } else { "gen" }
+    let norm_rope = g.pipeline("q4_norm_rope", consts)?
+    let prep_kv = g.pipeline("q4_prep_kv", consts)?
+    let idx_k_pool = g.pipeline("q4_idx_k_pool", consts)?
+    let norm_rope_m = if c.mrope() { g.pipeline("q4_norm_rope_mrope", consts)? } else { norm_rope }
+    let prep_kv_m = if c.mrope() { g.pipeline("q4_prep_kv_mrope", consts)? } else { prep_kv }
+    let idx_k_pool_m = if c.mrope() { g.pipeline("q4_idx_k_pool_mrope", consts)? } else { idx_k_pool }
     Q4AttnPipes {
-        norm_rope: g.pipeline("q4_norm_rope", consts)?,
-        prep_kv: g.pipeline("q4_prep_kv", consts)?,
+        norm_rope: norm_rope,
+        norm_rope_m: norm_rope_m,
+        prep_kv: prep_kv,
+        prep_kv_m: prep_kv_m,
         idx_k_store: g.pipeline("q4_idx_k_store", consts)?,
-        idx_k_pool: g.pipeline("q4_idx_k_pool", consts)?,
+        idx_k_pool: idx_k_pool,
+        idx_k_pool_m: idx_k_pool_m,
         idx_score_vec: g.pipeline("q4_idx_score_vec", consts)?,
         idx_score_mat: g.pipeline("q4_idx_score_mat", consts)?,
         topk: g.pipeline("q4_topk", consts)?,
@@ -224,6 +249,10 @@ pub struct Q4AttnInputs {
     pub v: At
     pub index_q: At
     pub index_k: At
+    /// `[rows, 4]` i32 M-RoPE positions when the config uses M-RoPE.
+    pub pos: Option<At> = .None
+    /// `[b_end - b_start, 4]` i32 positions of the first member of each new pool block.
+    pub pool_pos: Option<At> = .None
 }
 
 @derive(Copy)
@@ -243,29 +272,54 @@ pub fn Q4AttnPipes.enc_prepare(p: Q4AttnPipes, e: Enc, c: Q4AttnConfig, cache: Q
         fail GpuError { message: "q4_attn: cache overflow (${cache.len} + ${rows} > ${cache.cap})" }
     }
     let pos0 = cache.len
+    let mrope = c.mrope() && inp.pos is .Some(_) && inp.pool_pos is .Some(_)
+    let pos_at = At { buf: sc.inv_freq, off: 0 }
+    let pool_at = At { buf: sc.inv_freq, off: 0 }
+    if inp.pos is .Some(pa) { pos_at = pa }
+    if inp.pool_pos is .Some(pp) { pool_at = pp }
 
     // 1. Q norm + partial RoPE (from q_full with stride 2 * head_dim per head)
-    e.pipe(p.norm_rope)?
+    if mrope {
+        e.pipe(p.norm_rope_m)?
+    } else {
+        e.pipe(p.norm_rope)?
+    }
     e.buf(0, inp.q_full.buf, inp.q_full.off)?
     e.buf(1, w.q_norm.buf, w.q_norm.off)?
     e.buf(2, sc.inv_freq, 0)?
     e.buf(3, sc.q_ready, 0)?
-    e.params(4, [rows, c.heads, c.head_dim, c.head_dim * 2, c.rope_dim, pos0, c.eps.to_bits()])?
+    if mrope {
+        e.buf(5, pos_at.buf, pos_at.off)?
+        e.params(4, [rows, c.heads, c.head_dim, c.head_dim * 2, c.rope_dim, pos0, c.eps.to_bits(),
+            c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]])?
+    } else {
+        e.params(4, [rows, c.heads, c.head_dim, c.head_dim * 2, c.rope_dim, pos0, c.eps.to_bits()])?
+    }
     e.dispatch([c.heads, rows, 1u32], [c.head_dim, 1u32, 1u32])?
 
     // 2. K norm + partial RoPE + store K and V to f16 cache
-    e.pipe(p.prep_kv)?
+    if mrope {
+        e.pipe(p.prep_kv_m)?
+    } else {
+        e.pipe(p.prep_kv)?
+    }
     e.buf(0, inp.k.buf, inp.k.off)?
     e.buf(1, inp.v.buf, inp.v.off)?
     e.buf(2, w.k_norm.buf, w.k_norm.off)?
     e.buf(3, sc.inv_freq, 0)?
     e.buf(4, cache.k_cache, 0)?
     e.buf(5, cache.v_cache, 0)?
-    e.params(6, [rows, c.kv_heads, c.head_dim, cache.cap, c.rope_dim, pos0, c.eps.to_bits()])?
+    if mrope {
+        e.buf(7, pos_at.buf, pos_at.off)?
+        e.params(6, [rows, c.kv_heads, c.head_dim, cache.cap, c.rope_dim, pos0, c.eps.to_bits(),
+            c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]])?
+    } else {
+        e.params(6, [rows, c.kv_heads, c.head_dim, cache.cap, c.rope_dim, pos0, c.eps.to_bits()])?
+    }
     e.dispatch([c.kv_heads, rows, 1u32], [c.head_dim, 1u32, 1u32])?
 
     // 3. Store raw index_k
-    let d4 = c.index_dim / 4
+    let d4 = c.index_dim / 4u32
     e.pipe(p.idx_k_store)?
     e.buf(0, inp.index_k.buf, inp.index_k.off)?
     e.buf(1, cache.idx_k_raw, 0)?
@@ -274,12 +328,22 @@ pub fn Q4AttnPipes.enc_prepare(p: Q4AttnPipes, e: Enc, c: Q4AttnConfig, cache: Q
 
     // 4. Optionally prepare index_q (only needed in sparse mode)
     if need_idx_q {
-        e.pipe(p.norm_rope)?
+        if mrope {
+            e.pipe(p.norm_rope_m)?
+        } else {
+            e.pipe(p.norm_rope)?
+        }
         e.buf(0, inp.index_q.buf, inp.index_q.off)?
         e.buf(1, w.index_q_norm.buf, w.index_q_norm.off)?
         e.buf(2, sc.inv_freq, 0)?
         e.buf(3, sc.idx_q_ready, 0)?
-        e.params(4, [rows, c.index_heads, c.index_dim, c.index_dim, c.rope_dim, pos0, c.eps.to_bits()])?
+        if mrope {
+            e.buf(5, pos_at.buf, pos_at.off)?
+            e.params(4, [rows, c.index_heads, c.index_dim, c.index_dim, c.rope_dim, pos0, c.eps.to_bits(),
+                c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]])?
+        } else {
+            e.params(4, [rows, c.index_heads, c.index_dim, c.index_dim, c.rope_dim, pos0, c.eps.to_bits()])?
+        }
         e.dispatch([c.index_heads, rows, 1u32], [c.index_dim, 1u32, 1u32])?
     }
 
@@ -288,12 +352,22 @@ pub fn Q4AttnPipes.enc_prepare(p: Q4AttnPipes, e: Enc, c: Q4AttnConfig, cache: Q
     let b_end = (pos0 + rows) / c.block
     if b_end > b_start {
         e.barrier()?
-        e.pipe(p.idx_k_pool)?
+        if mrope {
+            e.pipe(p.idx_k_pool_m)?
+        } else {
+            e.pipe(p.idx_k_pool)?
+        }
         e.buf(0, cache.idx_k_raw, 0)?
         e.buf(1, w.index_k_norm.buf, w.index_k_norm.off)?
         e.buf(2, sc.inv_freq, 0)?
         e.buf(3, cache.idx_k_pooled, 0)?
-        e.params(4, [b_start, b_end, c.index_dim, c.rope_dim, c.eps.to_bits()])?
+        if mrope {
+            e.buf(5, pool_at.buf, pool_at.off)?
+            e.params(4, [b_start, b_end, c.index_dim, c.rope_dim, c.eps.to_bits(),
+                c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]])?
+        } else {
+            e.params(4, [b_start, b_end, c.index_dim, c.rope_dim, c.eps.to_bits()])?
+        }
         e.dispatch([b_end - b_start, 1u32, 1u32], [c.index_dim, 1u32, 1u32])?
     }
 }

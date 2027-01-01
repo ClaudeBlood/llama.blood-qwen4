@@ -329,6 +329,67 @@ test "q4 graph: chunked equals whole and one-by-one equals chunked (dense + spar
     }
 }
 
+test "q4 graph: mixed image prompt chunking, M-RoPE cursor, and checkpoint reuse" {
+    provide { GpuSys, std.sys.Host } {
+        let g = Gpu.open()?
+        let dir = std.test.TempDir.with_prefix("bcpp-q4g-mixed")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let p1 = q4g_write_tiny(dir)?
+        let m = Q4Model.open(g, p1)?
+        let gr = Q4Graph.open(g, m, 64u32)?
+
+        // Text prefix, a 2x2 image (4 pads, cursor advances by max(2,2)=2), then text suffix.
+        let ids: Vec<u32> = [3u32, 11, 9, 9, 9, 9, 5, 19, 7, 2, 31, 40]
+        let slots: Vec<Q4ImageSlot> = [Q4ImageSlot {
+            tok_start: 2u64, n_tokens: 4u32, nx: 2u32, ny: 2u32, digest: [1u8; 32],
+        }]
+        let emb_data = Vec.filled(4u64 * 256u64, 0.25f32)
+        let embs: Vec<Q4ImageEmbs> = [Q4ImageEmbs { n_tokens: 4u32, dim: 256u32, data: emb_data }]
+        let inp = q4_prompt_build(Q4PromptPlan { ids: ids.clone(), slots: slots.clone() }, embs.view_of(), 256u32, 0u32)?
+
+        let (_, _, whole_am) = gr.prefill_mixed(inp, 64u32, true)?
+        assert gr.pos == 12u32
+        // text 0,1 at cursor 0,1; image at cursor 2 (2x2); text after image starts at cursor 4.
+        assert inp.pos[2] == Q4Pos4 { t: 2, y: 2, x: 2, z: 0 }
+        assert inp.pos[3] == Q4Pos4 { t: 2, y: 2, x: 3, z: 0 }
+        assert inp.pos[4] == Q4Pos4 { t: 2, y: 3, x: 2, z: 0 }
+        assert inp.pos[5] == Q4Pos4 { t: 2, y: 3, x: 3, z: 0 }
+        assert inp.pos[6] == Q4Pos4 { t: 4, y: 4, x: 4, z: 4 }
+        assert inp.cursor_after == 10u32
+        assert gr.next_pos == 10u32
+        let whole_logits = gr.logits_row()?
+
+        // Same prompt in chunks of 3 must agree and leave the same M-RoPE cursor.
+        let (_, _, chunk_am) = gr.prefill_mixed(inp, 3u32, true)?
+        assert gr.pos == 12u32 && gr.next_pos == 10u32
+        let err = q4g_rel_l2(gr.logits_row()?, whole_logits)
+        assert err < 0.002
+        assert chunk_am == whole_am
+
+        // Exact checkpoint reuse, then a longer prompt reuses the prefix and positions.
+        assert gr.turn_begin_mixed(inp)? == 12u64
+        assert gr.turn_first() == whole_am
+        let ids_long: Vec<u32> = [3u32, 11, 9, 9, 9, 9, 5, 19, 7, 2, 31, 40, 12]
+        let inp_long = q4_prompt_build(Q4PromptPlan { ids: ids_long, slots: slots.clone() }, embs.view_of(), 256u32, 0u32)?
+        assert gr.turn_begin_mixed(inp_long)? == 12u64
+        let (end, _) = gr.turn_chunk_mixed(inp_long, 12u64)?
+        assert end == 13u64
+        let _ = gr.turn_done_mixed(true)?
+        assert gr.pos == 13u32 && gr.next_pos == inp_long.cursor_after
+
+        // Same token ids and grid but a different image digest must not reuse the checkpoint.
+        let slots_other: Vec<Q4ImageSlot> = [Q4ImageSlot {
+            tok_start: 2u64, n_tokens: 4u32, nx: 2u32, ny: 2u32, digest: [2u8; 32],
+        }]
+        let inp_other = q4_prompt_build(Q4PromptPlan { ids: ids.clone(), slots: slots_other }, embs.view_of(), 256u32, 0u32)?
+        assert gr.turn_begin_mixed(inp_other)? == 0u64
+        assert gr.pos == 0u32 && gr.next_pos == 0u32
+
+        gr.release()
+        m.release()
+    }
+}
+
 test "q4 graph: parallel PLE prefill (PoolTasks) matches single-threaded" {
     provide { GpuSys, std.sys.Host, std.tasks.PoolTasks } {
         let g = Gpu.open()?

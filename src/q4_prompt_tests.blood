@@ -1,0 +1,76 @@
+namespace bcpp
+
+test "q4 prompt: text-only positions and cursor" {
+    let inp = q4_prompt_text([5u32, 6, 7], 10u32)
+    assert inp.pos.len() == 3
+    assert inp.pos[0] == Q4Pos4 { t: 10, y: 10, x: 10, z: 10 }
+    assert inp.pos[2] == Q4Pos4 { t: 12, y: 12, x: 12, z: 12 }
+    assert inp.img_row == [-1i32, -1, -1]
+    assert inp.row_key == [0u64, 0, 0]
+    assert inp.cursor_after == 13u32
+    assert !inp.has_images()
+}
+
+test "q4 prompt: image positions use M-RoPE grid and cursor advances by max(nx,ny)" {
+    let ids: Vec<u32> = [100u32, 200, 201, 202, 203, 101]
+    let slots: Vec<Q4ImageSlot> = [Q4ImageSlot {
+        tok_start: 1u64,
+        n_tokens: 4u32,
+        nx: 2u32,
+        ny: 2u32,
+        digest: [7u8; 32],
+    }]
+    let embs: Vec<Q4ImageEmbs> = [Q4ImageEmbs {
+        n_tokens: 4u32,
+        dim: 2u32,
+        data: [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+    }]
+    let plan = Q4PromptPlan { ids: ids, slots: slots }
+    let inp = q4_prompt_build(plan, embs.view_of(), 2u32, 3u32)?
+    assert inp.pos.len() == 6
+    // vision_start is a text token at cursor 3
+    assert inp.pos[0] == Q4Pos4 { t: 3, y: 3, x: 3, z: 3 }
+    assert inp.pos[1] == Q4Pos4 { t: 4, y: 4, x: 4, z: 0 }
+    assert inp.pos[2] == Q4Pos4 { t: 4, y: 4, x: 5, z: 0 }
+    assert inp.pos[3] == Q4Pos4 { t: 4, y: 5, x: 4, z: 0 }
+    assert inp.pos[4] == Q4Pos4 { t: 4, y: 5, x: 5, z: 0 }
+    // vision_end advances by max(nx, ny) = 2 from cursor 4 -> 6
+    assert inp.pos[5] == Q4Pos4 { t: 6, y: 6, x: 6, z: 6 }
+    assert inp.cursor_after == 7u32
+    assert inp.img_row == [-1i32, 0, 1, 2, 3, -1]
+    assert inp.row_key[1] == inp.row_key[4] && inp.row_key[1] != 0u64
+    assert inp.img_emb == [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    assert inp.has_images()
+}
+
+test "q4 prompt: rectangular image advances cursor by the longer side" {
+    let ids: Vec<u32> = [200u32, 201, 202, 9]
+    let slots: Vec<Q4ImageSlot> = [Q4ImageSlot {
+        tok_start: 0u64,
+        n_tokens: 3u32,
+        nx: 3u32,
+        ny: 1u32,
+        digest: [3u8; 32],
+    }]
+    let embs: Vec<Q4ImageEmbs> = [Q4ImageEmbs { n_tokens: 3u32, dim: 1u32, data: [1.0f32, 2.0, 3.0] }]
+    let inp = q4_prompt_build(Q4PromptPlan { ids: ids, slots: slots }, embs.view_of(), 1u32, 5u32)?
+    assert inp.pos[0] == Q4Pos4 { t: 5, y: 5, x: 5, z: 0 }
+    assert inp.pos[2] == Q4Pos4 { t: 5, y: 5, x: 7, z: 0 }
+    assert inp.pos[3] == Q4Pos4 { t: 8, y: 8, x: 8, z: 8 }
+    assert inp.cursor_after == 9u32
+}
+
+test "q4 prompt: rejects wrong embedding count and bad slots" {
+    let ids: Vec<u32> = [9u32]
+    let plan = Q4PromptPlan { ids: ids, slots: [] }
+    let embs: Vec<Q4ImageEmbs> = [Q4ImageEmbs { n_tokens: 1u32, dim: 1u32, data: [1.0f32] }]
+    let e1 = try { let _ = q4_prompt_build(plan, embs.view_of(), 1u32, 0u32)?; "none" } catch { GpuError { message } => message }
+    assert e1.contains("embedding blocks")
+
+    let ids2: Vec<u32> = [1u32, 2]
+    let slots2: Vec<Q4ImageSlot> = [Q4ImageSlot { tok_start: 1u64, n_tokens: 2u32, nx: 1u32, ny: 1u32, digest: [1u8; 32] }]
+    let plan2 = Q4PromptPlan { ids: ids2, slots: slots2 }
+    let embs2: Vec<Q4ImageEmbs> = [Q4ImageEmbs { n_tokens: 2u32, dim: 1u32, data: [1.0f32, 2.0] }]
+    let e2 = try { let _ = q4_prompt_build(plan2, embs2.view_of(), 1u32, 0u32)?; "none" } catch { GpuError { message } => message }
+    assert e2.contains("n_tokens") || e2.contains("past the prompt")
+}

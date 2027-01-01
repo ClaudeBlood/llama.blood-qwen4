@@ -38,3 +38,6 @@ tests/inkling/vec/moe_*/
 tests/inkling/vec/full/
 tests/inkling/tmp_*
 llama-blood-server
+
+# Misc
+.atl/

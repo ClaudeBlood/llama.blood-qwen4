@@ -83,6 +83,8 @@ pub struct Q4Graph {
     pub ctx_len: u32
     pub max_chunk: u32
     pub pos: u32
+    /// Next scalar M-RoPE position for text tokens (equals `pos` until an image advances it).
+    pub next_pos: u32
     pub mem: Q4MemStats
     pub last_stats: Q4StepStats
     pub last_rollback_ns: u64
@@ -91,6 +93,10 @@ pub struct Q4Graph {
     pub has_mtp: bool
     pub mtp_error: Option<str>
     pub history_tokens: Vec<u32>
+    /// One 4-D M-RoPE position per cached token row.
+    pub history_pos: Vec<Q4Pos4>
+    /// 0 for text rows, image row hash for image rows.
+    pub history_row_key: Vec<u64>
     pub snap_len: u32
     pub snap_valid: bool
     priv g: Gpu
@@ -152,6 +158,9 @@ pub struct Q4Graph {
     priv snap_ple_conv: Buf
     priv snap_logits: Buf
     priv snap_tokens: Vec<u32>
+    priv snap_pos: Vec<Q4Pos4>
+    priv snap_row_key: Vec<u64>
+    priv snap_next_pos: u32
     priv snap_ple_hist: Vec<u32>
     priv snap_argmax: u32
     priv snap_has_logits: bool
@@ -160,6 +169,9 @@ pub struct Q4Graph {
     /// Shared cross-layer scratch buffers.
     priv attn_scratch: Option<Q4AttnScratch>
     priv moe_scratch: Q4MoeScratch
+    /// Current chunk's 4-D M-RoPE positions and pool-block first-member positions.
+    priv fwd_pos: Buf
+    priv fwd_pool_pos: Buf
     priv h: Buf
     priv xn: Buf
     priv hc_raw: Buf
@@ -466,12 +478,83 @@ priv fn q4_make_attn_cfg(c: Q4Config) -> Q4AttnConfig {
         index_dim: c.indexer_head_dim,
         block: c.indexer_kpool,
         budget: c.indexer_top_k,
+        rope_sections: c.rope_sections,
     }
 }
 
 priv fn q4_init_ple_hist(c: Q4Config) -> Vec<u32> {
     if !c.has_ple || c.ple_ngram_size < 2 { return [] }
     Vec.filled((c.ple_ngram_size - 1).to_u64(), c.ple_eos_token_id)
+}
+
+priv fn q4_push_pos(mut b: Vec<u8>, p: Q4Pos4) {
+    b.push_u32_le(p.t.to_u32())
+    b.push_u32_le(p.y.to_u32())
+    b.push_u32_le(p.x.to_u32())
+    b.push_u32_le(p.z.to_u32())
+}
+
+priv fn q4_text_pos4(start: u32, n: u32) -> Vec<Q4Pos4> {
+    let out: Vec<Q4Pos4> = Vec.with_capacity<Q4Pos4>(n.to_u64())
+    for i in 0u32..n { out.push(q4_pos_text(start + i)) }
+    out
+}
+
+/// Uploads the current chunk's 4-D positions and the position of the first member of every
+/// newly completed pool block (`[pos/4 .. (pos+n)/4)`).
+priv fn Q4Graph.upload_cur_pos(mut gr: Q4Graph, cur: [Q4Pos4]) needs { GpuSys } fails { GpuError } {
+    let n = cur.len()
+    let b: Vec<u8> = Vec.with_capacity<u8>(n * 16u64)
+    for p in cur { q4_push_pos(mut b, p) }
+    gr.fwd_pos.write(0, b)?
+
+    let b_start = gr.pos / 4u32
+    let b_end = (gr.pos + n.to_u32()) / 4u32
+    let nb = if b_end > b_start { (b_end - b_start).to_u64() } else { 0u64 }
+    let pb: Vec<u8> = Vec.with_capacity<u8>(nb * 16u64)
+    for bi in 0u64..nb {
+        let block = b_start + bi.to_u32()
+        let cell = block.to_u64() * 4u64
+        let p = if cell < gr.pos.to_u64() {
+            gr.history_pos[cell]
+        } else {
+            cur[cell - gr.pos.to_u64()]
+        }
+        q4_push_pos(mut pb, p)
+    }
+    if nb > 0u64 { gr.fwd_pool_pos.write(0, pb)? }
+}
+
+priv fn Q4Graph.upload_text_pos(mut gr: Q4Graph, start: u32, n: u32) needs { GpuSys } fails { GpuError } {
+    let cur = q4_text_pos4(start, n)
+    gr.upload_cur_pos(cur.view_of())?
+}
+
+priv fn Q4Graph.upload_mixed_pos(mut gr: Q4Graph, pos: [Q4Pos4], n: u32) needs { GpuSys } fails { GpuError } {
+    if pos.len() < n.to_u64() { fail GpuError { message: "q4_graph: missing positions for $n rows" } }
+    gr.upload_cur_pos(pos[0..n.to_u64()])?
+}
+
+priv fn Q4Graph.push_text_history(mut gr: Q4Graph, tokens: [u32], start_pos: u32) {
+    for i in 0u64..tokens.len() {
+        gr.history_tokens.push(tokens[i])
+        gr.history_pos.push(q4_pos_text(start_pos + i.to_u32()))
+        gr.history_row_key.push(0u64)
+    }
+    gr.next_pos = start_pos + tokens.len().to_u32()
+}
+
+priv fn Q4Graph.push_mixed_history(
+    mut gr: Q4Graph, inp: Q4PromptInput, off: u64, end: u64,
+) fails { GpuError } {
+    if off > end || end > inp.ids.len() || end > inp.pos.len() || end > inp.row_key.len() {
+        fail GpuError { message: "q4_graph: mixed prompt slice [$off..$end) out of range" }
+    }
+    for k in off..end {
+        gr.history_tokens.push(inp.ids[k])
+        gr.history_pos.push(inp.pos[k])
+        gr.history_row_key.push(inp.row_key[k])
+    }
 }
 
 /// Opens all Qwen4 compute pipelines and allocates all recurrent, KV, index, snapshot, and scratch buffers
@@ -659,6 +742,8 @@ pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys,
     let ba_bytes = q4_max_u64(64u64, mc * 2u64 * c.ssm_dt_rank.to_u64() * 4u64)
     let ple_emb_bytes = if c.has_ple { mc * e * 4u64 } else { 64u64 }
     let argmax_bytes = 4096u64
+    let fwd_pos_bytes = mc * 16u64
+    let fwd_pool_bytes = (mc / 4u64 + 2u64) * 16u64
 
     let mtp_chunk = if max_chunk < 64u32 { max_chunk } else { 64u32 }
     let mtp_mc = mtp_chunk.to_u64()
@@ -681,6 +766,8 @@ pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys,
     let ple_emb_buf = g.buffer(ple_emb_bytes)?
     let logits_buf = g.buffer(logits_bytes)?
     let argmax_buf = g.buffer(argmax_bytes)?
+    let fwd_pos_buf = g.buffer(fwd_pos_bytes)?
+    let fwd_pool_buf = g.buffer(fwd_pool_bytes)?
     let mtp_tok_emb = g.buffer(mtp_tok_bytes)?
     let mtp_eh_in = g.buffer(mtp_eh_bytes)?
     let mtp_h_in = g.buffer(mtp_hin_bytes)?
@@ -724,6 +811,7 @@ pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys,
     let graph_scratch_bytes = h_bytes + xn_bytes + hc_raw_bytes + hc_lo_bytes + hc_inj_bytes
         + mixed_bytes + bo_bytes + mix_a_bytes + mix_b_bytes + mix_c_bytes + ba_bytes
         + ple_emb_bytes + logits_bytes + logits_row_bytes + argmax_bytes + mtp_scratch_bytes
+        + fwd_pos_bytes + fwd_pool_bytes
     let total_bytes = gdn_state_bytes + gdn_snap_bytes + ple_state_bytes
         + attn_cache_bytes + attn_scratch_bytes + moe_scratch_bytes + graph_scratch_bytes
 
@@ -759,6 +847,8 @@ pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys,
     res_bufs.push(ple_emb_buf)
     res_bufs.push(logits_buf)
     res_bufs.push(argmax_buf)
+    res_bufs.push(fwd_pos_buf)
+    res_bufs.push(fwd_pool_buf)
     res_bufs.push(mtp_tok_emb)
     res_bufs.push(mtp_eh_in)
     res_bufs.push(mtp_h_in)
@@ -807,6 +897,7 @@ pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys,
         ctx_len: eff_ctx,
         max_chunk: max_chunk,
         pos: 0u32,
+        next_pos: 0u32,
         mem: Q4MemStats {
             gdn_state_bytes: gdn_state_bytes,
             gdn_snap_bytes: gdn_snap_bytes,
@@ -824,6 +915,8 @@ pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys,
         has_mtp: has_mtp,
         mtp_error: mtp_err_copy,
         history_tokens: [],
+        history_pos: [],
+        history_row_key: [],
         snap_len: 0u32,
         snap_valid: false,
         g: g,
@@ -881,12 +974,17 @@ pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys,
         snap_ple_conv: snap_ple_conv,
         snap_logits: snap_logits,
         snap_tokens: [],
+        snap_pos: [],
+        snap_row_key: [],
+        snap_next_pos: 0u32,
         snap_ple_hist: [],
         snap_argmax: 0u32,
         snap_has_logits: false,
         snap_mtp_h: [],
         attn_scratch: attn_scratch,
         moe_scratch: moe_scratch,
+        fwd_pos: fwd_pos_buf,
+        fwd_pool_pos: fwd_pool_buf,
         h: h_buf,
         xn: xn_buf,
         hc_raw: hc_raw_buf,
@@ -957,6 +1055,8 @@ pub fn Q4Graph.release(mut gr: Q4Graph) needs { GpuSys } {
     gr.ple_emb.release()
     gr.logits.release()
     gr.argmax_buf.release()
+    gr.fwd_pos.release()
+    gr.fwd_pool_pos.release()
     gr.mtp_tok_emb.release()
     gr.mtp_eh_in.release()
     gr.mtp_h_in.release()
@@ -977,7 +1077,10 @@ pub fn Q4Graph.set_eog(mut gr: Q4Graph, ids: [u32]) fails { GpuError } {
 pub fn Q4Graph.reset(mut gr: Q4Graph) needs { GpuSys } fails { GpuError } {
     gr.clear_checkpoint()
     gr.pos = 0u32
+    gr.next_pos = 0u32
     gr.history_tokens.clear()
+    gr.history_pos.clear()
+    gr.history_row_key.clear()
     gr.pending_mtp_toks.clear()
     gr.mtp_ready = false
     for i in 0u64..gr.attn_caches.len() {
@@ -1000,6 +1103,9 @@ pub fn Q4Graph.clear_checkpoint(mut gr: Q4Graph) {
     gr.snap_valid = false
     gr.snap_len = 0u32
     gr.snap_tokens.clear()
+    gr.snap_pos.clear()
+    gr.snap_row_key.clear()
+    gr.snap_next_pos = 0u32
     gr.snap_ple_hist.clear()
     gr.snap_argmax = 0u32
     gr.snap_has_logits = false
@@ -1013,6 +1119,8 @@ pub fn Q4Graph.can_rollback_to_checkpoint(gr: Q4Graph) -> bool {
     if gr.snap_tokens.len() != gr.snap_len.to_u64() || !q4_prefix_matches(gr.history_tokens, gr.snap_tokens) {
         return false
     }
+    if gr.snap_pos.len() != gr.snap_len.to_u64() || gr.history_pos.len() < gr.snap_len.to_u64() { return false }
+    if gr.snap_row_key.len() != gr.snap_len.to_u64() || gr.history_row_key.len() < gr.snap_len.to_u64() { return false }
     for ac in gr.attn_caches {
         if gr.snap_len > ac.len { return false }
     }
@@ -1032,6 +1140,9 @@ pub fn Q4Graph.save_checkpoint(mut gr: Q4Graph, has_logits: bool, last_argmax: u
         gr.snap_logits.copy_from(0, gr.logits, 0, gr.config.n_vocab.to_u64() * 4u64)?
     }
     gr.snap_tokens = gr.history_tokens.clone()
+    gr.snap_pos = gr.history_pos.clone()
+    gr.snap_row_key = gr.history_row_key.clone()
+    gr.snap_next_pos = gr.next_pos
     gr.snap_len = gr.pos
     gr.snap_argmax = last_argmax
     gr.snap_has_logits = has_logits
@@ -1078,6 +1189,9 @@ pub fn Q4Graph.rollback_to_checkpoint(mut gr: Q4Graph) needs { GpuSys } fails { 
         gr.argmax_buf.write(0, ab)?
     }
     gr.history_tokens.truncate(gr.snap_len.to_u64())
+    gr.history_pos.truncate(gr.snap_len.to_u64())
+    gr.history_row_key.truncate(gr.snap_len.to_u64())
+    gr.next_pos = gr.snap_next_pos
     gr.pending_mtp_toks.clear()
     gr.mtp_ready = false
     gr.pos = gr.snap_len
@@ -1375,7 +1489,7 @@ priv fn Q4Graph.enc_gdn_mixer(gr: Q4Graph, e: Enc, ly: Q4Layer, gi: u32, n: u32)
 }
 
 /// Encodes QSA gated sparse attention mixer against an explicit `Q4AttnCache` (trunk layer or MTP block 40).
-priv fn Q4Graph.enc_qsa_with_cache(gr: Q4Graph, e: Enc, ly: Q4Layer, mut cache: Q4AttnCache, n: u32) needs { GpuSys } fails { GpuError } {
+priv fn Q4Graph.enc_qsa_with_cache(gr: Q4Graph, e: Enc, ly: Q4Layer, mut cache: Q4AttnCache, n: u32, use_pos: bool) needs { GpuSys } fails { GpuError } {
     let .Some(ap) = gr.attn_pipes else { fail GpuError { message: "q4_graph: attention pipelines not open" } }
     let .Some(sc) = gr.attn_scratch else { fail GpuError { message: "q4_graph: attention scratch not allocated" } }
     let c = gr.config
@@ -1396,12 +1510,20 @@ priv fn Q4Graph.enc_qsa_with_cache(gr: Q4Graph, e: Enc, ly: Q4Layer, mut cache: 
     }
     e.barrier()?
 
+    let pos_opt: Option<At> = .None
+    let pool_opt: Option<At> = .None
+    if use_pos {
+        pos_opt = .Some(q4_at(gr.fwd_pos, 0))
+        pool_opt = .Some(q4_at(gr.fwd_pool_pos, 0))
+    }
     let inp = Q4AttnInputs {
         q_full: q4_at(gr.mix_a, 0),
         k: k_at,
         v: v_at,
         index_q: iq_at,
         index_k: ik_at,
+        pos: pos_opt,
+        pool_pos: pool_opt,
     }
     let w = Q4AttnWeights {
         q_norm: ly.attn_q_norm.at(gr.windows)?,
@@ -1416,7 +1538,7 @@ priv fn Q4Graph.enc_qsa_with_cache(gr: Q4Graph, e: Enc, ly: Q4Layer, mut cache: 
 /// Encodes QSA gated sparse attention mixer (writes `[n, heads * head_dim]` to `gr.mix_c` and updates KV/index caches).
 priv fn Q4Graph.enc_qsa_mixer(mut gr: Q4Graph, e: Enc, ly: Q4Layer, ai: u32, n: u32) needs { GpuSys } fails { GpuError } {
     let cache = gr.attn_caches[ai.to_u64()]
-    gr.enc_qsa_with_cache(e, ly, mut cache, n)?
+    gr.enc_qsa_with_cache(e, ly, mut cache, n, true)?
     gr.attn_caches[ai.to_u64()] = cache
 }
 
@@ -2166,7 +2288,7 @@ priv fn Q4Graph.enc_mtp_step_chained(
     gr.enc_hc_pre(e, ly.hc_attn_down_inject, ly.hc_attn_down, ly.hc_attn_inject, ly.hc_attn_up, n)?
 
     let cache = mcache
-    gr.enc_qsa_with_cache(e, ly, mut cache, n)?
+    gr.enc_qsa_with_cache(e, ly, mut cache, n, false)?
     gr.mtp_cache = .Some(cache)
 
     // 4. Crop to last row `n - 1` for attn_output, FFN/MoE, h_mtp, and MTP head.
@@ -2334,7 +2456,7 @@ priv fn Q4Graph.enc_mtp_forward(
     gr.enc_hc_pre(e, ly.hc_attn_down_inject, ly.hc_attn_down, ly.hc_attn_inject, ly.hc_attn_up, n)?
 
     let cache = mcache
-    gr.enc_qsa_with_cache(e, ly, mut cache, n)?
+    gr.enc_qsa_with_cache(e, ly, mut cache, n, false)?
     gr.mtp_cache = .Some(cache)
 
     if !need_logits && !save_h_cur {
@@ -2608,6 +2730,8 @@ pub fn Q4Graph.forward_chunked(mut gr: Q4Graph, tokens: [u32], chunk_size: u32, 
         let n = (end - off).to_u32()
         let is_last = end == total
 
+        let pos_start = gr.next_pos
+        gr.upload_text_pos(pos_start, n)?
         gr.upload_h_from_emb(cur_emb, n)?
         if gr.config.has_ple { gr.upload_ple(cur_ple)? }
 
@@ -2637,7 +2761,7 @@ pub fn Q4Graph.forward_chunked(mut gr: Q4Graph, tokens: [u32], chunk_size: u32, 
         prep_res?
 
         gr.pos += n
-        for k in off..end { gr.history_tokens.push(tokens[k]) }
+        gr.push_text_history(tokens[off..end], pos_start)
         cur_emb = move next_emb
         cur_ple = move next_ple
         off = end
@@ -2687,6 +2811,8 @@ pub fn Q4Graph.forward_chunked_par(mut gr: Q4Graph, tokens: [u32], chunk_size: u
 
         if off == 0u64 && overlap_ple0 {
             let ple_l = gr.config.ple_layer.to_u64()
+            let pos_start = gr.next_pos
+            gr.upload_text_pos(pos_start, n)?
             gr.upload_h_from_emb(cur_emb, n)?
 
             // Submit layers 0..ple_layer so GPU runs while CPU fetches chunk 0 PLE in parallel.
@@ -2729,13 +2855,15 @@ pub fn Q4Graph.forward_chunked_par(mut gr: Q4Graph, tokens: [u32], chunk_size: u
             gpu_ns += sp1.end_ns - sp1.start_ns
 
             gr.pos += n
-            for k in off..end { gr.history_tokens.push(tokens[k]) }
+            gr.push_text_history(tokens[off..end], pos_start)
             cur_emb = move next_emb
             cur_ple = move next_ple
             off = end
             continue
         }
 
+        let pos_start = gr.next_pos
+        gr.upload_text_pos(pos_start, n)?
         gr.upload_h_from_emb(cur_emb, n)?
         if gr.config.has_ple { gr.upload_ple(cur_ple)? }
 
@@ -2764,7 +2892,7 @@ pub fn Q4Graph.forward_chunked_par(mut gr: Q4Graph, tokens: [u32], chunk_size: u
         prep_res?
 
         gr.pos += n
-        for k in off..end { gr.history_tokens.push(tokens[k]) }
+        gr.push_text_history(tokens[off..end], pos_start)
         cur_emb = move next_emb
         cur_ple = move next_ple
         off = end
@@ -2776,6 +2904,203 @@ pub fn Q4Graph.forward_chunked_par(mut gr: Q4Graph, tokens: [u32], chunk_size: u
     let st = Q4StepStats { gpu_ns: gpu_ns, ssd_embed_ns: ssd_emb_ns, ssd_ple_ns: ssd_ple_ns, cpu_ns: cpu_ns, total_ns: tot_ns }
     gr.last_stats = st
     st
+}
+
+priv fn Q4Graph.check_mixed(gr: Q4Graph, inp: Q4PromptInput) fails { GpuError } {
+    let n = inp.ids.len()
+    if n == 0u64 { fail GpuError { message: "q4_graph: mixed prompt cannot be empty" } }
+    if inp.pos.len() != n || inp.img_row.len() != n || inp.row_key.len() != n {
+        fail GpuError { message: "q4_graph: mixed prompt arrays disagree (${n}, ${inp.pos.len()}, ${inp.img_row.len()}, ${inp.row_key.len()})" }
+    }
+    if n > gr.ctx_len.to_u64() {
+        fail GpuError { message: "q4_graph: mixed prompt length ($n) exceeds context limit (${gr.ctx_len})" }
+    }
+    for i in 0u64..n {
+        if inp.ids[i] >= gr.config.n_vocab {
+            fail GpuError { message: "q4_graph: token id ${inp.ids[i]} outside vocab ${gr.config.n_vocab}" }
+        }
+    }
+    let dim = gr.config.n_embd.to_u64()
+    let max_row: i64 = -1i64
+    for i in 0u64..n {
+        let r = inp.img_row[i].to_i64()
+        if r >= 0 && r > max_row { max_row = r }
+    }
+    if max_row >= 0i64 {
+        let want = (max_row + 1i64).to_u64() * dim
+        if inp.img_emb.len() != want {
+            fail GpuError { message: "q4_graph: image embeddings have ${inp.img_emb.len()} values, want $want" }
+        }
+    } else if !inp.img_emb.is_empty() {
+        fail GpuError { message: "q4_graph: image embeddings supplied without image rows" }
+    }
+}
+
+priv fn Q4Graph.read_mixed_embed(
+    gr: Q4Graph, inp: Q4PromptInput, off: u64, end: u64,
+) -> Vec<f32> needs { std.sys.Fs } fails { GpuError } {
+    if end <= off || end > inp.ids.len() || end > inp.img_row.len() {
+        fail GpuError { message: "q4_graph: mixed embedding slice [$off..$end) out of range" }
+    }
+    let dim = gr.config.n_embd.to_u64()
+    let n = end - off
+    let out = gr.read_embed(inp.ids[off..end])?
+    for i in 0u64..n {
+        let row = inp.img_row[off + i]
+        if row >= 0i32 {
+            let src = row.to_u64() * dim
+            if src + dim > inp.img_emb.len() {
+                fail GpuError { message: "q4_graph: image row ${row} outside img_emb" }
+            }
+            let dst = i * dim
+            for j in 0u64..dim { out[dst + j] = inp.img_emb[src + j] }
+        }
+    }
+    out
+}
+
+/// Runs one chunk of a mixed (text + image embeddings) prompt. `off` must equal `gr.pos`.
+pub fn Q4Graph.forward_mixed_chunk(
+    mut gr: Q4Graph,
+    inp: Q4PromptInput,
+    off: u64,
+    chunk_size: u32,
+    need_logits: bool,
+) -> (u64, Q4StepStats) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    gr.check_mixed(inp)?
+    let total = inp.ids.len()
+    if off >= total || off != gr.pos.to_u64() {
+        fail GpuError { message: "q4_graph: mixed chunk at $off does not follow position ${gr.pos}" }
+    }
+    let cs = if chunk_size == 0u32 || chunk_size > gr.max_chunk { gr.max_chunk } else { chunk_size }
+    let end = if off + cs.to_u64() < total { off + cs.to_u64() } else { total }
+    let n = (end - off).to_u32()
+    if gr.pos.to_u64() + n.to_u64() > gr.ctx_len.to_u64() {
+        fail GpuError { message: "q4_graph: context limit reached (${gr.pos} + $n > ${gr.ctx_len})" }
+    }
+
+    let t_start = std.perf.now_ns()
+    let te0 = std.perf.now_ns()
+    let emb = gr.read_mixed_embed(inp, off, end)?
+    let te1 = std.perf.now_ns()
+    let ple_vals = gr.fetch_ple_single(inp.ids[off..end])?
+    let te2 = std.perf.now_ns()
+
+    gr.upload_mixed_pos(inp.pos[off..end], n)?
+    gr.upload_h_from_emb(emb, n)?
+    if gr.config.has_ple { gr.upload_ple(ple_vals)? }
+
+    let e = gr.g.begin()?
+    gr.enc_forward_all(e, n, need_logits)?
+    e.submit()?
+    let span = e.wait()?
+
+    gr.pos += n
+    gr.push_mixed_history(inp, off, end)?
+    if end == total { gr.next_pos = inp.cursor_after }
+    let t_end = std.perf.now_ns()
+    let gpu_ns = span.end_ns - span.start_ns
+    let tot_ns = t_end - t_start
+    let st = Q4StepStats {
+        gpu_ns: gpu_ns,
+        ssd_embed_ns: te1 - te0,
+        ssd_ple_ns: te2 - te1,
+        cpu_ns: if tot_ns > gpu_ns { tot_ns - gpu_ns } else { 0u64 },
+        total_ns: tot_ns,
+    }
+    gr.last_stats = st
+    (end, st)
+}
+
+priv fn q4_prefix_matches_mixed(
+    inp: Q4PromptInput, limit: u64, tokens: [u32], pos: [Q4Pos4], row_key: [u64],
+) -> bool {
+    if limit == 0u64 || limit > inp.ids.len() { return false }
+    if tokens.len() < limit || pos.len() < limit || row_key.len() < limit { return false }
+    for i in 0u64..limit {
+        if inp.ids[i] != tokens[i] { return false }
+        if inp.pos[i] != pos[i] { return false }
+        if inp.row_key[i] != row_key[i] { return false }
+    }
+    true
+}
+
+/// Starts a mixed prompt turn. Reuses the saved checkpoint only when ids, positions and image row keys match.
+pub fn Q4Graph.turn_begin_mixed(
+    mut gr: Q4Graph, inp: Q4PromptInput,
+) -> u64 needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    gr.check_mixed(inp)?
+    let held = gr.snap_len.to_u64()
+    if held > 0u64 && gr.can_rollback_to_checkpoint()
+        && q4_prefix_matches_mixed(inp, held, gr.snap_tokens.view_of(), gr.snap_pos.view_of(), gr.snap_row_key.view_of())
+    {
+        gr.rollback_to_checkpoint()?
+        return held
+    }
+    gr.reset()?
+    0u64
+}
+
+/// Reads the next chunk of a mixed prompt. MTP drafting is intentionally off for image prompts.
+pub fn Q4Graph.turn_chunk_mixed(
+    mut gr: Q4Graph, inp: Q4PromptInput, off: u64,
+) -> (u64, Q4ChunkNs) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let total = inp.ids.len()
+    let cs = gr.max_chunk.to_u64()
+    let end = if off + cs < total { off + cs } else { total }
+    let is_last = end == total
+    let (new_end, st) = gr.forward_mixed_chunk(inp, off, gr.max_chunk, is_last)?
+    (new_end, Q4ChunkNs { gpu: st.gpu_ns, embed: st.ssd_embed_ns, ple: st.ssd_ple_ns })
+}
+
+/// Ends a mixed prompt turn: reads the first token, saves a checkpoint and keeps MTP off.
+pub fn Q4Graph.turn_done_mixed(
+    mut gr: Q4Graph, ignore_eos: bool,
+) -> u32 needs { GpuSys } fails { GpuError } {
+    let am = gr.read_argmax()?
+    let first = if ignore_eos && gr.eog.contains(am) { gr.best_non_eog_at(0u64)? } else { am }
+    gr.pending_mtp_toks.clear()
+    gr.mtp_ready = false
+    gr.snap_mtp_h.clear()
+    gr.save_checkpoint(true, am)?
+    first
+}
+
+/// Convenience mixed prefill: resets, feeds all chunks and returns `(0, n, first_token)`.
+pub fn Q4Graph.prefill_mixed(
+    mut gr: Q4Graph,
+    inp: Q4PromptInput,
+    chunk_size: u32,
+    need_logits: bool,
+) -> (u32, u32, u32) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    gr.check_mixed(inp)?
+    gr.reset()?
+    let total = inp.ids.len()
+    let cs = if chunk_size == 0u32 || chunk_size > gr.max_chunk { gr.max_chunk } else { chunk_size }
+    let off: u64 = 0u64
+    let t_start = std.perf.now_ns()
+    let gpu_ns: u64 = 0u64
+    let ssd_emb_ns: u64 = 0u64
+    let ssd_ple_ns: u64 = 0u64
+    while off < total {
+        let end = if off + cs.to_u64() < total { off + cs.to_u64() } else { total }
+        let is_last = end == total
+        let (new_end, st) = gr.forward_mixed_chunk(inp, off, cs, is_last)?
+        gpu_ns += st.gpu_ns
+        ssd_emb_ns += st.ssd_embed_ns
+        ssd_ple_ns += st.ssd_ple_ns
+        off = new_end
+    }
+    let first = gr.turn_done_mixed(false)?
+    let tot_ns = std.perf.now_ns() - t_start
+    gr.last_stats = Q4StepStats {
+        gpu_ns: gpu_ns,
+        ssd_embed_ns: ssd_emb_ns,
+        ssd_ple_ns: ssd_ple_ns,
+        cpu_ns: if tot_ns > gpu_ns { tot_ns - gpu_ns } else { 0u64 },
+        total_ns: tot_ns,
+    }
+    (0u32, total.to_u32(), first)
 }
 
 priv fn q4_prefix_matches(tokens: [u32], prefix: [u32]) -> bool {
@@ -2859,6 +3184,8 @@ pub fn Q4Graph.step_overlapped(mut gr: Q4Graph, token: u32) -> u32 needs { GpuSy
     }
     gr.check_tokens([token])?
     let t0 = std.perf.now_ns()
+    let pos_start = gr.next_pos
+    gr.upload_text_pos(pos_start, 1u32)?
     let emb = gr.read_embed([token])?
     let t1 = std.perf.now_ns()
     gr.upload_h_from_emb(emb, 1u32)?
@@ -2896,7 +3223,7 @@ pub fn Q4Graph.step_overlapped(mut gr: Q4Graph, token: u32) -> u32 needs { GpuSy
     let cpu_ns = if tot_ns > gpu_ns { tot_ns - gpu_ns } else { 0u64 }
     gr.last_stats = Q4StepStats { gpu_ns: gpu_ns, ssd_embed_ns: t1 - t0, ssd_ple_ns: ple_ns, cpu_ns: cpu_ns, total_ns: tot_ns }
     gr.pos += 1u32
-    gr.history_tokens.push(token)
+    gr.push_text_history([token], pos_start)
     gr.read_argmax()?
 }
 
@@ -2941,6 +3268,8 @@ priv fn q4_submit_ns(e: Enc) -> u64 needs { GpuSys } fails { GpuError } {
 pub fn Q4Graph.profile_step(mut gr: Q4Graph, token: u32) -> (u32, Q4ProfileBreakdown) needs { GpuSys, std.sys.Fs } fails { GpuError } {
     gr.check_tokens([token])?
     let t0 = std.perf.now_ns()
+    let pos_start = gr.next_pos
+    gr.upload_text_pos(pos_start, 1u32)?
     let emb = gr.read_embed([token])?
     let t1 = std.perf.now_ns()
     let ple_vals = gr.fetch_ple_single([token])?
@@ -3048,7 +3377,10 @@ pub fn Q4Graph.profile_step(mut gr: Q4Graph, token: u32) -> (u32, Q4ProfileBreak
             pb.qsa_mm_ns += q4_submit_ns(em)?
 
             let ek = gr.g.begin()?
-            let inp = Q4AttnInputs { q_full: q4_at(gr.mix_a, 0), k: k_at, v: v_at, index_q: iq_at, index_k: ik_at }
+            let inp = Q4AttnInputs {
+                q_full: q4_at(gr.mix_a, 0), k: k_at, v: v_at, index_q: iq_at, index_k: ik_at,
+                pos: .Some(q4_at(gr.fwd_pos, 0)), pool_pos: .Some(q4_at(gr.fwd_pool_pos, 0)),
+            }
             let aw = Q4AttnWeights { q_norm: ly.attn_q_norm.at(gr.windows)?, k_norm: ly.attn_k_norm.at(gr.windows)?, index_q_norm: ly.indexer_q_norm.at(gr.windows)?, index_k_norm: ly.indexer_k_norm.at(gr.windows)? }
             let cache = gr.attn_caches[st_idx.to_u64()]
             ap.enc_forward(ek, gr.attn_cfg, mut cache, sc, inp, aw, q4_at(gr.mix_c, 0), 1u32)?
@@ -3106,7 +3438,7 @@ pub fn Q4Graph.profile_step(mut gr: Q4Graph, token: u32) -> (u32, Q4ProfileBreak
 
     let am = gr.read_argmax()?
     gr.pos += 1u32
-    gr.history_tokens.push(token)
+    gr.push_text_history([token], pos_start)
     (am, pb)
 }
 
@@ -3115,6 +3447,8 @@ pub fn Q4Graph.profile_batch(mut gr: Q4Graph, tokens: [u32]) -> Q4ProfileBreakdo
     let n = tokens.len().to_u32()
     gr.check_tokens(tokens)?
     let t0 = std.perf.now_ns()
+    let pos_start = gr.next_pos
+    gr.upload_text_pos(pos_start, n)?
     let emb = gr.read_embed(tokens)?
     let t1 = std.perf.now_ns()
     let ple_vals = gr.fetch_ple_single(tokens)?
@@ -3193,7 +3527,10 @@ pub fn Q4Graph.profile_batch(mut gr: Q4Graph, tokens: [u32]) -> Q4ProfileBreakdo
             if sparse { gr.mat(em, ly.indexer_q_proj, q4_at(gr.mixed, 0), iq_at, n)? }
             pb.qsa_mm_ns += q4_submit_ns(em)?
             let ek = gr.g.begin()?
-            let inp = Q4AttnInputs { q_full: q4_at(gr.mix_a, 0), k: k_at, v: v_at, index_q: iq_at, index_k: ik_at }
+            let inp = Q4AttnInputs {
+                q_full: q4_at(gr.mix_a, 0), k: k_at, v: v_at, index_q: iq_at, index_k: ik_at,
+                pos: .Some(q4_at(gr.fwd_pos, 0)), pool_pos: .Some(q4_at(gr.fwd_pool_pos, 0)),
+            }
             let aw = Q4AttnWeights { q_norm: ly.attn_q_norm.at(gr.windows)?, k_norm: ly.attn_k_norm.at(gr.windows)?, index_q_norm: ly.indexer_q_norm.at(gr.windows)?, index_k_norm: ly.indexer_k_norm.at(gr.windows)? }
             let cache = gr.attn_caches[st_idx.to_u64()]
             ap.enc_forward(ek, gr.attn_cfg, mut cache, sc, inp, aw, q4_at(gr.mix_c, 0), n)?
@@ -3237,7 +3574,7 @@ pub fn Q4Graph.profile_batch(mut gr: Q4Graph, tokens: [u32]) -> Q4ProfileBreakdo
     gr.enc_head(eh)?
     pb.head_ns += q4_submit_ns(eh)?
     gr.pos += n
-    for t in tokens { gr.history_tokens.push(t) }
+    gr.push_text_history(tokens, pos_start)
     pb
 }
 
@@ -3611,6 +3948,8 @@ pub fn Q4Graph.forward_verify(mut gr: Q4Graph, tokens: [u32], ignore_eos: bool) 
     }
     gr.check_tokens(tokens)?
     let pos0 = gr.pos
+    let pos_start = gr.next_pos
+    gr.upload_text_pos(pos_start, b)?
     let ple_hist_before = gr.ple_hist.clone()
 
     let t0 = std.perf.now_ns()
@@ -3719,9 +4058,7 @@ pub fn Q4Graph.forward_verify(mut gr: Q4Graph, tokens: [u32], ignore_eos: bool) 
     }
 
     gr.pos = pos0 + keep
-    for i in 0u64..keep.to_u64() {
-        gr.history_tokens.push(tokens[i])
-    }
+    gr.push_text_history(tokens[0..keep.to_u64()], pos_start)
 
     let out_toks: Vec<u32> = Vec.with_capacity<u32>(keep.to_u64())
     for i in 0u64..keep.to_u64() {
@@ -4549,6 +4886,8 @@ pub fn Q4Graph.turn_chunk(mut gr: Q4Graph, tokens: [u32], off: u64) -> (u64, Q4C
     let ple_vals = gr.fetch_ple_single(tokens[off..end])?
     let te2 = std.perf.now_ns()
 
+    let pos_start = gr.next_pos
+    gr.upload_text_pos(pos_start, n)?
     gr.upload_h_from_emb(emb, n)?
     if gr.config.has_ple { gr.upload_ple(ple_vals)? }
 
@@ -4583,7 +4922,7 @@ pub fn Q4Graph.turn_chunk(mut gr: Q4Graph, tokens: [u32], off: u64) -> (u64, Q4C
     }
 
     gr.pos += n
-    for k in off..end { gr.history_tokens.push(tokens[k]) }
+    gr.push_text_history(tokens[off..end], pos_start)
     (end, Q4ChunkNs { gpu: gpu_ns, embed: te1 - te0, ple: te2 - te1 })
 }
 

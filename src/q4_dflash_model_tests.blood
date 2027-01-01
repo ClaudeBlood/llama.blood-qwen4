@@ -1,0 +1,164 @@
+/// Tests for the Qwen4 DFlash2 `config.json` and `model.safetensors` loader.
+namespace bcpp
+
+priv fn df_push_bf16(mut dst: Vec<u8>, v: f32) {
+    let bits = v.to_bits()
+    let bf = (bits >> 16u32).to_u16()
+    dst.push((bf & 0xFFu16).to_u8())
+    dst.push((bf >> 8u16).to_u8())
+}
+
+priv fn df_add_st_tensor(
+    mut json: str,
+    mut first: bool,
+    mut data: Vec<u8>,
+    name: str,
+    shape: [u64],
+    seed_val: f32,
+) {
+    if !first { json.push(",") }
+    first = false
+    let n_elem: u64 = 1u64
+    for d in shape { n_elem *= d }
+    let start = data.len()
+    for i in 0u64..n_elem {
+        let v = seed_val + (i % 7u64).to_f32() * 0.25f32
+        df_push_bf16(mut data, v)
+    }
+    let end = data.len()
+    json.push("\"$name\":{\"dtype\":\"BF16\",\"shape\":[")
+    for i in 0u64..shape.len() {
+        if i > 0u64 { json.push(",") }
+        json.push("${shape[i]}")
+    }
+    json.push("],\"data_offsets\":[$start,$end]}")
+}
+
+priv fn build_tiny_dflash_dir(dir: std.test.TempDir) -> (str, str) needs { std.sys.Fs } fails { GpuError } {
+    let cfg: str = "{"
+    cfg.push("\"architectures\":[\"DFlash2DraftModel\"],")
+    cfg.push("\"hidden_size\":32,\"vocab_size\":64,\"num_hidden_layers\":2,\"intermediate_size\":64,")
+    cfg.push("\"rms_norm_eps\":1e-06,\"use_gemma_norm\":false,")
+    cfg.push("\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":8,")
+    cfg.push("\"sliding_window\":16,\"rope_theta\":10000000,\"rope_is_neox_style\":true,\"is_causal\":true,")
+    cfg.push("\"dflash_config\":{")
+    cfg.push("\"block_size\":8,\"target_layer_ids\":[0,2],\"mask_token_id\":63,")
+    cfg.push("\"attention_mode\":\"gqa\",\"conv_kernel_size\":2,\"conv_group_size\":16,")
+    cfg.push("\"selector_rank\":8,\"selector_top_k\":4,\"output_multiplier\":1.0,")
+    cfg.push("\"final_logit_softcapping\":null,\"attention_value_scale\":null}}")
+    let hdr: str = "{"
+    let first = true
+    let data: Vec<u8> = []
+    df_add_st_tensor(mut hdr, mut first, mut data, "candidate_selector.hidden_projection.weight", [8u64, 32u64], 0.5f32)
+    df_add_st_tensor(mut hdr, mut first, mut data, "candidate_selector.predecessor_codebook", [64u64, 8u64], 1.0f32)
+    df_add_st_tensor(mut hdr, mut first, mut data, "candidate_selector.successor_codebook", [64u64, 8u64], -1.0f32)
+    df_add_st_tensor(mut hdr, mut first, mut data, "fc.weight", [32u64, 64u64], 0.1f32)
+    df_add_st_tensor(mut hdr, mut first, mut data, "hidden_norm.weight", [32u64], 1.0f32)
+    for li in 0u32..2u32 {
+        let p = "layers.$li"
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.attention_conv.base_kernel", [2u64, 2u64, 32u64], 0.25f32)
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.attention_conv.kernel_projection.weight", [8u64, 32u64], 0.0f32)
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.input_layernorm.weight", [32u64], 1.0f32)
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.mlp.down_proj.weight", [32u64, 64u64], 0.0f32)
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.mlp.gate_proj.weight", [64u64, 32u64], 0.0f32)
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.mlp.up_proj.weight", [64u64, 32u64], 0.0f32)
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.mlp_conv.base_kernel", [2u64, 2u64, 32u64], 0.25f32)
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.mlp_conv.kernel_projection.weight", [8u64, 32u64], 0.0f32)
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.post_attention_layernorm.weight", [32u64], 1.0f32)
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.self_attn.k_norm.weight", [8u64], 1.0f32)
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.self_attn.k_proj.weight", [16u64, 32u64], 0.0f32)
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.self_attn.o_proj.weight", [32u64, 32u64], 0.0f32)
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.self_attn.q_norm.weight", [8u64], 1.0f32)
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.self_attn.q_proj.weight", [32u64, 32u64], 0.0f32)
+        df_add_st_tensor(mut hdr, mut first, mut data, "$p.self_attn.v_proj.weight", [16u64, 32u64], 0.0f32)
+    }
+    df_add_st_tensor(mut hdr, mut first, mut data, "norm.weight", [32u64], 1.0f32)
+    hdr.push("}")
+    let hdr_bytes = std.bytes.of_str(hdr)
+    let st: Vec<u8> = Vec.with_capacity<u8>(8u64 + hdr_bytes.len() + data.len())
+    st.push_u64_le(hdr_bytes.len())
+    for b in hdr_bytes { st.push(b) }
+    for b in data { st.push(b) }
+
+    let cfg_path = try { dir.join("config.json")? } catch { std.sys.IoError { .. } => fail GpuError { message: "join config.json failed" } }
+    let st_path = try { dir.join("model.safetensors")? } catch { std.sys.IoError { .. } => fail GpuError { message: "join model.safetensors failed" } }
+    try {
+        std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str(cfg))?
+        std.sys.Fs.write_atomic(st_path, st)?
+    } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "failed writing tiny dflash files" }
+    }
+    (cfg_path, st_path)
+}
+
+test "q4 dflash: synthetic config and safetensors loader decodes codebooks on CPU" {
+    provide { GpuSys, std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcpp-q4-dflash-load")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (_, _) = build_tiny_dflash_dir(dir)?
+        let g = Gpu.open()?
+        let m = Q4DFlashModel.open(g, dir.path())?
+        defer { Q4DFlashModel.close(move m) }
+        assert m.config.num_hidden_layers == 2u32
+        assert m.config.hidden_size == 32u32
+        assert m.config.mask_token_id == 63u32
+        assert m.config.conv_num_groups == 2u32
+        assert m.config.target_layer_ids.len() == 2u64
+        assert m.config.target_layer_ids[0] == 0u32 && m.config.target_layer_ids[1] == 2u32
+        assert m.tensor_count == 36u32
+        assert m.weights.pred_codebook.win == Q4_WIN_CPU
+        assert m.weights.succ_codebook.win == Q4_WIN_CPU
+        assert m.weights.fc.win != Q4_WIN_CPU
+        assert m.windows.len() >= 1u64
+
+        let rows = m.read_codebook_rows(true, [0u32, 3u32])?
+        assert rows.len() == 16u64
+        for r in 0u64..8u64 {
+            let want0 = 1.0f32 + (r % 7u64).to_f32() * 0.25f32
+            assert rows[r] == want0
+            let want3 = 1.0f32 + ((3u64 * 8u64 + r) % 7u64).to_f32() * 0.25f32
+            assert rows[8u64 + r] == want3
+        }
+    }
+}
+
+test "q4 dflash: loader rejects bad architecture and missing tensors" {
+    provide { std.sys.Host } {
+        let bad_cfg = std.bytes.of_str("{\"architectures\":[\"LlamaForCausalLM\"],\"hidden_size\":32,\"vocab_size\":64,\"num_hidden_layers\":2,\"intermediate_size\":64,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":8,\"dflash_config\":{\"block_size\":8,\"target_layer_ids\":[0],\"mask_token_id\":1,\"conv_kernel_size\":2,\"conv_group_size\":16,\"selector_rank\":8,\"selector_top_k\":4}}")
+        let e1 = try { let _ = parse_q4_dflash_config(bad_cfg)?; "ok" } catch { GpuError { message } => message }
+        assert e1 != "ok"
+
+        let good_cfg = parse_q4_dflash_config(std.bytes.of_str("{\"architectures\":[\"DFlash2DraftModel\"],\"hidden_size\":32,\"vocab_size\":64,\"num_hidden_layers\":1,\"intermediate_size\":64,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":8,\"dflash_config\":{\"block_size\":8,\"target_layer_ids\":[0],\"mask_token_id\":1,\"conv_kernel_size\":2,\"conv_group_size\":16,\"selector_rank\":8,\"selector_top_k\":4}}"))?
+        let empty_st = std.bytes.of_str("{}")
+        let e2 = try { let _ = parse_q4_dflash_safetensors(move good_cfg, empty_st, 8u64, 16u64, 16384u64, 1_073_741_824u64)?; "ok" } catch { GpuError { message } => message }
+        assert e2 != "ok"
+    }
+}
+
+test "q4 dflash: loads real Qwen4-35B-A3B-Dflash2 checkpoint excluding codebooks from GPU" {
+    provide { GpuSys, std.sys.Host } {
+        let dir = "models/Qwen4-35B-A3B-Dflash2"
+        let exists = try { std.sys.Fs.exists("$dir/model.safetensors")? } catch { _ => false }
+        if !exists { return }
+        let g = Gpu.open()?
+        let m = Q4DFlashModel.open(g, dir)?
+        defer { Q4DFlashModel.close(move m) }
+        assert m.tensor_count == 81u32
+        assert m.config.num_hidden_layers == 5u32
+        assert m.config.block_size == 8u32
+        assert m.config.mask_token_id == 248077u32
+        assert m.config.target_layer_ids.len() == 5u64
+        assert m.config.target_layer_ids[0] == 19u32
+        assert m.config.target_layer_ids[1] == 23u32
+        assert m.config.target_layer_ids[2] == 27u32
+        assert m.config.target_layer_ids[3] == 31u32
+        assert m.config.target_layer_ids[4] == 35u32
+        assert m.weights.pred_codebook.win == Q4_WIN_CPU
+        assert m.weights.succ_codebook.win == Q4_WIN_CPU
+        // Backbone (~511 MiB) is mapped on GPU; 242.5 MiB codebooks stay on CPU.
+        assert m.mapped_bytes > 400_000_000u64 && m.mapped_bytes < 560_000_000u64
+        let row = m.read_codebook_rows(true, [0u32])?
+        assert row.len() == 256u64
+        for v in row { assert std.f32.is_finite(v) }
+    }
+}

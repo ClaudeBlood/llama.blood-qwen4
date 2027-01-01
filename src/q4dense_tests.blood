@@ -432,3 +432,206 @@ test "q4 dense: gpu timing for head and dense shapes 1..5 rows" {
         std.sys.Stdio.eprintln(lines.into_str_lossy())
     }
 }
+
+test "q4 dense: mm_sb, hc_low, hc_mix, bf16, and f32 parity for 6..8 rows" {
+    provide { GpuSys, std.sys.SystemFs, std.sys.SystemStdio } {
+        let g = Gpu.open()?
+        let mm = Q4Mm.open(g)?
+        let hyb = Q4HybridPipes.open(g)?
+        let empty: [u32; 1] = [0u32]
+
+        // 1. Q4_K, Q5_K, Q8_0 for nr = 6, 7, 8 vs 1-row reference (built from 5-row vector files, extended deterministically to 8 rows).
+        let cases: [(str, u32, u32, u32, u32); 3] = [
+            ("tests/qwen4/vec/mm_Q4_K_2048x260", 12, 2048, 260, 1152),
+            ("tests/qwen4/vec/mm_Q5_K_2048x260", 13, 2048, 260, 1408),
+            ("tests/qwen4/vec/mm_Q8_0_2048x260",  8, 2048, 260, 2176),
+        ]
+        for c in cases {
+            let w_bytes = std.sys.Fs.read("${c.0}/w.bin")?
+            let x5 = q4d_bytes_to_f32(std.sys.Fs.read("${c.0}/x.f32")?)?
+            let n_in = c.2
+            let n_out = c.3
+            let xb: Vec<u8> = Vec.with_capacity<u8>(8u64 * n_in.to_u64() * 4u64)
+            for r in 0u64..8u64 {
+                let sr = r % 5u64
+                let scale = 0.7f32 + r.to_f32() * 0.13f32
+                for k in 0u64..n_in.to_u64() {
+                    let v = x5[sr * n_in.to_u64() + k] * scale
+                    xb.push_u32_le(v.to_bits())
+                }
+            }
+            let w_buf = g.buffer(w_bytes.len())?; w_buf.write(0, w_bytes)?
+            let x_buf = g.buffer(xb.len())?; x_buf.write(0, xb)?
+            let y1_buf = g.buffer(8u64 * n_out.to_u64() * 4u64)?
+            let ysb_buf = g.buffer(8u64 * n_out.to_u64() * 4u64)?
+            let tref = TensorRef { off: 0, ggml_type: c.1, n_in: n_in, n_out: n_out, row_bytes: c.4 }
+            let e1 = g.begin()?
+            for r in 0u32..8u32 {
+                mm.enc(e1, w_buf, tref, At { buf: x_buf, off: r.to_u64() * n_in.to_u64() * 4u64 }, At { buf: y1_buf, off: r.to_u64() * n_out.to_u64() * 4u64 }, 1)?
+            }
+            e1.submit()?; let _ = e1.wait()?
+            let y_r1 = q4d_read_f32(y1_buf, 8u64 * n_out.to_u64())?
+            for nr in 6u32..9u32 {
+                let e = g.begin()?
+                mm.enc(e, w_buf, tref, At { buf: x_buf, off: 0 }, At { buf: ysb_buf, off: 0 }, nr)?
+                e.submit()?; let _ = e.wait()?
+                let cnt = nr.to_u64() * n_out.to_u64()
+                let err = q4d_rel_err(q4d_read_f32(ysb_buf, cnt)?, y_r1[0..cnt])?
+                std.sys.Stdio.eprintln("q4 dense sb${nr} ${c.0}: err_vs_r1=${err}")
+                assert err <= 1.0e-5f64
+            }
+            w_buf.release(); x_buf.release(); y1_buf.release(); ysb_buf.release()
+        }
+
+        // 2. hc_down_sb{6..8}_q8_0 and hc_up_sb{6..8}_q4_K vs unfused r1
+        let w8_bytes = std.sys.Fs.read("tests/qwen4/vec/mm_Q8_0_2048x260/w.bin")?
+        let x5_8 = q4d_bytes_to_f32(std.sys.Fs.read("tests/qwen4/vec/mm_Q8_0_2048x260/x.f32")?)?
+        let xb8: Vec<u8> = Vec.with_capacity<u8>(8u64 * 2048u64 * 4u64)
+        for r in 0u64..8u64 {
+            let sr = r % 5u64
+            let scale = 0.6f32 + r.to_f32() * 0.17f32
+            for k in 0u64..2048u64 { xb8.push_u32_le((x5_8[sr * 2048u64 + k] * scale).to_bits()) }
+        }
+        let w8 = g.buffer(w8_bytes.len())?; w8.write(0, w8_bytes)?
+        let x8 = g.buffer(xb8.len())?; x8.write(0, xb8)?
+        let raw_b = g.buffer(8u64 * 260u64 * 4u64)?
+        let lo_ref_b = g.buffer(8u64 * 256u64 * 4u64)?
+        let inj_ref_b = g.buffer(8u64 * 4u64 * 4u64)?
+        let lo_sb_b = g.buffer(8u64 * 256u64 * 4u64)?
+        let inj_sb_b = g.buffer(8u64 * 4u64 * 4u64)?
+        let t8 = TensorRef { off: 0, ggml_type: 8, n_in: 2048, n_out: 260, row_bytes: 2176 }
+        let er = g.begin()?
+        for r in 0u32..8u32 {
+            mm.enc(er, w8, t8, At { buf: x8, off: r.to_u64() * 2048u64 * 4u64 }, At { buf: raw_b, off: r.to_u64() * 260u64 * 4u64 }, 1)?
+        }
+        er.barrier()?
+        hyb.enc_hc_low(er, At { buf: raw_b, off: 0 }, At { buf: lo_ref_b, off: 0 }, At { buf: inj_ref_b, off: 0 }, 8, 4, 256, 4)?
+        er.submit()?; let _ = er.wait()?
+        let lo_ref = q4d_read_f32(lo_ref_b, 8u64 * 256u64)?
+        let inj_ref = q4d_read_f32(inj_ref_b, 8u64 * 4u64)?
+        let hc_down_hi: [Pipe; 3] = [
+            g.pipeline("q4_mm_sb6_q8_0_hc_low", empty)?,
+            g.pipeline("q4_mm_sb7_q8_0_hc_low", empty)?,
+            g.pipeline("q4_mm_sb8_q8_0_hc_low", empty)?,
+        ]
+        for nr in 6u32..9u32 {
+            let e = g.begin()?
+            e.pipe(hc_down_hi[(nr - 6u32).to_u64()])?
+            e.buf(0, w8, 0)?; e.buf(1, x8, 0)?; e.buf(2, lo_sb_b, 0)?; e.buf(3, inj_sb_b, 0)?
+            e.params(4, [2048u32, 260u32, 2176u32, 4u32, 256u32, 4u32])?
+            e.dispatch([260u32, 1u32, 1u32], [128u32, 1u32, 1u32])?
+            e.submit()?; let _ = e.wait()?
+            let elo = q4d_rel_err(q4d_read_f32(lo_sb_b, nr.to_u64() * 256u64)?, lo_ref[0..nr.to_u64() * 256u64])?
+            let einj = q4d_rel_err(q4d_read_f32(inj_sb_b, nr.to_u64() * 4u64)?, inj_ref[0..nr.to_u64() * 4u64])?
+            std.sys.Stdio.eprintln("q4 dense hc_low nr=${nr}: lo=${elo} inj=${einj}")
+            assert elo <= 1.0e-5f64 && einj <= 1.0e-5f64
+        }
+
+        let w4_src = std.sys.Fs.read("tests/qwen4/vec/mm_Q4_K_512x64/w.bin")?
+        let w4_hc: Vec<u8> = Vec.with_capacity<u8>(1024u64 * 144u64)
+        for row in 0u64..1024u64 {
+            let src_blk = (row % 128u64) * 144u64
+            for b in 0u64..144u64 { w4_hc.push(w4_src[src_blk + b]) }
+        }
+        let w4_buf = g.buffer(w4_hc.len())?; w4_buf.write(0, w4_hc)?
+        let xn_5 = std.sys.Fs.read("tests/qwen4/vec/hc_7/xn.f32")?
+        let xn_8: Vec<u8> = Vec.with_capacity<u8>(8u64 * 1024u64 * 4u64)
+        for r in 0u64..8u64 {
+            let sr = r % 5u64
+            for b in 0u64..1024u64 * 4u64 { xn_8.push(xn_5[sr * 1024u64 * 4u64 + b]) }
+        }
+        let xn_buf = g.buffer(xn_8.len())?; xn_buf.write(0, xn_8)?
+        let gate_ref_b = g.buffer(8u64 * 1024u64 * 4u64)?
+        let mix_ref_b = g.buffer(8u64 * 256u64 * 4u64)?
+        let mix_sb_b = g.buffer(8u64 * 256u64 * 4u64)?
+        let t4u = TensorRef { off: 0, ggml_type: 12, n_in: 256, n_out: 1024, row_bytes: 144 }
+        let em = g.begin()?
+        for r in 0u32..8u32 {
+            mm.enc(em, w4_buf, t4u, At { buf: lo_ref_b, off: r.to_u64() * 256u64 * 4u64 }, At { buf: gate_ref_b, off: r.to_u64() * 1024u64 * 4u64 }, 1)?
+        }
+        em.barrier()?
+        hyb.enc_hc_mix(em, At { buf: xn_buf, off: 0 }, At { buf: gate_ref_b, off: 0 }, At { buf: mix_ref_b, off: 0 }, 8, 256, 4)?
+        em.submit()?; let _ = em.wait()?
+        let mix_ref = q4d_read_f32(mix_ref_b, 8u64 * 256u64)?
+        let hc_up_hi: [Pipe; 3] = [
+            g.pipeline("q4_mm_sb6_q4_K_hc_mix", empty)?,
+            g.pipeline("q4_mm_sb7_q4_K_hc_mix", empty)?,
+            g.pipeline("q4_mm_sb8_q4_K_hc_mix", empty)?,
+        ]
+        for nr in 6u32..9u32 {
+            let e = g.begin()?
+            e.pipe(hc_up_hi[(nr - 6u32).to_u64()])?
+            e.buf(0, w4_buf, 0)?; e.buf(1, lo_ref_b, 0)?; e.buf(2, xn_buf, 0)?; e.buf(3, mix_sb_b, 0)?
+            e.params(4, [256u32, 256u32, 144u32, 4u32])?
+            e.dispatch([(256u32 + 1u32) / 2u32, 1u32, 1u32], [64u32, 1u32, 1u32])?
+            e.submit()?; let _ = e.wait()?
+            let emx = q4d_rel_err(q4d_read_f32(mix_sb_b, nr.to_u64() * 256u64)?, mix_ref[0..nr.to_u64() * 256u64])?
+            std.sys.Stdio.eprintln("q4 dense hc_mix nr=${nr}: mix=${emx}")
+            assert emx <= 1.0e-5f64
+        }
+
+        // 3. bf16 and f32 for nr = 6, 7, 8 vs f64 ref
+        let n_in: u32 = 256
+        let n_out: u32 = 68
+        let x_f32: Vec<f32> = []
+        let x_bytes: Vec<u8> = []
+        for r in 0u32..8u32 {
+            for k in 0u32..n_in {
+                let v = (((r * 31 + k * 17) % 97).to_i32() - 48).to_f32() * 0.03f32
+                x_f32.push(v)
+                x_bytes.push_u32_le(v.to_bits())
+            }
+        }
+        let wf_bytes: Vec<u8> = []
+        let wb_bytes: Vec<u8> = []
+        let w_f32: Vec<f32> = []
+        let w_bf16: Vec<f32> = []
+        for o in 0u32..n_out {
+            for k in 0u32..n_in {
+                let v = (((o * 53 + k * 23) % 89).to_i32() - 44).to_f32() * 0.025f32
+                let bits = v.to_bits()
+                w_f32.push(v); wf_bytes.push_u32_le(bits)
+                let hi = (bits >> 16).to_u16()
+                wb_bytes.push((hi & 255u16).to_u8()); wb_bytes.push((hi >> 8).to_u8())
+                w_bf16.push(f32.from_bits(hi.to_u32() << 16))
+            }
+        }
+        let ref_f32: Vec<f32> = []
+        let ref_bf16: Vec<f32> = []
+        for r in 0u32..8u32 {
+            for o in 0u32..n_out {
+                let sf: f64 = 0.0f64
+                let sb: f64 = 0.0f64
+                for k in 0u32..n_in {
+                    let xv = x_f32[r.to_u64() * n_in.to_u64() + k.to_u64()].to_f64()
+                    sf += xv * w_f32[o.to_u64() * n_in.to_u64() + k.to_u64()].to_f64()
+                    sb += xv * w_bf16[o.to_u64() * n_in.to_u64() + k.to_u64()].to_f64()
+                }
+                ref_f32.push(sf.to_f32()); ref_bf16.push(sb.to_f32())
+            }
+        }
+        let xb_f = g.buffer(x_bytes.len())?; xb_f.write(0, x_bytes)?
+        let wf_b = g.buffer(wf_bytes.len())?; wf_b.write(0, wf_bytes)?
+        let wb_b = g.buffer(wb_bytes.len())?; wb_b.write(0, wb_bytes)?
+        let y_b = g.buffer(8u64 * n_out.to_u64() * 4u64)?
+        let tf = TensorRef { off: 0, ggml_type: 0, n_in: n_in, n_out: n_out, row_bytes: n_in * 4 }
+        let tb = TensorRef { off: 0, ggml_type: 30, n_in: n_in, n_out: n_out, row_bytes: n_in * 2 }
+        for nr in 6u32..9u32 {
+            let cnt = nr.to_u64() * n_out.to_u64()
+            let ef = g.begin()?
+            mm.enc(ef, wf_b, tf, At { buf: xb_f, off: 0 }, At { buf: y_b, off: 0 }, nr)?
+            ef.submit()?; let _ = ef.wait()?
+            assert q4d_rel_err(q4d_read_f32(y_b, cnt)?, ref_f32[0..cnt])? <= 1.0e-5f64
+            let eb = g.begin()?
+            mm.enc(eb, wb_b, tb, At { buf: xb_f, off: 0 }, At { buf: y_b, off: 0 }, nr)?
+            eb.submit()?; let _ = eb.wait()?
+            assert q4d_rel_err(q4d_read_f32(y_b, cnt)?, ref_bf16[0..cnt])? <= 1.0e-5f64
+        }
+        assert q4_moe_can_sb_iq(8u32, 256u32, 8u32, 16u32, 16u32, 19u32, 257u32)
+        assert !q4_moe_can_sb_iq(9u32, 256u32, 8u32, 16u32, 16u32, 19u32, 257u32)
+        w8.release(); x8.release(); raw_b.release(); lo_ref_b.release(); inj_ref_b.release()
+        lo_sb_b.release(); inj_sb_b.release(); w4_buf.release(); xn_buf.release()
+        gate_ref_b.release(); mix_ref_b.release(); mix_sb_b.release()
+        xb_f.release(); wf_b.release(); wb_b.release(); y_b.release()
+    }
+}

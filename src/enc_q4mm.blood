@@ -76,11 +76,11 @@ pub struct Q4Mm {
     priv pre_iq2_s: Pipe
     priv pre_iq1_s: Pipe
     priv pre_iq1_m: Pipe
-    priv sb_f32: [Pipe; 4]
-    priv sb_bf16: [Pipe; 4]
-    priv sb_q8_0: [Pipe; 4]
-    priv sb_q4_k: [Pipe; 4]
-    priv sb_q5_k: [Pipe; 4]
+    priv sb_f32: [Pipe; 7]
+    priv sb_bf16: [Pipe; 7]
+    priv sb_q8_0: [Pipe; 7]
+    priv sb_q4_k: [Pipe; 7]
+    priv sb_q5_k: [Pipe; 7]
 }
 
 pub fn Q4Mm.open(g: Gpu) -> Q4Mm needs { GpuSys } fails { GpuError } {
@@ -114,30 +114,45 @@ pub fn Q4Mm.open(g: Gpu) -> Q4Mm needs { GpuSys } fails { GpuError } {
             g.pipeline("q4_mm_sb3_f32", empty)?,
             g.pipeline("q4_mm_sb4_f32", empty)?,
             g.pipeline("q4_mm_sb5_f32", empty)?,
+            g.pipeline("q4_mm_sb6_f32", empty)?,
+            g.pipeline("q4_mm_sb7_f32", empty)?,
+            g.pipeline("q4_mm_sb8_f32", empty)?,
         ],
         sb_bf16: [
             g.pipeline("q4_mm_sb2_bf16", empty)?,
             g.pipeline("q4_mm_sb3_bf16", empty)?,
             g.pipeline("q4_mm_sb4_bf16", empty)?,
             g.pipeline("q4_mm_sb5_bf16", empty)?,
+            g.pipeline("q4_mm_sb6_bf16", empty)?,
+            g.pipeline("q4_mm_sb7_bf16", empty)?,
+            g.pipeline("q4_mm_sb8_bf16", empty)?,
         ],
         sb_q8_0: [
             g.pipeline("q4_mm_sb2_q8_0", empty)?,
             g.pipeline("q4_mm_sb3_q8_0", empty)?,
             g.pipeline("q4_mm_sb4_q8_0", empty)?,
             g.pipeline("q4_mm_sb5_q8_0", empty)?,
+            g.pipeline("q4_mm_sb6_q8_0", empty)?,
+            g.pipeline("q4_mm_sb7_q8_0", empty)?,
+            g.pipeline("q4_mm_sb8_q8_0", empty)?,
         ],
         sb_q4_k: [
             g.pipeline("q4_mm_sb2_q4_K", empty)?,
             g.pipeline("q4_mm_sb3_q4_K", empty)?,
             g.pipeline("q4_mm_sb4_q4_K", empty)?,
             g.pipeline("q4_mm_sb5_q4_K", empty)?,
+            g.pipeline("q4_mm_sb6_q4_K", empty)?,
+            g.pipeline("q4_mm_sb7_q4_K", empty)?,
+            g.pipeline("q4_mm_sb8_q4_K", empty)?,
         ],
         sb_q5_k: [
             g.pipeline("q4_mm_sb2_q5_K", empty)?,
             g.pipeline("q4_mm_sb3_q5_K", empty)?,
             g.pipeline("q4_mm_sb4_q5_K", empty)?,
             g.pipeline("q4_mm_sb5_q5_K", empty)?,
+            g.pipeline("q4_mm_sb6_q5_K", empty)?,
+            g.pipeline("q4_mm_sb7_q5_K", empty)?,
+            g.pipeline("q4_mm_sb8_q5_K", empty)?,
         ],
     }
 }
@@ -183,7 +198,7 @@ pub fn Q4Mm.enc(p: Q4Mm, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n_rows: u32
         } else {
             e.dispatch([(t.n_out + 7) / 8, 1u32, 1u32], [64u32, 1u32, 1u32])?
         }
-    } else if n_rows >= 2 && n_rows <= 5 && (t.ggml_type == 12 || t.ggml_type == 8 || t.ggml_type == 13 || t.ggml_type == 30 || t.ggml_type == 0) {
+    } else if n_rows >= 2 && n_rows <= 8 && (t.ggml_type == 12 || t.ggml_type == 8 || t.ggml_type == 13 || t.ggml_type == 30 || t.ggml_type == 0) {
         let idx = (n_rows - 2u32).to_u64()
         let pipe = match t.ggml_type {
             12 => p.sb_q4_k[idx]
@@ -351,9 +366,9 @@ priv fn q4_moe_iq_slot(ggml_type: u32) -> u64 fails { GpuError } {
     }
 }
 
-/// Returns true when the bucketed small-batch (2..5 rows) specialized IQ expert path is valid.
+/// Returns true when the bucketed small-batch (2..8 rows) specialized IQ expert path is valid.
 pub fn q4_moe_can_sb_iq(n_rows: u32, n_experts: u32, n_used: u32, gate_type: u32, up_type: u32, down_type: u32, max_tiles: u32) -> bool {
-    if n_rows < 2u32 || n_rows > 5u32 { return false }
+    if n_rows < 2u32 || n_rows > 8u32 { return false }
     if n_experts == 0u32 || n_experts > 1024u32 { return false }
     if n_used == 0u32 || n_used > 16u32 || n_used > n_experts { return false }
     if !q4_moe_is_iq(gate_type) || !q4_moe_is_iq(up_type) || !q4_moe_is_iq(down_type) { return false }
@@ -562,11 +577,11 @@ priv fn Q4Moe.pick_grp(p: Q4Moe, ggml_type: u32) -> Pipe fails { GpuError } {
     }
 }
 
-/// Fused softmax + top-k + renorm + bucketed small-batch grouping (`n_rows = 1..5`).
+/// Fused softmax + top-k + renorm + bucketed small-batch grouping (`n_rows = 1..8`).
 /// Writes `sc.ids`, `sc.weights`, bucketed `sc.tiles`, and `sc.entries`.
 pub fn Q4Moe.enc_topk_group_sb(p: Q4Moe, e: Enc, sc: Q4MoeScratch, n_rows: u32, n_experts: u32, n_used: u32) needs { GpuSys } fails { GpuError } {
-    if n_rows == 0u32 || n_rows > 5u32 || n_rows > sc.max_rows {
-        fail GpuError { message: "Q4Moe sb: n_rows $n_rows out of range 1..5" }
+    if n_rows == 0u32 || n_rows > 8u32 || n_rows > sc.max_rows {
+        fail GpuError { message: "Q4Moe sb: n_rows $n_rows out of range 1..8" }
     }
     if n_experts == 0u32 || n_experts > 1024u32 || n_experts > sc.n_experts {
         fail GpuError { message: "Q4Moe sb: n_experts $n_experts out of range" }
@@ -590,8 +605,8 @@ pub fn Q4Moe.enc_topk_group_sb(p: Q4Moe, e: Enc, sc: Q4MoeScratch, n_rows: u32, 
 
 /// Bucketed small-batch grouper from pre-populated `sc.ids` -> bucketed `sc.tiles` and `sc.entries`.
 pub fn Q4Moe.enc_group_sb(p: Q4Moe, e: Enc, sc: Q4MoeScratch, n_rows: u32, n_experts: u32, n_used: u32) needs { GpuSys } fails { GpuError } {
-    if n_rows == 0u32 || n_rows > 5u32 || n_rows > sc.max_rows {
-        fail GpuError { message: "Q4Moe group_sb: n_rows $n_rows out of range 1..5" }
+    if n_rows == 0u32 || n_rows > 8u32 || n_rows > sc.max_rows {
+        fail GpuError { message: "Q4Moe group_sb: n_rows $n_rows out of range 1..8" }
     }
     if n_experts == 0u32 || n_experts > 1024u32 || n_experts > sc.n_experts {
         fail GpuError { message: "Q4Moe group_sb: n_experts $n_experts out of range" }
@@ -611,8 +626,8 @@ pub fn Q4Moe.enc_group_sb(p: Q4Moe, e: Enc, sc: Q4MoeScratch, n_rows: u32, n_exp
     e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
 }
 
-/// Encodes bucketed fused gate+up+SwiGLU for IQ expert weights (`n_rows = 1..5`), dispatching
-/// buckets `n_rows` down to `1` concurrently without intermediate barriers.
+/// Encodes bucketed fused gate+up+SwiGLU for IQ expert weights (`n_rows = 1..8`), dispatching
+/// buckets `min(n_rows, 5)` down to `1` concurrently without intermediate barriers.
 pub fn Q4Moe.enc_gu_sb_iq(
     p: Q4Moe, e: Enc,
     w_gate: Buf, gate_off: u64, w_up: Buf, up_off: u64,
@@ -620,7 +635,7 @@ pub fn Q4Moe.enc_gu_sb_iq(
     n_in: u32, n_out: u32, n_experts: u32, n_used: u32, n_rows: u32,
     sc: Q4MoeScratch, x: At, mid: At,
 ) needs { GpuSys } fails { GpuError } {
-    if n_rows == 0u32 || n_rows > 5u32 { fail GpuError { message: "Q4Moe gu_sb_iq: n_rows $n_rows out of range 1..5" } }
+    if n_rows == 0u32 || n_rows > 8u32 { fail GpuError { message: "Q4Moe gu_sb_iq: n_rows $n_rows out of range 1..8" } }
     if n_in == 0u32 || n_in % 256u32 != 0u32 || n_out == 0u32 {
         fail GpuError { message: "Q4Moe gu_sb_iq: invalid dims ${n_in}x${n_out}" }
     }
@@ -631,7 +646,7 @@ pub fn Q4Moe.enc_gu_sb_iq(
     let total_ent = n_rows * n_used
     let gx_hi = (n_out + 15u32) / 16u32
     let gx_b1 = (n_out + 31u32) / 32u32
-    let b = n_rows
+    let b = if n_rows < 5u32 { n_rows } else { 5u32 }
     while b >= 1u32 {
         let max_bt = total_ent / b
         if max_bt > 0u32 {
@@ -650,8 +665,8 @@ pub fn Q4Moe.enc_gu_sb_iq(
     }
 }
 
-/// Encodes bucketed single-matrix expert GEMV for IQ weights (`n_rows = 1..5`), dispatching
-/// buckets `n_rows` down to `1` concurrently without intermediate barriers.
+/// Encodes bucketed single-matrix expert GEMV for IQ weights (`n_rows = 1..8`), dispatching
+/// buckets `min(n_rows, 5)` down to `1` concurrently without intermediate barriers.
 /// `src_by_entry = 0` reads `x[entry / n_used]` (gate/up); `1` reads `x[entry]` (down).
 pub fn Q4Moe.enc_mat_sb_iq(
     p: Q4Moe, e: Enc,
@@ -660,7 +675,7 @@ pub fn Q4Moe.enc_mat_sb_iq(
     n_in: u32, n_out: u32, n_experts: u32, n_used: u32, n_rows: u32,
     src_by_entry: u32, sc: Q4MoeScratch, x: At, out: At,
 ) needs { GpuSys } fails { GpuError } {
-    if n_rows == 0u32 || n_rows > 5u32 { fail GpuError { message: "Q4Moe mat_sb_iq: n_rows $n_rows out of range 1..5" } }
+    if n_rows == 0u32 || n_rows > 8u32 { fail GpuError { message: "Q4Moe mat_sb_iq: n_rows $n_rows out of range 1..8" } }
     if n_in == 0u32 || n_in % 256u32 != 0u32 || n_out == 0u32 {
         fail GpuError { message: "Q4Moe mat_sb_iq: invalid dims ${n_in}x${n_out}" }
     }
@@ -671,7 +686,7 @@ pub fn Q4Moe.enc_mat_sb_iq(
     let total_ent = n_rows * n_used
     let gx_hi = (n_out + 63u32) / 64u32
     let gx_b1 = if n_in == 512u32 { (n_out + 63u32) / 64u32 } else { (n_out + 3u32) / 4u32 }
-    let b = n_rows
+    let b = if n_rows < 5u32 { n_rows } else { 5u32 }
     while b >= 1u32 {
         let max_bt = total_ent / b
         if max_bt > 0u32 {

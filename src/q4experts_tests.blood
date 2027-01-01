@@ -467,7 +467,8 @@ test "q4 experts bounds and validation" {
         assert !q4_moe_can_sb_iq(1u32, 256u32, 8u32, 19u32, 19u32, 16u32, 260u32)
         assert q4_moe_can_sb_iq(2u32, 256u32, 8u32, 19u32, 19u32, 16u32, 260u32)
         assert q4_moe_can_sb_iq(5u32, 256u32, 8u32, 19u32, 19u32, 16u32, 260u32)
-        assert !q4_moe_can_sb_iq(6u32, 256u32, 8u32, 19u32, 19u32, 16u32, 260u32)
+        assert q4_moe_can_sb_iq(8u32, 256u32, 8u32, 19u32, 19u32, 16u32, 260u32)
+        assert !q4_moe_can_sb_iq(9u32, 256u32, 8u32, 19u32, 19u32, 16u32, 260u32)
         assert !q4_moe_can_sb_iq(4u32, 256u32, 8u32, 12u32, 19u32, 16u32, 260u32)
         assert !q4_moe_can_sb_iq(5u32, 256u32, 8u32, 19u32, 19u32, 16u32, 10u32)
     }

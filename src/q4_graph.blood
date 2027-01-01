@@ -142,8 +142,8 @@ pub struct Q4Graph {
     priv moe_red_hc_norm_pipe: Pipe
     priv hc_down_q8_0_pipe: Pipe
     priv hc_up_q4_k_pipe: Pipe
-    priv hc_down_sb_q8_0: [Pipe; 4]
-    priv hc_up_sb_q4_k: [Pipe; 4]
+    priv hc_down_sb_q8_0: [Pipe; 7]
+    priv hc_up_sb_q4_k: [Pipe; 7]
     priv moe_cross: Q4MoeCrossPipes
     /// Per-layer index into `gdn_*` or `attn_caches`, plus pre-converted F32 conv weights.
     priv layer_state_idx: Vec<u32>
@@ -662,17 +662,23 @@ pub fn Q4Graph.open(g: Gpu, m: Q4Model, ctx_len: u32) -> Q4Graph needs { GpuSys,
     let moe_red_hc_norm_pipe = g.pipeline("q4_moe_reduce_shexp_hc_norm", empty_c)?
     let hc_down_q8_0_pipe = g.pipeline("q4_mm_r1_q8_0_hc_low", empty_c)?
     let hc_up_q4_k_pipe = g.pipeline("q4_mm_r1_q4_K_hc_mix", empty_c)?
-    let hc_down_sb_q8_0: [Pipe; 4] = [
+    let hc_down_sb_q8_0: [Pipe; 7] = [
         g.pipeline("q4_mm_sb2_q8_0_hc_low", empty_c)?,
         g.pipeline("q4_mm_sb3_q8_0_hc_low", empty_c)?,
         g.pipeline("q4_mm_sb4_q8_0_hc_low", empty_c)?,
         g.pipeline("q4_mm_sb5_q8_0_hc_low", empty_c)?,
+        g.pipeline("q4_mm_sb6_q8_0_hc_low", empty_c)?,
+        g.pipeline("q4_mm_sb7_q8_0_hc_low", empty_c)?,
+        g.pipeline("q4_mm_sb8_q8_0_hc_low", empty_c)?,
     ]
-    let hc_up_sb_q4_k: [Pipe; 4] = [
+    let hc_up_sb_q4_k: [Pipe; 7] = [
         g.pipeline("q4_mm_sb2_q4_K_hc_mix", empty_c)?,
         g.pipeline("q4_mm_sb3_q4_K_hc_mix", empty_c)?,
         g.pipeline("q4_mm_sb4_q4_K_hc_mix", empty_c)?,
         g.pipeline("q4_mm_sb5_q4_K_hc_mix", empty_c)?,
+        g.pipeline("q4_mm_sb6_q4_K_hc_mix", empty_c)?,
+        g.pipeline("q4_mm_sb7_q4_K_hc_mix", empty_c)?,
+        g.pipeline("q4_mm_sb8_q4_K_hc_mix", empty_c)?,
     ]
     let moe_cross = q4_open_moe_cross(g)?
 
@@ -1442,7 +1448,7 @@ priv fn Q4Graph.enc_hc_pre(
         e.params(4, [down_inject.n_in, down_inject.n_out, down_inject.row_bytes, hc, lr, hc])?
         e.dispatch([(down_inject.n_out + 1) / 2, 1u32, 1u32], [128u32, 1u32, 1u32])?
         e.barrier()?
-    } else if n >= 2u32 && n <= 5u32 && down_inject.is_present() && down_inject.ggml_type == 8u32 && down_inject.win != Q4_WIN_CPU {
+    } else if n >= 2u32 && n <= 8u32 && down_inject.is_present() && down_inject.ggml_type == 8u32 && down_inject.win != Q4_WIN_CPU {
         let w_di = gr.windows[down_inject.win.to_u64()].buf
         e.pipe(gr.hc_down_sb_q8_0[(n - 2u32).to_u64()])?
         e.buf(0, w_di, down_inject.off)?
@@ -1480,7 +1486,7 @@ priv fn Q4Graph.enc_hc_pre(
         e.params(4, [up.n_in, c.n_embd, up.row_bytes, hc])?
         e.dispatch([(c.n_embd + 3) / 4, 1u32, 1u32], [64u32, 1u32, 1u32])?
         e.barrier()?
-    } else if n >= 2u32 && n <= 5u32 && up.ggml_type == 12u32 && lr == 256u32 && hc == 4u32 && up.win != Q4_WIN_CPU {
+    } else if n >= 2u32 && n <= 8u32 && up.ggml_type == 12u32 && lr == 256u32 && hc == 4u32 && up.win != Q4_WIN_CPU {
         let w_up = gr.windows[up.win.to_u64()].buf
         e.pipe(gr.hc_up_sb_q4_k[(n - 2u32).to_u64()])?
         e.buf(0, w_up, up.off)?
@@ -2141,7 +2147,7 @@ priv fn Q4Graph.enc_head_n(
         e.params(4, [head_down.n_in, head_down.n_out, head_down.row_bytes, c.hc_mult, c.hc_low_rank, 0u32])?
         e.dispatch([(head_down.n_out + 1) / 2, 1u32, 1u32], [128u32, 1u32, 1u32])?
         e.barrier()?
-    } else if n >= 2u32 && n <= 5u32 && head_down.ggml_type == 8u32 && head_down.win != Q4_WIN_CPU {
+    } else if n >= 2u32 && n <= 8u32 && head_down.ggml_type == 8u32 && head_down.win != Q4_WIN_CPU {
         let w_od = gr.windows[head_down.win.to_u64()].buf
         e.pipe(gr.hc_down_sb_q8_0[(n - 2u32).to_u64()])?
         e.buf(0, w_od, head_down.off)?
@@ -2167,7 +2173,7 @@ priv fn Q4Graph.enc_head_n(
         e.params(4, [head_up.n_in, c.n_embd, head_up.row_bytes, c.hc_mult])?
         e.dispatch([(c.n_embd + 3) / 4, 1u32, 1u32], [64u32, 1u32, 1u32])?
         e.barrier()?
-    } else if n >= 2u32 && n <= 5u32 && head_up.ggml_type == 12u32 && c.hc_low_rank == 256u32 && c.hc_mult == 4u32 && head_up.win != Q4_WIN_CPU {
+    } else if n >= 2u32 && n <= 8u32 && head_up.ggml_type == 12u32 && c.hc_low_rank == 256u32 && c.hc_mult == 4u32 && head_up.win != Q4_WIN_CPU {
         let w_ou = gr.windows[head_up.win.to_u64()].buf
         e.pipe(gr.hc_up_sb_q4_k[(n - 2u32).to_u64()])?
         e.buf(0, w_ou, head_up.off)?
@@ -2742,7 +2748,7 @@ priv fn Q4Graph.enc_forward_range(mut gr: Q4Graph, e: Enc, n: u32, from: u64, to
                 gr.enc_moe_layer(e, ly, r_out, false, h_cur, h_cur)?
                 gr.hybrid.enc_hc_combine(e, h_cur, q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), r_out, ne, hc)?
                 e.barrier()?
-            } else if r_out <= 5u32 {
+            } else if r_out <= 8u32 {
                 gr.enc_moe_layer(e, ly, r_out, true, h_cur, next_ly.hc_attn_norm.at(gr.windows)?)?
             } else {
                 gr.enc_moe_layer(e, ly, r_out, false, h_cur, h_cur)?
@@ -3853,7 +3859,7 @@ pub fn Q4Graph.profile_batch(mut gr: Q4Graph, tokens: [u32]) -> Q4ProfileBreakdo
             if next_ly.has_ple {
                 gr.enc_moe_layer(emoe, ly, r_out, false, h_cur, h_cur)?
                 gr.hybrid.enc_hc_combine(emoe, h_cur, q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), r_out, ne, hc)?
-            } else if r_out <= 5u32 {
+            } else if r_out <= 8u32 {
                 gr.enc_moe_layer(emoe, ly, r_out, true, h_cur, next_ly.hc_attn_norm.at(gr.windows)?)?
             } else {
                 gr.enc_moe_layer(emoe, ly, r_out, false, h_cur, h_cur)?
@@ -4449,7 +4455,7 @@ priv fn Q4Graph.enc_forward_keep_h(mut gr: Q4Graph, e: Enc, n: u32, need_logits:
                 gr.enc_moe_layer(e, ly, n, false, q4_at(gr.h, 0), q4_at(gr.h, 0))?
                 gr.hybrid.enc_hc_combine(e, q4_at(gr.h, 0), q4_at(gr.block_out, 0), q4_at(gr.hc_inject, 0), n, ne, hc)?
                 e.barrier()?
-            } else if n <= 5u32 {
+            } else if n <= 8u32 {
                 gr.enc_moe_layer(e, ly, n, true, q4_at(gr.h, 0), next_ly.hc_attn_norm.at(gr.windows)?)?
             } else {
                 gr.enc_moe_layer(e, ly, n, false, q4_at(gr.h, 0), q4_at(gr.h, 0))?

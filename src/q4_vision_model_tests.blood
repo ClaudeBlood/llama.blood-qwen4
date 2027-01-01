@@ -1,0 +1,164 @@
+namespace bcpp
+
+priv fn q4vt_push_str(mut b: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u64_le(raw.len())
+    for x in raw { b.push(x) }
+}
+
+priv fn q4vt_kv_str(mut b: Vec<u8>, k: str, v: str) {
+    q4vt_push_str(mut b, k)
+    b.push_u32_le(8u32)
+    q4vt_push_str(mut b, v)
+}
+
+priv fn q4vt_kv_u32(mut b: Vec<u8>, k: str, v: u32) {
+    q4vt_push_str(mut b, k)
+    b.push_u32_le(4u32)
+    b.push_u32_le(v)
+}
+
+priv fn q4vt_kv_bool(mut b: Vec<u8>, k: str, v: bool) {
+    q4vt_push_str(mut b, k)
+    b.push_u32_le(7u32)
+    b.push(if v { 1u8 } else { 0u8 })
+}
+
+priv fn q4vt_kv_f32(mut b: Vec<u8>, k: str, v: f32) {
+    q4vt_push_str(mut b, k)
+    b.push_u32_le(6u32)
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn q4vt_add_tensor(mut hdr: Vec<u8>, name: str, dims: [u64], ggml_type: u32, mut cursor: u64, n_bytes: u64) {
+    q4vt_push_str(mut hdr, name)
+    hdr.push_u32_le(dims.len().to_u32())
+    for d in dims { hdr.push_u64_le(d) }
+    hdr.push_u32_le(ggml_type)
+    hdr.push_u64_le(cursor)
+    let aligned = (n_bytes + 31u64) & 0xFFFFFFFFFFFFFFE0u64
+    cursor += aligned
+}
+
+priv fn q4vt_build_fake_mmproj(proj_type: str, w_type: u32, deepstack: bool) -> (Vec<u8>, u64) {
+    let p: u64 = 2u64
+    let n_embd: u64 = 8u64
+    let n_ff: u64 = 16u64
+    let n_layers: u64 = 2u64
+    let n_heads: u64 = 2u64
+    let proj_dim: u64 = 12u64
+    let merge_dim: u64 = n_embd * 4u64
+    let esz: u64 = if w_type == 0u32 { 4u64 } else { 2u64 }
+    let n_tensors: u64 = 10u64 + n_layers * 12u64
+    let n_kv: u64 = 11u64 + (if deepstack { 1u64 } else { 0u64 })
+
+    let b: Vec<u8> = []
+    b.push(71u8); b.push(71u8); b.push(85u8); b.push(70u8)
+    b.push_u32_le(3u32)
+    b.push_u64_le(n_tensors)
+    b.push_u64_le(n_kv)
+    q4vt_kv_str(mut b, "general.architecture", "clip")
+    q4vt_kv_bool(mut b, "clip.has_vision_encoder", true)
+    q4vt_kv_str(mut b, "clip.projector_type", proj_type)
+    q4vt_kv_u32(mut b, "clip.vision.patch_size", p.to_u32())
+    q4vt_kv_u32(mut b, "clip.vision.image_size", 8u32)
+    q4vt_kv_u32(mut b, "clip.vision.embedding_length", n_embd.to_u32())
+    q4vt_kv_u32(mut b, "clip.vision.feed_forward_length", n_ff.to_u32())
+    q4vt_kv_u32(mut b, "clip.vision.block_count", n_layers.to_u32())
+    q4vt_kv_u32(mut b, "clip.vision.attention.head_count", n_heads.to_u32())
+    q4vt_kv_u32(mut b, "clip.vision.projection_dim", proj_dim.to_u32())
+    q4vt_kv_f32(mut b, "clip.vision.attention.layer_norm_epsilon", 0.000001f32)
+    if deepstack {
+        q4vt_push_str(mut b, "clip.vision.is_deepstack_layers")
+        b.push_u32_le(9u32)
+        b.push_u32_le(7u32)
+        b.push_u64_le(2u64)
+        b.push(0u8)
+        b.push(1u8)
+    }
+
+    let cur: u64 = 0u64
+    let patch_bytes = p * p * 3u64 * n_embd * esz
+    q4vt_add_tensor(mut b, "v.patch_embd.weight", [p, p, 3u64, n_embd], w_type, mut cur, patch_bytes)
+    q4vt_add_tensor(mut b, "v.patch_embd.weight.1", [p, p, 3u64, n_embd], w_type, mut cur, patch_bytes)
+    q4vt_add_tensor(mut b, "v.patch_embd.bias", [n_embd], 0u32, mut cur, n_embd * 4u64)
+    q4vt_add_tensor(mut b, "v.position_embd.weight", [n_embd, 4u64], w_type, mut cur, n_embd * 4u64 * esz)
+    q4vt_add_tensor(mut b, "v.post_ln.weight", [n_embd], 0u32, mut cur, n_embd * 4u64)
+    q4vt_add_tensor(mut b, "v.post_ln.bias", [n_embd], 0u32, mut cur, n_embd * 4u64)
+    q4vt_add_tensor(mut b, "mm.0.weight", [merge_dim, merge_dim], w_type, mut cur, merge_dim * merge_dim * esz)
+    q4vt_add_tensor(mut b, "mm.0.bias", [merge_dim], 0u32, mut cur, merge_dim * 4u64)
+    q4vt_add_tensor(mut b, "mm.2.weight", [merge_dim, proj_dim], w_type, mut cur, merge_dim * proj_dim * esz)
+    q4vt_add_tensor(mut b, "mm.2.bias", [proj_dim], 0u32, mut cur, proj_dim * 4u64)
+
+    for l in 0u64..n_layers {
+        q4vt_add_tensor(mut b, "v.blk.$l.ln1.weight", [n_embd], 0u32, mut cur, n_embd * 4u64)
+        q4vt_add_tensor(mut b, "v.blk.$l.ln1.bias", [n_embd], 0u32, mut cur, n_embd * 4u64)
+        q4vt_add_tensor(mut b, "v.blk.$l.attn_qkv.weight", [n_embd, n_embd * 3u64], w_type, mut cur, n_embd * n_embd * 3u64 * esz)
+        q4vt_add_tensor(mut b, "v.blk.$l.attn_qkv.bias", [n_embd * 3u64], 0u32, mut cur, n_embd * 3u64 * 4u64)
+        q4vt_add_tensor(mut b, "v.blk.$l.attn_out.weight", [n_embd, n_embd], w_type, mut cur, n_embd * n_embd * esz)
+        q4vt_add_tensor(mut b, "v.blk.$l.attn_out.bias", [n_embd], 0u32, mut cur, n_embd * 4u64)
+        q4vt_add_tensor(mut b, "v.blk.$l.ln2.weight", [n_embd], 0u32, mut cur, n_embd * 4u64)
+        q4vt_add_tensor(mut b, "v.blk.$l.ln2.bias", [n_embd], 0u32, mut cur, n_embd * 4u64)
+        q4vt_add_tensor(mut b, "v.blk.$l.ffn_up.weight", [n_embd, n_ff], w_type, mut cur, n_embd * n_ff * esz)
+        q4vt_add_tensor(mut b, "v.blk.$l.ffn_up.bias", [n_ff], 0u32, mut cur, n_ff * 4u64)
+        q4vt_add_tensor(mut b, "v.blk.$l.ffn_down.weight", [n_ff, n_embd], w_type, mut cur, n_ff * n_embd * esz)
+        q4vt_add_tensor(mut b, "v.blk.$l.ffn_down.bias", [n_embd], 0u32, mut cur, n_embd * 4u64)
+    }
+
+    while b.len() % 32u64 != 0u64 { b.push(0u8) }
+    let file_len = b.len() + cur
+    (b, file_len)
+}
+
+test "q4 vision model: parses synthetic mmproj and rejects invalid headers" {
+    let (hdr_bf16, flen) = q4vt_build_fake_mmproj("qwen3vl_merger", 30u32, false)
+    let m = parse_q4_vision_meta(hdr_bf16, flen, 16384u64, 1_073_741_824u64)?
+    assert m.config.patch_size == 2 && m.config.n_embd == 8 && m.config.n_ff == 16
+    assert m.config.n_layers == 2 && m.config.n_heads == 2 && m.config.head_dim == 4
+    assert m.config.projection_dim == 12 && m.config.n_pos_per_side == 2
+    assert m.tensor_count == 34 && m.windows.len() == 1
+    assert m.weights.patch_embd_0.ggml_type == 30 && m.weights.patch_embd_0.n_in == 12 && m.weights.patch_embd_0.n_out == 8
+    assert m.weights.layers.len() == 2
+
+    // Also supports F16 (1) and F32 (0).
+    let (hdr_f16, flen_f16) = q4vt_build_fake_mmproj("qwen3vl_merger", 1u32, false)
+    let _m16 = parse_q4_vision_meta(hdr_f16, flen_f16, 16384u64, 1_073_741_824u64)?
+    let (hdr_f32, flen_f32) = q4vt_build_fake_mmproj("qwen3vl_merger", 0u32, false)
+    let _m32 = parse_q4_vision_meta(hdr_f32, flen_f32, 16384u64, 1_073_741_824u64)?
+
+    // Rejects wrong projector type.
+    let (bad_proj, bad_flen) = q4vt_build_fake_mmproj("mlp", 30u32, false)
+    let e1 = try { let _ = parse_q4_vision_meta(bad_proj, bad_flen, 16384u64, 1_073_741_824u64)?; "none" } catch { GpuError { message } => message }
+    assert e1.contains("qwen3vl_merger")
+
+    // Rejects enabled deepstack layers.
+    let (bad_ds, ds_flen) = q4vt_build_fake_mmproj("qwen3vl_merger", 30u32, true)
+    let e2 = try { let _ = parse_q4_vision_meta(bad_ds, ds_flen, 16384u64, 1_073_741_824u64)?; "none" } catch { GpuError { message } => message }
+    assert e2.contains("deepstack")
+}
+
+test "q4 vision model: opens real models/mmproj-BF16.gguf" {
+    provide { GpuSys, std.sys.Host } {
+        let path = "models/mmproj-BF16.gguf"
+        if !(std.sys.Fs.exists(path) ?? false) {
+            std.sys.Stdio.eprintln("SKIP q4 vision model: $path not found")
+            return
+        }
+        let g = Gpu.open()?
+        let m = Q4VisionModel.open(g, path)?
+        defer { m.close() }
+        let c = m.config
+        assert c.patch_size == 16 && c.image_size == 768
+        assert c.n_embd == 1152 && c.n_ff == 4304
+        assert c.n_layers == 27 && c.n_heads == 16 && c.head_dim == 72
+        assert c.merge_size == 2 && c.projection_dim == 2048
+        assert c.n_pos_per_side == 48
+        assert m.tensor_count == 334
+        assert m.weights.layers.len() == 27
+        assert m.weights.patch_embd_0.ggml_type == 0 && m.weights.patch_embd_0.n_in == 768 && m.weights.patch_embd_0.n_out == 1152
+        assert m.weights.mm0_w.ggml_type == 30 && m.weights.mm0_w.n_in == 4608 && m.weights.mm0_w.n_out == 4608
+        assert m.weights.mm2_w.ggml_type == 30 && m.weights.mm2_w.n_in == 4608 && m.weights.mm2_w.n_out == 2048
+        assert m.windows.len() >= 1
+        std.sys.Stdio.eprintln("MMPROJ OK: layers=${c.n_layers} embd=${c.n_embd} ff=${c.n_ff} heads=${c.n_heads}x${c.head_dim} proj=${c.projection_dim} windows=${m.windows.len()}")
+    }
+}

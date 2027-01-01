@@ -285,3 +285,65 @@ pub fn q4_load_image_file(path: str) -> Q4ImageRgb needs { GpuSys, std.sys.Fs } 
     }
     q4_load_image_bytes(raw)?
 }
+
+priv fn q4_b64_val(c: u8) -> i32 {
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_i32() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_i32() + 26i32 }
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() + 52i32 }
+    if c == '+' { return 62i32 }
+    if c == '/' { return 63i32 }
+    -1i32
+}
+
+/// Decodes RFC 4648 standard base64, ignoring ASCII whitespace and rejecting invalid characters or lengths.
+pub fn q4_base64_decode(s: str) -> Vec<u8> fails { GpuError } {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity<u8>((raw.len() / 4u64) * 3u64 + 3u64)
+    let buf: [u32; 4] = [0u32; 4]
+    let n: u64 = 0u64
+    let pad: u32 = 0u32
+    let saw_pad = false
+    for b in raw {
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { continue }
+        if b == '=' {
+            if n < 2u64 || pad >= 2u32 { fail GpuError { message: "q4_image: invalid base64 padding" } }
+            saw_pad = true
+            buf[n] = 0u32
+            n += 1u64
+            pad += 1u32
+        } else {
+            if saw_pad { fail GpuError { message: "q4_image: data after base64 padding" } }
+            let v = q4_b64_val(b)
+            if v < 0i32 { fail GpuError { message: "q4_image: invalid base64 character" } }
+            buf[n] = v.to_u32()
+            n += 1u64
+        }
+        if n == 4u64 {
+            let triple = (buf[0] << 18) | (buf[1] << 12) | (buf[2] << 6) | buf[3]
+            out.push(((triple >> 16) & 0xFFu32).to_u8())
+            if pad < 2u32 { out.push(((triple >> 8) & 0xFFu32).to_u8()) }
+            if pad < 1u32 { out.push((triple & 0xFFu32).to_u8()) }
+            n = 0u64
+            pad = 0u32
+        }
+    }
+    if n != 0u64 {
+        fail GpuError { message: "q4_image: truncated base64 payload" }
+    }
+    out
+}
+
+/// Decodes a `data:image/<subtype>;base64,<payload>` URL into raw image bytes.
+pub fn q4_parse_data_url_bytes(url: str) -> Vec<u8> fails { GpuError } {
+    if !url.starts_with("data:image/") {
+        fail GpuError { message: "q4_image: only data:image/...;base64,... URLs are supported" }
+    }
+    let comma = std.text.find(url, ",") catch {
+        std.NotFound { .. } => fail GpuError { message: "q4_image: malformed image data URL (missing comma)" }
+    }
+    let header = url[0..comma].clone()
+    if !header.ends_with(";base64") {
+        fail GpuError { message: "q4_image: image data URL must be base64-encoded" }
+    }
+    q4_base64_decode(url[(comma + 1u64)..url.len()].clone())?
+}

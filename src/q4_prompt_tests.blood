@@ -74,3 +74,50 @@ test "q4 prompt: rejects wrong embedding count and bad slots" {
     let e2 = try { let _ = q4_prompt_build(plan2, embs2.view_of(), 1u32, 0u32)?; "none" } catch { GpuError { message } => message }
     assert e2.contains("n_tokens") || e2.contains("past the prompt")
 }
+
+test "q4 prompt: chat_encode_qwen4_plan expands vision markers and builds M-RoPE input" {
+    provide { std.sys.Host } {
+        let head = read_head_file("tests/qwen4/ref/header.bin")?
+        let tok = Tokenizer.from_head(head)?
+        let .Some(vs) = tok.special_id("<|vision_start|>") else { assert false; return }
+        let .Some(vp) = tok.special_id("<|image_pad|>") else { assert false; return }
+        let .Some(ve) = tok.special_id("<|vision_end|>") else { assert false; return }
+
+        let opts = Q4ChatOptions { enable_thinking: .Some(false), reasoning_effort: .Some(Q4Effort.Off), preserve_thinking: true, add_generation_prompt: true }
+        let text_msg = ChatMsg { role: ChatRole.User, text: "hello" }
+        let empty_grids: [(u32, u32, [u8; 32])] = []
+        let p0 = chat_encode_qwen4_plan(tok, [text_msg], [], opts, empty_grids)?
+        assert p0.slots.is_empty()
+        assert p0.ids == chat_encode_qwen4(tok, [ChatMsg { role: ChatRole.User, text: "hello" }], [], opts)?
+
+        let d1: [u8; 32] = [1u8; 32]
+        let d2: [u8; 32] = [2u8; 32]
+        let mm_msg = ChatMsg {
+            role: ChatRole.User,
+            text: "",
+            parts: [ChatPart.Text("Compare "), ChatPart.Image(0u64), ChatPart.Text(" and "), ChatPart.Image(1u64)],
+        }
+        let plan = chat_encode_qwen4_plan(tok, [mm_msg], [], opts, [(2u32, 1u32, d1), (1u32, 3u32, d2)])?
+        assert plan.slots.len() == 2
+        let s0 = plan.slots[0]
+        assert s0.n_tokens == 2u32 && s0.nx == 2u32 && s0.ny == 1u32
+        assert plan.ids[s0.tok_start - 1u64] == vs
+        assert plan.ids[s0.tok_start] == vp && plan.ids[s0.tok_start + 1u64] == vp
+        assert plan.ids[s0.tok_start + 2u64] == ve
+
+        let s1 = plan.slots[1]
+        assert s1.n_tokens == 3u32 && s1.nx == 1u32 && s1.ny == 3u32
+        assert plan.ids[s1.tok_start - 1u64] == vs
+        assert plan.ids[s1.tok_start + 3u64] == ve
+
+        let embs: Vec<Q4ImageEmbs> = [
+            Q4ImageEmbs { n_tokens: 2u32, dim: 2u32, data: [1.0f32, 2.0, 3.0, 4.0] },
+            Q4ImageEmbs { n_tokens: 3u32, dim: 2u32, data: [5.0f32, 6.0, 7.0, 8.0, 9.0, 10.0] },
+        ]
+        let inp = q4_prompt_build(plan, embs.view_of(), 2u32, 0u32)?
+        assert inp.has_images()
+        assert inp.pos[s0.tok_start].z == 0i32
+        assert inp.pos[s0.tok_start + 1u64].x == inp.pos[s0.tok_start].x + 1i32
+        assert inp.pos[s1.tok_start + 2u64].y == inp.pos[s1.tok_start].y + 2i32
+    }
+}

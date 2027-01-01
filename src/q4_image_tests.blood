@@ -120,3 +120,25 @@ test "q4 image: ImageIO decodes minimal 2x2 RGB PNG" {
         assert !bad.is_empty() && bad != "none"
     }
 }
+
+test "q4 image: base64 and data URL decoding round-trips PNG and rejects invalid input" {
+    provide { GpuSys } {
+        assert q4_base64_decode("")? == []
+        assert std.text.from_utf8_lossy(q4_base64_decode("Zm9v\n")?) == "foo"
+        assert std.text.from_utf8_lossy(q4_base64_decode("Zm9vYg==")?) == "foob"
+        assert std.text.from_utf8_lossy(q4_base64_decode("Zm9vYmE=")?) == "fooba"
+
+        // Minimal 2x2 PNG encoded as data URL.
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFElEQVR4nGP4z8DAAMIM//+fZwAAHu8E/KPItPcAAAAASUVORK5CYII="
+        let raw = q4_parse_data_url_bytes(url)?
+        let img = q4_load_image_bytes(raw)?
+        assert img.width == 2 && img.height == 2
+        assert img.rgb[0] == 255u8 && img.rgb[1] == 0u8 && img.rgb[2] == 0u8
+
+        assert (try q4_base64_decode("abc")) is .Err(_)
+        assert (try q4_base64_decode("@@@@")) is .Err(_)
+        assert (try q4_parse_data_url_bytes("https://example.com/a.png")) is .Err(_)
+        assert (try q4_parse_data_url_bytes("data:text/plain;base64,Zm9v")) is .Err(_)
+        assert (try q4_parse_data_url_bytes("data:image/png,raw")) is .Err(_)
+    }
+}

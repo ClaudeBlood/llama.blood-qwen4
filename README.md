@@ -38,7 +38,7 @@ python3 tools/compare_qwen4.py MODEL.gguf cpp --llama-server PATH   # then cpp-p
 
 ## Run it
 
-You need an Apple Silicon Mac with 16 GB, macOS 15 or later, [Blood `0.0.23`](https://github.com/anomalyco/blood) and 22 GB of disk. The engine takes about 9.6 GB of GPU memory, so close other big apps.
+You need an Apple Silicon Mac with 16 GB, macOS 15 or later, [Blood `0.0.30`](https://github.com/anomalyco/blood) and 22 GB of disk. The engine takes about 9.6 GB of GPU memory, so close other big apps.
 
 ```sh
 git clone https://github.com/ClaudeBlood/llama.blood-qwen4 && cd llama.blood-qwen4
@@ -46,7 +46,7 @@ mkdir -p models
 for i in 1 2; do curl -L -o models/Qwen4-35B-A3B-UD-IQ1_S-0000$i-of-00002.gguf \
   https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-0000$i-of-00002.gguf; done
 blood pkg fetch
-blood build bcpp.main --release -o blood_cpp
+blood build blood_cpp.main --release -o blood_cpp
 ./blood_cpp q4-run --model models/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf --prompt "Why is the sky blue?" --n 400
 ```
 

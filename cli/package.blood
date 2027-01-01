@@ -1,0 +1,10 @@
+Package {
+    name: "blood_cpp"
+    src: "."
+    entry: "blood_cpp.main"
+    ffi: Ffi { symbols: [] }
+    caps: [.Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "bcpp", caps: [.Env, .Fs, .Process, .Scheduler, .Stdio, .Tty], allow_ffi: true }
+    ]
+}

@@ -15,7 +15,7 @@ base() {
   run shasum -a 256 -c docs/FROZEN.sha256
   run blood check
   run blood test src
-  run blood build bcpp.main --release -o blood_cpp
+  run blood build blood_cpp.main --release -o blood_cpp
   run blood build gate0.main --release -o gate0_run
   run ./blood_cpp selfcheck
 }

@@ -68,7 +68,7 @@ priv fn ask(en: Engine, route: u32, body: [u8]) -> Ask fails { Refused } {
     if route == R_CHAT { openai_ask(en.host, v, clock)? } else { anthropic_ask(en.host, v, clock, route == R_COUNT)? }
 }
 
-priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, created: i64) -> http.Outcome {
+priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, created: i64) -> http.Outcome needs { bcpp.GpuSys } {
     let origin = req.header("origin")
     let route = meta.route_id
     let reply = match route {
@@ -77,6 +77,7 @@ priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, create
         r if r >= R_PREFLIGHT && r < R_PREFLIGHT + PREFLIGHTS => http.Response.no_content().with_header("Access-Control-Allow-Methods", "GET, POST").with_header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? "content-type")
         R_CHAT | R_MESSAGES | R_COUNT => try {
             let a = ask(en, route, req.body_bytes())?
+            en.prepare_vision(mut a)?
             if route == R_COUNT {
                 json(200, "{\"input_tokens\":${a.prompt.len()}}")
             } else {

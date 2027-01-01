@@ -7,9 +7,10 @@ pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask
     if field(v, "system") is .Some(s) { msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text_of(s)? }) }
     let .Some(list) = field(v, "messages") else { fail bad("messages is missing") }
     if !list.is_array() || list.len() == 0 { fail bad("messages must be a list with at least one message") }
+    let raw_images: Vec<Vec<u8>> = []
     for i in 0u64..list.len() {
         let .Some(m) = list.at_view(i) else { break }
-        anthropic_message(h, m, mut msgs)?
+        anthropic_message(h, m, mut msgs, mut raw_images)?
     }
     let off = false
     if field(v, "tool_choice") is .Some(c) {
@@ -41,8 +42,15 @@ pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask
     let q4_opts = if h.style == bcpp.ChatStyle.Qwen4 { parse_q4_opts(h, v)? } else { bcpp.Q4ChatOptions {} }
     let texts: Vec<str> = []
     if h.style == bcpp.ChatStyle.Qwen4 { for t in tools { string_params(t, mut texts) } }
+    let has_images = !raw_images.is_empty()
+    let prompt: Vec<u32> = if has_images { [] } else { build_prompt_for(h, msgs, tools, h.no_think, ink_opts, q4_opts)? }
+    let vision: Option<PendingVision> = if has_images {
+        .Some(build_pending_vision(h, move msgs, tools, q4_opts, move raw_images)?)
+    } else {
+        .None
+    }
     Ask {
-        prompt: build_prompt_for(h, msgs, tools, h.no_think, ink_opts, q4_opts)?,
+        prompt: prompt,
         max_tokens: max,
         sp: sampling_for(h, v, clock)?,
         stops: stop_list(v, "stop_sequences")?,
@@ -52,6 +60,7 @@ pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask
         names: names,
         thinks: h.style == bcpp.ChatStyle.Qwen4 && q4_thinks(q4_opts),
         texts: texts,
+        vision: move vision,
     }
 }
 
@@ -68,7 +77,7 @@ priv fn openai_tool(name: str, description: Option<std.json.Value>, schema: std.
 }
 
 /// One message can hold text, tool calls, and tool results. Results come before the text that follows them.
-priv fn anthropic_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg>) fails { Refused } {
+priv fn anthropic_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg>, mut raw_images: Vec<Vec<u8>>) fails { Refused } {
     let role = need_str(m, "role")?
     let who = match role {
         "user" => bcpp.ChatRole.User
@@ -78,6 +87,8 @@ priv fn anthropic_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg
     }
     let .Some(content) = field(m, "content") else { fail bad("content is missing") }
     let text: str = ""
+    let parts: Vec<bcpp.ChatPart> = []
+    let saw_img = false
     let reasoning: str = ""
     let calls: Vec<bcpp.ChatCall> = []
     let had = true
@@ -88,8 +99,26 @@ priv fn anthropic_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg
             let kind = need_str(p, "type")?
             match kind {
                 "text" => {
+                    let t = need_str(p, "text")?
                     if had { text.push("\n") }
-                    text.push(need_str(p, "text")?)
+                    text.push(t.clone())
+                    parts.push(bcpp.ChatPart.Text(t))
+                    had = true
+                }
+                "image" => {
+                    if h.vision_cfg is .None {
+                        fail bad("images require starting the server with --mmproj FILE")
+                    }
+                    let .Some(src) = field(p, "source") else { fail bad("image part is missing source") }
+                    if !src.is_object() { fail bad("image source must be a JSON object") }
+                    let stype = need_str(src, "type")?
+                    if stype != "base64" { fail bad("only base64 image sources are supported, got \"$stype\"") }
+                    let b64 = need_str(src, "data")?
+                    let raw = bcpp.q4_base64_decode(b64) catch { bcpp.GpuError { message } => fail bad(message) }
+                    let idx = raw_images.len()
+                    raw_images.push(move raw)
+                    parts.push(bcpp.ChatPart.Image(idx))
+                    saw_img = true
                     had = true
                 }
                 "tool_use" => {
@@ -111,7 +140,7 @@ priv fn anthropic_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg
                     }
                 }
                 "redacted_thinking" => {}
-                _ => fail bad("content of type $kind is not supported, only text, tool_use, and tool_result")
+                _ => fail bad("content of type $kind is not supported, only text, image, tool_use, and tool_result")
             }
         }
     } else {
@@ -119,7 +148,7 @@ priv fn anthropic_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg
     }
     if who == bcpp.ChatRole.Assistant { text = old_reply(h.style, text) }
     if had || !calls.is_empty() || !reasoning.is_empty() {
-        msgs.push(bcpp.ChatMsg { role: who, text: text, calls: calls, reasoning: reasoning })
+        msgs.push(bcpp.ChatMsg { role: who, text: text, calls: calls, reasoning: reasoning, parts: if saw_img { parts } else { [] } })
     }
 }
 

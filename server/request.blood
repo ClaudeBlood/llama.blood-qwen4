@@ -20,6 +20,17 @@ pub struct Host {
     pub widest: u64
     /// Optional model-specific sampling defaults (e.g. GGUF defaults for Inkling 2).
     pub default_sp: Option<bcpp.SampleParams> = .None
+    /// Vision encoder configuration when `--mmproj` is loaded (Qwen4 only).
+    pub vision_cfg: Option<bcpp.Q4VisionConfig> = .None
+    pub n_embd: u32 = 0u32
+}
+
+/// Deferred multimodal request awaiting ViT encoding under the engine lock.
+pub struct PendingVision {
+    pub msgs: Vec<bcpp.ChatMsg>
+    pub tools: Vec<str>
+    pub q4_opts: bcpp.Q4ChatOptions
+    pub raw_images: Vec<Vec<u8>>
 }
 
 /// A checked generation request.
@@ -38,6 +49,10 @@ pub struct Ask {
     pub thinks: bool = false
     /// Qwen4: see `Filter.texts`.
     pub texts: Vec<str> = []
+    /// Qwen4: raw image payloads and chat messages to encode with the vision tower.
+    pub vision: Option<PendingVision> = .None
+    /// Qwen4: encoded mixed prompt (set by `Engine.prepare_vision`).
+    pub mixed: Option<bcpp.Q4PromptInput> = .None
 }
 
 /// A longer run without a space costs too much time in BPE.
@@ -309,3 +324,13 @@ pub fn build_prompt_for(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], 
 }
 
 pub fn quote(s: str) -> str { std.json.encode<str>(s) }
+
+/// Builds a `PendingVision` when a request includes images, checking model support.
+pub fn build_pending_vision(h: Host, move msgs: Vec<bcpp.ChatMsg>, tools: [std.json.Value], q4_opts: bcpp.Q4ChatOptions, move raw_images: Vec<Vec<u8>>) -> PendingVision fails { Refused } {
+    if h.style != bcpp.ChatStyle.Qwen4 || h.vision_cfg is .None {
+        fail bad("images require a Qwen4 model started with --mmproj FILE")
+    }
+    if msgs.is_empty() { fail bad("messages must not be empty") }
+    let texts: Vec<str> = [json_text(t, 0) for t in tools]
+    PendingVision { msgs: msgs, tools: texts, q4_opts: q4_opts, raw_images: raw_images }
+}

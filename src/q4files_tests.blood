@@ -47,8 +47,12 @@ test "q4: parse_q4_meta parses real header.bin and plans page-aligned windows" {
         // token_embd stays CPU-side (Q4_WIN_CPU) so it does not consume 286 MB of GPU residency.
         assert m.weights.token_embd.win == Q4_WIN_CPU
         assert m.weights.token_embd.ggml_type == 20 && m.weights.token_embd.row_bytes == 1152
-        // Every window is page-aligned, <= max_buf, and >= 2 windows are needed for 9.75 GB.
-        assert m.windows.len() >= 2
+        // Every window is page-aligned and <= max_buf; machines with <9.5 GB max_buf need >= 2 windows.
+        assert m.windows.len() >= 1
+        if max_buf < file_len - 250_000_000u64 { assert m.windows.len() >= 2 }
+        // Also verify multi-window planning explicitly with an 8 GiB cap (as on 16 GB Macs).
+        let m_split = parse_q4_meta(head, file_len, page, 8_589_934_592u64)?
+        assert m_split.windows.len() >= 2
         let total_win_bytes: u64 = 0
         for w in m.windows {
             assert w.file_off % page == 0
